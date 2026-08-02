@@ -1,0 +1,36 @@
+schema_version: 2
+project: windows-branch-lab
+base_id: win-base
+snapshot_name: frozen-base
+
+iso:
+  path: ../19041.1.191206-1406.VB_RELEASE_CLIENTPRO_OEMRET_X64FRE_EN-US.ISO
+
+vm:
+  name: "[SEALED] win-base"
+  cpu: 4
+  memory_mb: 4096
+  disk_gb: 32
+  firmware: bios
+  group: /WinBranch/Templates
+
+windows:
+  edition: Professional
+  image_index: 1
+  locale: en-US
+  language: en-US
+  country: US
+  keyboard_layout: en-US
+  time_zone: Korea Standard Time
+  hostname: win-base
+  username: winbranch
+  credential_id: windows-branch-lab-admin
+  install_guest_additions: true
+
+guest_agent:
+  host_binary: ../target/release/winbranch-agent.exe
+  service_name: WinBranchAgent
+
+resources:
+  max_running_branches: 1
+  min_host_free_after_start_mb: 4096

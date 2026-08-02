@@ -1,0 +1,26 @@
+[package]
+name = "vbox_raw"
+version = "0.4.3"
+edition = "2021"
+build = "build.rs"
+links = "vboxapi"
+authors = ["Mykola Khodorovskyi <mykola@khodorovskyi.eu>"]
+license = "LGPL-2.1"
+description = "FFI bindings for Rust to VirtualBox"
+keywords = ["VirtualBox", "VMI", "vbox"]
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[features]
+v7_2 = []
+v7_1 = []
+v7_0 = []
+v6_1 = []
+
+[build-dependencies]
+cc = { version = "1.0", features = ["parallel"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"

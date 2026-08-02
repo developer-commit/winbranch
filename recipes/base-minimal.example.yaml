@@ -1,0 +1,39 @@
+schema_version: 2
+project: winbranch-lab
+base_id: win10-minimal
+snapshot_name: frozen-base
+
+iso:
+  path: ../Windows.iso
+
+vm:
+  name: "[SEALED] win10-minimal"
+  # Windows x64 최소 허용값은 1 vCPU, 2048 MiB RAM, 32 GiB VDI입니다.
+  # 사용 환경에 맞게 허용 범위 안에서 값을 직접 조정할 수 있습니다.
+  cpu: 4
+  memory_mb: 4096
+  disk_gb: 32
+  firmware: bios
+  group: /WinBranch/Templates
+
+windows:
+  edition: Professional
+  image_index: 1
+  locale: en-US
+  language: en-US
+  country: US
+  keyboard_layout: en-US
+  time_zone: Korea Standard Time
+  hostname: wb-minimal
+  username: winbranch
+  credential_id: winbranch-lab-admin
+  install_guest_additions: true
+
+guest_agent:
+  host_binary: ../target/release/winbranch-agent.exe
+  service_name: WinBranchAgent
+
+resources:
+  max_running_branches: 1
+  # VM 시작 전 available >= memory_mb + 이 값인지 검사합니다.
+  min_host_free_after_start_mb: 4096

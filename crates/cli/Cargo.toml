@@ -1,0 +1,20 @@
+[package]
+name = "winbranch-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "winbranch"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rpassword.workspace = true
+winbranch-domain.workspace = true
+winbranch-orchestrator.workspace = true
+winbranch-state.workspace = true

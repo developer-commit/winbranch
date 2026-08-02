@@ -1,0 +1,36 @@
+schema_version: 2
+project: winbranch-integration
+base_id: winbranch-it-base
+snapshot_name: frozen-base
+
+iso:
+  path: 19041.1.191206-1406.VB_RELEASE_CLIENTPRO_OEMRET_X64FRE_EN-US.ISO
+
+vm:
+  name: "[SEALED] winbranch-it-base"
+  cpu: 4
+  memory_mb: 3072
+  disk_gb: 32
+  firmware: bios
+  group: /WinBranch/Templates
+
+windows:
+  edition: Professional
+  image_index: 1
+  locale: en-US
+  language: en-US
+  country: US
+  keyboard_layout: en-US
+  time_zone: Korea Standard Time
+  hostname: winbranch-it
+  username: winbranch
+  credential_id: winbranch-integration-admin
+  install_guest_additions: true
+
+guest_agent:
+  host_binary: ../target/release/winbranch-agent.exe
+  service_name: WinBranchAgent
+
+timeouts:
+  install_seconds: 7200
+  guest_control_seconds: 1200

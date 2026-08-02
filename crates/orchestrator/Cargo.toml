@@ -1,0 +1,23 @@
+[package]
+name = "winbranch-orchestrator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+keyring.workspace = true
+winbranch-domain.workspace = true
+winbranch-state.workspace = true
+winbranch-vbox-backend.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

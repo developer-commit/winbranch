@@ -1,0 +1,11 @@
+[package]
+name = "winbranch-vbox"
+version.workspace = true
+edition.workspace = true
+license = "BSD-3-Clause"
+rust-version.workspace = true
+description = "WinBranch's minimal safe VirtualBox 7.2 Windows facade"
+
+[dependencies]
+serde.workspace = true
+vbox_raw.workspace = true

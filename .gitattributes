@@ -1,0 +1,28 @@
+# Keep text files consistent across Windows, macOS, and Linux.
+* text=auto eol=lf
+
+# Prefer native Windows line endings for command scripts.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Never transform binary files.
+*.7z binary
+*.bin binary
+*.bmp binary
+*.dll binary
+*.exe binary
+*.gif binary
+*.gz binary
+*.ico binary
+*.iso binary
+*.jar binary
+*.jpeg binary
+*.jpg binary
+*.pdf binary
+*.pdb binary
+*.png binary
+*.tar binary
+*.tgz binary
+*.woff binary
+*.woff2 binary
+*.zip binary
