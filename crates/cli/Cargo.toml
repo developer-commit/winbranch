@@ -18,3 +18,4 @@ rpassword.workspace = true
 winbranch-domain.workspace = true
 winbranch-orchestrator.workspace = true
 winbranch-state.workspace = true
+winbranch-vbox-backend.workspace = true

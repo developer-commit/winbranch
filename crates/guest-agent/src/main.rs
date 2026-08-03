@@ -1,19 +1,24 @@
 #![recursion_limit = "256"]
 
 use chrono::Utc;
+use rustls::{
+    RootCertStore, ServerConfig, ServerConnection, StreamOwned,
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    server::WebPkiClientVerifier,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 #[cfg(windows)]
-use std::os::windows::process::CommandExt;
+use std::os::windows::{fs::MetadataExt, process::CommandExt};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env,
     ffi::OsString,
     fs::{self, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::{
         Arc, Mutex, OnceLock,
@@ -37,10 +42,15 @@ use windows_service::{
 
 const SERVICE_NAME: &str = "WinBranchAgent";
 const DEFAULT_ROOT: &str = r"C:\ProgramData\WinBranch";
+const EXCHANGE_ROOT: &str = r"C:\ProgramData\WinBranch\exchange";
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+const MAX_EXCHANGE_FILES: usize = 10_000;
+const MAX_EXCHANGE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 static ACTIVE_PROCESSES: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+static CANCELED_REQUESTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentRequest {
     schema_version: u32,
@@ -57,6 +67,12 @@ struct TcpControlConfig {
     guest_port: u16,
     token_sha256: String,
     firewall_rule: String,
+    tls_server_name: String,
+    ca_certificate_path: String,
+    server_certificate_path: String,
+    server_private_key_path: String,
+    ca_certificate_sha256: String,
+    server_certificate_sha256: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,7 +113,8 @@ struct AgentEvent {
 struct EventEmitter {
     request_id: String,
     sequence: Arc<Mutex<u64>>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    writers: Arc<Mutex<Vec<Box<dyn Write + Send>>>>,
+    journal_directory: Option<PathBuf>,
 }
 
 impl EventEmitter {
@@ -106,18 +123,36 @@ impl EventEmitter {
             fs::create_dir_all(parent)?;
         }
         let writer = OpenOptions::new().create(true).append(true).open(path)?;
-        Ok(Self::new(request_id, Box::new(writer)))
+        Ok(Self::new(request_id, vec![Box::new(writer)], None))
     }
 
-    fn tcp(request_id: &str, stream: TcpStream) -> Self {
-        Self::new(request_id, Box::new(stream))
+    fn tcp(
+        request_id: &str,
+        stream: impl Write + Send + 'static,
+        journal_directory: &Path,
+    ) -> Result<Self, AgentError> {
+        fs::create_dir_all(journal_directory)?;
+        let journal = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(journal_directory.join("events.jsonl"))?;
+        Ok(Self::new(
+            request_id,
+            vec![Box::new(stream), Box::new(journal)],
+            Some(journal_directory.to_path_buf()),
+        ))
     }
 
-    fn new(request_id: &str, writer: Box<dyn Write + Send>) -> Self {
+    fn new(
+        request_id: &str,
+        writers: Vec<Box<dyn Write + Send>>,
+        journal_directory: Option<PathBuf>,
+    ) -> Self {
         Self {
             request_id: request_id.to_owned(),
             sequence: Arc::new(Mutex::new(0)),
-            writer: Arc::new(Mutex::new(writer)),
+            writers: Arc::new(Mutex::new(writers)),
+            journal_directory,
         }
     }
 
@@ -138,12 +173,40 @@ impl EventEmitter {
         let Ok(body) = serde_json::to_vec(&event) else {
             return;
         };
-        let Ok(mut writer) = self.writer.lock() else {
+        let Ok(mut writers) = self.writers.lock() else {
             return;
         };
-        let _ = writer.write_all(&body);
-        let _ = writer.write_all(b"\n");
-        let _ = writer.flush();
+        for writer in writers.iter_mut() {
+            let _ = writer.write_all(&body);
+            let _ = writer.write_all(b"\n");
+            let _ = writer.flush();
+        }
+    }
+
+    fn write_frame(&self, frame: &Value) -> Result<(), AgentError> {
+        let body = serde_json::to_vec(frame)?;
+        let mut writers = self
+            .writers
+            .lock()
+            .map_err(|_| io::Error::other("event writer is poisoned"))?;
+        let Some(network) = writers.first_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "TCP event writer disconnected",
+            )
+            .into());
+        };
+        network.write_all(&body)?;
+        network.write_all(b"\n")?;
+        network.flush()?;
+        Ok(())
+    }
+
+    fn update_job_state(&self, status: &str, process_id: Option<u32>, extra: Value) {
+        let Some(directory) = self.journal_directory.as_ref() else {
+            return;
+        };
+        let _ = write_persistent_job_state(directory, &self.request_id, status, process_id, extra);
     }
 }
 
@@ -167,6 +230,10 @@ enum AgentError {
     Unsupported(String),
     #[error("agent is busy with another long-running request: {0}")]
     Busy(String),
+    #[error("operation was canceled by request: {0}")]
+    Canceled(String),
+    #[error("exchange path policy violation: {0}")]
+    ExchangePath(String),
     #[error("command failed with exit code {code:?}: {stderr}")]
     Command { code: Option<i32>, stderr: String },
 }
@@ -177,6 +244,35 @@ struct OperationResult {
     output: Option<Output>,
     reboot_required: bool,
     data: Value,
+}
+
+#[derive(Debug)]
+struct ExchangePrepareResult {
+    exchange_root: String,
+    guest_path: String,
+    changed: bool,
+    created_directories: bool,
+    replaced_existing_file: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ExchangeFileEntry {
+    relative_path: String,
+    guest_path: String,
+    size_bytes: u64,
+    sha256: String,
+    modified_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ExchangeInspection {
+    exchange_root: String,
+    guest_path: String,
+    requested_relative_path: String,
+    kind: &'static str,
+    directories: Vec<String>,
+    files: Vec<ExchangeFileEntry>,
+    total_size_bytes: u64,
 }
 
 fn main() {
@@ -349,6 +445,7 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         wait_hint: Duration::default(),
         process_id: None,
     })?;
+    recover_interrupted_journals(Path::new(DEFAULT_ROOT))?;
     let tcp_stopped = Arc::clone(&stopped);
     let tcp_thread = thread::spawn(move || tcp_listener_loop(Path::new(DEFAULT_ROOT), tcp_stopped));
     poll_loop(Path::new(DEFAULT_ROOT), || stopped.load(Ordering::SeqCst))?;
@@ -396,9 +493,13 @@ fn tcp_listener_loop(root: &Path, stopped: Arc<AtomicBool>) {
             match listener.accept() {
                 Ok((stream, peer)) => {
                     let config = config.clone();
+                    let root = root.to_path_buf();
                     thread::spawn(move || {
-                        if let Err(error) = handle_tcp_connection(stream, &config) {
-                            let _ = error;
+                        if let Err(error) = handle_tcp_connection(stream, &config, &root) {
+                            let _ = append_log(
+                                &root,
+                                &format!("mTLS control connection failed: {error}"),
+                            );
                         }
                     });
                     let _peer_is_nat_gateway = peer;
@@ -414,14 +515,27 @@ fn tcp_listener_loop(root: &Path, stopped: Arc<AtomicBool>) {
 }
 
 fn handle_tcp_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     config: &TcpControlConfig,
+    root: &Path,
 ) -> Result<(), AgentError> {
+    // On Windows an accepted socket can inherit the listener's nonblocking
+    // mode. rustls' blocking StreamOwned handshake then surfaces
+    // WSAEWOULDBLOCK (10035) as a fatal I/O error before the request journal
+    // is created. Keep only the listener nonblocking; each short-lived,
+    // timeout-bounded client connection is blocking.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
+    let tls_config = load_tls_server_config(config)?;
+    let connection = ServerConnection::new(tls_config)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    let mut stream = StreamOwned::new(connection, stream);
     let mut line = String::new();
-    reader.read_line(&mut line)?;
+    {
+        let mut reader = BufReader::new(&mut stream);
+        reader.read_line(&mut line)?;
+    }
     if line.len() > 1024 * 1024 {
         return Err(AgentError::Argument("TCP request frame"));
     }
@@ -434,19 +548,201 @@ fn handle_tcp_connection(
     {
         return Err(AgentError::Argument("TCP authentication token"));
     }
-    let emitter = EventEmitter::tcp(&envelope.request.request_id, stream.try_clone()?);
+    if envelope.request.operation == "control.replay" {
+        return replay_tcp_journal(stream, root, &envelope.request.args);
+    }
+    let request_id = envelope.request.request_id.clone();
+    let journal_directory = root.join("journal").join(&request_id);
+    if journal_directory.join("result.json").is_file() {
+        return replay_tcp_journal(
+            stream,
+            root,
+            &json!({"request_id": request_id, "after_sequence": 0}),
+        );
+    }
+    fs::create_dir_all(&journal_directory)?;
+    atomic_write_json(
+        &journal_directory.join("request.json"),
+        &serde_json::to_value(&envelope.request)?,
+    )?;
+    let emitter = EventEmitter::tcp(&request_id, stream, &journal_directory)?;
+    emitter.update_job_state(
+        "RUNNING",
+        None,
+        json!({"operation": envelope.request.operation}),
+    );
     let response = handle_request_with_emitter(envelope.request, Some(&emitter));
+    atomic_write_json(
+        &journal_directory.join("result.json"),
+        &serde_json::to_value(&response)?,
+    )?;
+    let was_canceled = response
+        .error
+        .as_ref()
+        .is_some_and(|error| error.code == "OPERATION_CANCELED");
+    emitter.update_job_state(
+        if was_canceled {
+            "CANCELED"
+        } else if response.status == "success" {
+            "COMPLETED"
+        } else {
+            "FAILED"
+        },
+        None,
+        json!({"status": response.status, "error": response.error}),
+    );
     let frame = json!({"frame_type":"result","response":response});
-    stream.write_all(&serde_json::to_vec(&frame)?)?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
-    Ok(())
+    emitter.write_frame(&frame)
+}
+
+fn load_tls_server_config(config: &TcpControlConfig) -> Result<Arc<ServerConfig>, AgentError> {
+    let ca = fs::read(&config.ca_certificate_path)?;
+    let server_certificate = fs::read(&config.server_certificate_path)?;
+    let server_key = fs::read(&config.server_private_key_path)?;
+    if sha256_bytes(&ca) != config.ca_certificate_sha256
+        || sha256_bytes(&server_certificate) != config.server_certificate_sha256
+    {
+        return Err(AgentError::Argument("TLS certificate SHA-256"));
+    }
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(ca))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+        .build()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    let tls = ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            vec![CertificateDer::from(server_certificate)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key)),
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    Ok(Arc::new(tls))
+}
+
+fn replay_tcp_journal(
+    stream: StreamOwned<ServerConnection, TcpStream>,
+    root: &Path,
+    args: &Value,
+) -> Result<(), AgentError> {
+    let request_id = required_string(args, "request_id")?;
+    if !valid_request_id(&request_id) {
+        return Err(AgentError::Argument("request_id"));
+    }
+    let after_sequence = args
+        .get("after_sequence")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let directory = root.join("journal").join(&request_id);
+    let emitter = EventEmitter::tcp(&request_id, stream, &directory)?;
+    if !directory.join("request.json").is_file() {
+        return emitter.write_frame(&json!({
+            "frame_type": "replay_missing",
+            "request_id": request_id
+        }));
+    }
+    if let Ok(events) = fs::read_to_string(directory.join("events.jsonl")) {
+        for line in events.lines() {
+            let Ok(event) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if event.get("sequence").and_then(Value::as_u64).unwrap_or(0) > after_sequence {
+                emitter.write_frame(&event)?;
+            }
+        }
+    }
+    let result = directory.join("result.json");
+    if result.is_file() {
+        let response: Value = serde_json::from_slice(&fs::read(result)?)?;
+        emitter.write_frame(&json!({"frame_type": "result", "response": response}))
+    } else {
+        emitter.write_frame(&json!({
+            "frame_type": "replay_pending",
+            "request_id": request_id
+        }))
+    }
 }
 
 fn sha256_text(value: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(value.as_bytes());
     hex::encode(digest.finalize())
+}
+
+fn sha256_bytes(value: &[u8]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(value);
+    hex::encode(digest.finalize())
+}
+
+fn atomic_write_json(path: &Path, value: &impl Serialize) -> Result<(), AgentError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension(format!(
+        "{}.tmp",
+        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    fs::write(&temporary, serde_json::to_vec_pretty(value)?)?;
+    fs::rename(temporary, path)?;
+    Ok(())
+}
+
+fn write_persistent_job_state(
+    directory: &Path,
+    request_id: &str,
+    status: &str,
+    process_id: Option<u32>,
+    extra: Value,
+) -> Result<(), AgentError> {
+    atomic_write_json(
+        &directory.join("state.json"),
+        &json!({
+            "schema_version": 1,
+            "request_id": request_id,
+            "status": status,
+            "process_id": process_id,
+            "updated_at": Utc::now().to_rfc3339(),
+            "data": extra,
+        }),
+    )
+}
+
+fn recover_interrupted_journals(root: &Path) -> Result<(), AgentError> {
+    let journal_root = root.join("journal");
+    fs::create_dir_all(&journal_root)?;
+    for entry in fs::read_dir(journal_root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let request_id = entry.file_name().to_string_lossy().into_owned();
+        if !valid_request_id(&request_id) {
+            continue;
+        }
+        let state_path = entry.path().join("state.json");
+        let Ok(state) = fs::read(&state_path)
+            .ok()
+            .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
+            .ok_or(())
+        else {
+            continue;
+        };
+        if matches!(
+            state.get("status").and_then(Value::as_str),
+            Some("RUNNING" | "CANCEL_REQUESTED")
+        ) {
+            write_persistent_job_state(
+                &entry.path(),
+                &request_id,
+                "SESSION_LOST_AGENT_RESTART",
+                None,
+                json!({"previous_state": state}),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
@@ -792,12 +1088,54 @@ fn execute(
             if !valid_firewall_rule(&firewall_rule) {
                 return Err(AgentError::Argument("firewall_rule"));
             }
+            let tls_server_name = required_string(args, "tls_server_name")?;
+            if !valid_tls_server_name(&tls_server_name) {
+                return Err(AgentError::Argument("tls_server_name"));
+            }
+            let ca_certificate_sha256 = required_string(args, "ca_certificate_sha256")?;
+            let server_certificate_sha256 = required_string(args, "server_certificate_sha256")?;
+            let server_private_key_sha256 = required_string(args, "server_private_key_sha256")?;
+            for digest in [
+                &ca_certificate_sha256,
+                &server_certificate_sha256,
+                &server_private_key_sha256,
+            ] {
+                if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(AgentError::Argument("TLS asset SHA-256"));
+                }
+            }
+            let ca = read_staged_control_asset(
+                &required_string(args, "staged_ca_certificate_path")?,
+                &ca_certificate_sha256,
+            )?;
+            let server_certificate = read_staged_control_asset(
+                &required_string(args, "staged_server_certificate_path")?,
+                &server_certificate_sha256,
+            )?;
+            let server_private_key = read_staged_control_asset(
+                &required_string(args, "staged_server_private_key_path")?,
+                &server_private_key_sha256,
+            )?;
+            let tls_directory = Path::new(DEFAULT_ROOT).join("control").join("tls");
+            fs::create_dir_all(&tls_directory)?;
+            let ca_path = tls_directory.join("ca.der");
+            let server_certificate_path = tls_directory.join("server-cert.der");
+            let server_private_key_path = tls_directory.join("server-key.der");
+            atomic_write_bytes(&ca_path, &ca)?;
+            atomic_write_bytes(&server_certificate_path, &server_certificate)?;
+            atomic_write_bytes(&server_private_key_path, &server_private_key)?;
             configure_tcp_firewall(&firewall_rule, guest_port, true)?;
             let config = TcpControlConfig {
                 enabled: true,
                 guest_port,
                 token_sha256: token_sha256.to_ascii_lowercase(),
                 firewall_rule: firewall_rule.clone(),
+                tls_server_name: tls_server_name.clone(),
+                ca_certificate_path: ca_path.to_string_lossy().into_owned(),
+                server_certificate_path: server_certificate_path.to_string_lossy().into_owned(),
+                server_private_key_path: server_private_key_path.to_string_lossy().into_owned(),
+                ca_certificate_sha256: ca_certificate_sha256.to_ascii_lowercase(),
+                server_certificate_sha256: server_certificate_sha256.to_ascii_lowercase(),
             };
             let control = Path::new(DEFAULT_ROOT).join("control");
             fs::create_dir_all(&control)?;
@@ -816,7 +1154,11 @@ fn execute(
                     "firewall_rule": firewall_rule,
                     "allowed_remote_address": "10.0.2.2",
                     "token_configured": true,
-                    "encrypted": false
+                    "encrypted": true,
+                    "mutual_tls": true,
+                    "tls_server_name": tls_server_name,
+                    "ca_certificate_sha256": ca_certificate_sha256,
+                    "server_certificate_sha256": server_certificate_sha256
                 }),
             })
         }
@@ -837,7 +1179,11 @@ fn execute(
                         "firewall_rule": config.firewall_rule,
                         "allowed_remote_address": "10.0.2.2",
                         "token_configured": true,
-                        "encrypted": false
+                        "encrypted": true,
+                        "mutual_tls": true,
+                        "tls_server_name": config.tls_server_name,
+                        "ca_certificate_sha256": config.ca_certificate_sha256,
+                        "server_certificate_sha256": config.server_certificate_sha256
                     }),
                     None => json!({"enabled": false, "token_configured": false}),
                 },
@@ -849,11 +1195,53 @@ fn execute(
                 .lock()
                 .map_err(|_| io::Error::other("active process registry is poisoned"))?
                 .clone();
+            let journals = active
+                .keys()
+                .filter_map(|request_id| {
+                    let path = Path::new(DEFAULT_ROOT)
+                        .join("journal")
+                        .join(request_id)
+                        .join("state.json");
+                    fs::read(path)
+                        .ok()
+                        .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
+                        .map(|state| (request_id.clone(), state))
+                })
+                .collect::<HashMap<_, _>>();
             Ok(OperationResult {
                 changed: false,
                 output: None,
                 reboot_required: false,
-                data: json!({"active_requests": active}),
+                data: json!({"active_requests": active, "persistent_journal": journals}),
+            })
+        }
+        "control.journal.status" => {
+            let request_id = required_string(args, "request_id")?;
+            if !valid_request_id(&request_id) {
+                return Err(AgentError::Argument("request_id"));
+            }
+            let journal = Path::new(DEFAULT_ROOT).join("journal").join(&request_id);
+            let request_exists = journal.join("request.json").is_file();
+            let state = fs::read(journal.join("state.json"))
+                .ok()
+                .and_then(|body| serde_json::from_slice::<Value>(&body).ok());
+            let result = fs::read(journal.join("result.json"))
+                .ok()
+                .and_then(|body| serde_json::from_slice::<Value>(&body).ok());
+            let event_count = fs::read_to_string(journal.join("events.jsonl"))
+                .map(|body| body.lines().count())
+                .unwrap_or(0);
+            Ok(OperationResult {
+                changed: false,
+                output: None,
+                reboot_required: false,
+                data: json!({
+                    "request_id": request_id,
+                    "exists": request_exists,
+                    "state": state,
+                    "result": result,
+                    "event_count": event_count
+                }),
             })
         }
         "control.cancel" => {
@@ -868,6 +1256,19 @@ fn execute(
                 .get(&request_id)
                 .copied();
             if let Some(pid) = pid {
+                CANCELED_REQUESTS
+                    .get_or_init(|| Mutex::new(HashSet::new()))
+                    .lock()
+                    .map_err(|_| io::Error::other("canceled request registry is poisoned"))?
+                    .insert(request_id.clone());
+                let journal = Path::new(DEFAULT_ROOT).join("journal").join(&request_id);
+                write_persistent_job_state(
+                    &journal,
+                    &request_id,
+                    "CANCEL_REQUESTED",
+                    Some(pid),
+                    json!({"source": "control.cancel"}),
+                )?;
                 let output = Command::new("taskkill.exe")
                     .args(["/PID", &pid.to_string(), "/T", "/F"])
                     .creation_flags(CREATE_NO_WINDOW)
@@ -878,6 +1279,13 @@ fn execute(
                         stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
                     });
                 }
+                write_persistent_job_state(
+                    &journal,
+                    &request_id,
+                    "CANCELED",
+                    Some(pid),
+                    json!({"taskkill_exit_code": output.status.code()}),
+                )?;
             }
             Ok(OperationResult {
                 changed: pid.is_some(),
@@ -902,6 +1310,10 @@ fn execute(
             if path.exists() {
                 fs::remove_file(&path)?;
             }
+            let tls_directory = Path::new(DEFAULT_ROOT).join("control").join("tls");
+            if tls_directory.exists() {
+                fs::remove_dir_all(tls_directory)?;
+            }
             Ok(OperationResult {
                 changed: config.is_some(),
                 output: None,
@@ -911,6 +1323,11 @@ fn execute(
         }
         "update.policy.freeze" => powershell(
             r#"$ErrorActionPreference='Stop';$policy='HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU';New-Item -Path $policy -Force|Out-Null;$before=(Get-ItemProperty -LiteralPath $policy -Name NoAutoUpdate -ErrorAction SilentlyContinue).NoAutoUpdate;$beforeService=Get-CimInstance Win32_Service|Where-Object Name -eq 'wuauserv'|Select-Object -First 1;if(-not$beforeService){throw 'wuauserv CIM state is missing'};New-ItemProperty -LiteralPath $policy -Name NoAutoUpdate -PropertyType DWord -Value 1 -Force|Out-Null;Set-Service -Name wuauserv -StartupType Manual;$service=Get-Service -Name wuauserv -ErrorAction Stop;if($service.Status-ne'Stopped'){Stop-Service -Name wuauserv -Force -ErrorAction Stop};$after=Get-CimInstance Win32_Service|Where-Object Name -eq 'wuauserv'|Select-Object -First 1;if(-not$after){throw 'wuauserv CIM state is missing'};[pscustomobject]@{automatic_updates_disabled=$true;policy_mode='Configure Automatic Updates: Disabled';updates_remain_manually_serviceable=$true;policy_path=$policy;no_auto_update=1;service_name=$after.Name;service_state=$after.State;service_start_mode=$after.StartMode;changed=($before-ne 1-or$beforeService.State-ne'Stopped'-or$beforeService.StartMode-ne'Manual')}|ConvertTo-Json -Compress"#,
+            &[],
+            true,
+        ),
+        "boot.recovery.suppress" => powershell(
+            r#"$ErrorActionPreference='Stop';function Invoke-BcdSet([string]$Object,[string]$Element,[string]$Value){$lines=@(& bcdedit.exe /set $Object $Element $Value 2>&1|ForEach-Object{$_.ToString()});if($LASTEXITCODE-ne 0){throw "BCDEdit failed for $Object $Element $Value (exit=$LASTEXITCODE): $($lines-join[Environment]::NewLine)"}};$currentObject='{current}';$bootManagerObject='{bootmgr}';$beforeCurrent=(& bcdedit.exe /enum $currentObject 2>&1|Out-String);$beforeBootManager=(& bcdedit.exe /enum $bootManagerObject 2>&1|Out-String);Invoke-BcdSet $currentObject 'recoveryenabled' 'No';Invoke-BcdSet $currentObject 'bootstatuspolicy' 'IgnoreAllFailures';Invoke-BcdSet $bootManagerObject 'displaybootmenu' 'No';Invoke-BcdSet $bootManagerObject 'timeout' '0';$current=(& bcdedit.exe /enum $currentObject 2>&1|Out-String);if($LASTEXITCODE-ne 0){throw 'BCDEdit could not enumerate the current loader'};$bootManager=(& bcdedit.exe /enum $bootManagerObject 2>&1|Out-String);if($LASTEXITCODE-ne 0){throw 'BCDEdit could not enumerate the boot manager'};$recoveryDisabled=($current-match'(?im)^\s*recoveryenabled\s+No\s*$');$failuresIgnored=($current-match'(?im)^\s*bootstatuspolicy\s+IgnoreAllFailures\s*$');$menuDisabled=($bootManager-match'(?im)^\s*displaybootmenu\s+No\s*$');$zeroTimeout=($bootManager-match'(?im)^\s*timeout\s+0\s*$');if(-not($recoveryDisabled-and$failuresIgnored-and$menuDisabled-and$zeroTimeout)){throw "interactive boot recovery suppression verification failed`nCURRENT:`n$current`nBOOTMGR:`n$bootManager"};$beforeReady=($beforeCurrent-match'(?im)^\s*recoveryenabled\s+No\s*$')-and($beforeCurrent-match'(?im)^\s*bootstatuspolicy\s+IgnoreAllFailures\s*$')-and($beforeBootManager-match'(?im)^\s*displaybootmenu\s+No\s*$')-and($beforeBootManager-match'(?im)^\s*timeout\s+0\s*$');[pscustomobject]@{recovery_enabled=$false;recovery_ui_suppressed=$true;boot_failures_ignored=$true;display_boot_menu=$false;boot_menu_timeout_seconds=0;normal_boot_preferred=$true;changed=(-not$beforeReady);current_bcd=$current;boot_manager_bcd=$bootManager}|ConvertTo-Json -Compress -Depth 3"#,
             &[],
             true,
         ),
@@ -957,6 +1374,83 @@ fn execute(
                 "update.verify",
                 emitter,
             )
+        }
+        "file.exchange.prepare" => {
+            let project = required_string(args, "project")?;
+            let branch = required_string(args, "branch")?;
+            let relative_path = required_string(args, "relative_path")?;
+            let kind = required_string(args, "kind")?;
+            let create_directories = required_bool(args, "create_directories")?;
+            let overwrite = required_bool(args, "overwrite")?;
+            let prepared = prepare_exchange_destination(
+                &project,
+                &branch,
+                &relative_path,
+                &kind,
+                create_directories,
+                overwrite,
+            )?;
+            Ok(OperationResult {
+                changed: prepared.changed,
+                output: None,
+                reboot_required: false,
+                data: json!({
+                    "exchange_root": prepared.exchange_root,
+                    "guest_path": prepared.guest_path,
+                    "relative_path": relative_path,
+                    "kind": kind,
+                    "created_directories": prepared.created_directories,
+                    "replaced_existing_file": prepared.replaced_existing_file,
+                }),
+            })
+        }
+        "file.exchange.inspect" => {
+            let project = required_string(args, "project")?;
+            let branch = required_string(args, "branch")?;
+            let relative_path = required_string(args, "relative_path")?;
+            let inspection = inspect_exchange_path(&project, &branch, &relative_path)?;
+            Ok(OperationResult {
+                changed: false,
+                output: None,
+                reboot_required: false,
+                data: serde_json::to_value(inspection)?,
+            })
+        }
+        "file.exchange.commit" => {
+            let project = required_string(args, "project")?;
+            let branch = required_string(args, "branch")?;
+            let temporary_relative_path = required_string(args, "temporary_relative_path")?;
+            let destination_relative_path = required_string(args, "destination_relative_path")?;
+            let expected_sha256 = required_string(args, "sha256")?;
+            let expected_size_bytes = required_u64(args, "size_bytes")?;
+            let overwrite = required_bool(args, "overwrite")?;
+            let committed = commit_exchange_upload(
+                &project,
+                &branch,
+                &temporary_relative_path,
+                &destination_relative_path,
+                &expected_sha256,
+                expected_size_bytes,
+                overwrite,
+            )?;
+            Ok(OperationResult {
+                changed: true,
+                output: None,
+                reboot_required: false,
+                data: committed,
+            })
+        }
+        "file.exchange.abort" => {
+            let project = required_string(args, "project")?;
+            let branch = required_string(args, "branch")?;
+            let temporary_relative_path = required_string(args, "temporary_relative_path")?;
+            let removed = abort_exchange_upload(&project, &branch, &temporary_relative_path)?;
+            Ok(OperationResult {
+                changed: removed,
+                output: None,
+                reboot_required: false,
+                data: json!({"removed": removed}),
+            })
         }
         "driver.install" => {
             let path = required_string(args, "path")?;
@@ -1018,7 +1512,7 @@ fn execute(
                 return Err(AgentError::Argument("timeout_seconds"));
             }
             powershell_with_timeout(
-                r#"param($ScriptPath,$ExpectedSha256)$ErrorActionPreference='Stop';$root='C:\ProgramData\WinBranch\scripts';$full=[IO.Path]::GetFullPath($ScriptPath);if(-not$full.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase)-or[IO.Path]::GetExtension($full)-ne'.ps1'){throw 'branch script must be a .ps1 below the WinBranch script root'};if(-not(Test-Path -LiteralPath $full -PathType Leaf)){throw 'branch script is missing'};$actual=(Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash;if($actual-ne$ExpectedSha256){throw 'branch script SHA-256 mismatch'};$tokens=$null;$errors=$null;$ast=[Management.Automation.Language.Parser]::ParseFile($full,[ref]$tokens,[ref]$errors);if($errors.Count-gt0){throw ('PowerShell parse failed: '+(($errors|ForEach-Object{$_.Message})-join'; '))};$blocked=@('shutdown','shutdown.exe','restart-computer','stop-computer','suspend-computer','restart-service','stop-service','set-service','remove-service','sc','sc.exe','taskkill','taskkill.exe','bcdedit','bcdedit.exe','schtasks','schtasks.exe','rundll32','rundll32.exe','wmic','wmic.exe','powershell','powershell.exe','pwsh','pwsh.exe','cmd','cmd.exe','invoke-expression','iex','invoke-command','start-process');$commands=@($ast.FindAll({param($node)$node-is[Management.Automation.Language.CommandAst]},$true));foreach($command in $commands){$name=$command.GetCommandName();if(-not$name){throw 'dynamic command invocation is blocked'};if($blocked-contains$name.ToLowerInvariant()){throw "blocked command in branch PowerShell: $name"}};$exits=@($ast.FindAll({param($node)$node-is[Management.Automation.Language.ExitStatementAst]},$true));if($exits.Count-gt0){throw 'exit statements are blocked'};$source=Get-Content -LiteralPath $full -Raw;if($source-match'(?i)C:\\ProgramData\\WinBranch|VBoxService|WinBranchAgent'){throw 'scripts may not modify WinBranch or Guest Additions control resources'};$output=New-Object Collections.Generic.List[string];& $full 2>&1|ForEach-Object{$line=$_.ToString();[void]$output.Add($line);Write-Output "[script] $line"};[pscustomobject]@{executed=$true;run_as=[Security.Principal.WindowsIdentity]::GetCurrent().Name;sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;script_path=$full;sha256=$actual;stdout=($output-join[Environment]::NewLine)}|ConvertTo-Json -Compress -Depth 4"#,
+                r#"param($ScriptPath,$ExpectedSha256)$ErrorActionPreference='Stop';$root='C:\ProgramData\WinBranch\scripts';$full=[IO.Path]::GetFullPath($ScriptPath);if(-not$full.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase)-or[IO.Path]::GetExtension($full)-ne'.ps1'){throw 'branch script must be a .ps1 below the WinBranch script root'};if(-not(Test-Path -LiteralPath $full -PathType Leaf)){throw 'branch script is missing'};$actual=(Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash;if($actual-ne$ExpectedSha256){throw 'branch script SHA-256 mismatch'};$tokens=$null;$errors=$null;$ast=[Management.Automation.Language.Parser]::ParseFile($full,[ref]$tokens,[ref]$errors);if($errors.Count-gt0){throw ('PowerShell parse failed: '+(($errors|ForEach-Object{$_.Message})-join'; '))};function Test-WinBranchKdnetBcdEdit([Management.Automation.Language.CommandAst]$Command){$values=New-Object Collections.Generic.List[string];foreach($element in $Command.CommandElements){if($element-is[Management.Automation.Language.StringConstantExpressionAst]){[void]$values.Add($element.Value)}elseif($element-is[Management.Automation.Language.VariableExpressionAst]-and$element.VariablePath.UserPath-eq'BusParams'){[void]$values.Add('$BusParams')}else{return $false}};$exe=$values[0].ToLowerInvariant();if($exe-notin@('bcdedit','bcdedit.exe')){return $false};if($values.Count-eq3-and$values[1]-eq'/debug'-and$values[2]-eq'on'){return $true};if($values.Count-eq5-and$values[1]-eq'/dbgsettings'-and$values[2]-eq'net'-and$values[3]-match'^hostip:(\d{1,3}(?:\.\d{1,3}){3})$'-and$values[4]-match'^port:(\d{5})$'){$ip=$null;$port=[int]$Matches[1];return [ipaddress]::TryParse($values[3].Substring(7),[ref]$ip)-and$ip.AddressFamily-eq[Net.Sockets.AddressFamily]::InterNetwork-and$port-ge49152-and$port-le65535};if($values.Count-eq5-and$values[1]-eq'/set'-and$values[2]-eq'{dbgsettings}'-and$values[3]-eq'busparams'-and$values[4]-eq'$BusParams'){return $true};if($values.Count-eq2-and$values[1]-eq'/dbgsettings'){return $true};return $false};$blocked=@('shutdown','shutdown.exe','restart-computer','stop-computer','suspend-computer','restart-service','stop-service','set-service','remove-service','sc','sc.exe','taskkill','taskkill.exe','bcdedit','bcdedit.exe','schtasks','schtasks.exe','rundll32','rundll32.exe','wmic','wmic.exe','powershell','powershell.exe','pwsh','pwsh.exe','cmd','cmd.exe','invoke-expression','iex','invoke-command','start-process');$commands=@($ast.FindAll({param($node)$node-is[Management.Automation.Language.CommandAst]},$true));foreach($command in $commands){$name=$command.GetCommandName();if(-not$name){throw 'dynamic command invocation is blocked'};$lower=$name.ToLowerInvariant();$leaf=[IO.Path]::GetFileName($name).ToLowerInvariant();if($lower-in@('bcdedit','bcdedit.exe')){if(-not(Test-WinBranchKdnetBcdEdit $command)){throw 'only the fixed KDNET BCDEdit subset is allowed in branch PowerShell'};continue};if($blocked-contains$leaf){throw "blocked command in branch PowerShell: $name"}};$exits=@($ast.FindAll({param($node)$node-is[Management.Automation.Language.ExitStatementAst]},$true));if($exits.Count-gt0){throw 'exit statements are blocked'};$source=Get-Content -LiteralPath $full -Raw;if($source-match'\$\*\.'){throw 'malformed PowerShell automatic variable $* detected; regenerate KDNET scripts with winbranch debug kdnet script'};if($source-match'(?i)C:\\ProgramData\\WinBranch|VBoxService|WinBranchAgent'){throw 'scripts may not modify WinBranch or Guest Additions control resources'};$output=New-Object Collections.Generic.List[string];& $full 2>&1|ForEach-Object{$line=$_.ToString();[void]$output.Add($line);Write-Output "[script] $line"};[pscustomobject]@{executed=$true;run_as=[Security.Principal.WindowsIdentity]::GetCurrent().Name;sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;script_path=$full;sha256=$actual;stdout=($output-join[Environment]::NewLine)}|ConvertTo-Json -Compress -Depth 4"#,
                 &[script_path, expected_sha256],
                 true,
                 Duration::from_secs(timeout_seconds),
@@ -1226,6 +1720,14 @@ fn powershell_with_timeout(
             .lock()
             .map_err(|_| io::Error::other("active process registry is poisoned"))?
             .insert(request_id.clone(), child.id());
+        if let Some(emitter) = emitter {
+            emitter.update_job_state("RUNNING", Some(child.id()), json!({"operation": operation}));
+            emitter.emit(
+                "process.started",
+                format!("{operation} process {} started", child.id()),
+                json!({"process_id": child.id(), "operation": operation}),
+            );
+        }
     }
     let stdout = child
         .stdout
@@ -1285,6 +1787,18 @@ fn powershell_with_timeout(
         stdout,
         stderr,
     };
+    let canceled = active_request_id.as_ref().is_some_and(|request_id| {
+        CANCELED_REQUESTS
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .map(|mut canceled| canceled.remove(request_id))
+            .unwrap_or(false)
+    });
+    if canceled {
+        return Err(AgentError::Canceled(
+            active_request_id.unwrap_or_else(|| "unknown".to_owned()),
+        ));
+    }
     if !output.status.success() {
         return Err(AgentError::Command {
             code: output.status.code(),
@@ -1338,11 +1852,528 @@ fn structured_powershell_output(stdout: &[u8]) -> Value {
         .unwrap_or(Value::Null)
 }
 
+fn prepare_exchange_destination(
+    project: &str,
+    branch: &str,
+    relative_path: &str,
+    kind: &str,
+    create_directories: bool,
+    overwrite: bool,
+) -> Result<ExchangePrepareResult, AgentError> {
+    if kind == "file" && overwrite {
+        return Err(AgentError::ExchangePath(
+            "direct destructive prepare is disabled; verified uploads must use file.exchange.commit"
+                .to_owned(),
+        ));
+    }
+    let root = ensure_exchange_root(project, branch, true)?;
+    let relative = exchange_relative_path(relative_path)?;
+    let target = root.join(&relative);
+    let mut changed = false;
+    let mut created_directories = false;
+    let replaced_existing_file = false;
+    match kind {
+        "file" => {
+            let parent = target.parent().ok_or_else(|| {
+                AgentError::ExchangePath("file destination has no parent".to_owned())
+            })?;
+            if ensure_directory_tree(parent, create_directories)? {
+                changed = true;
+                created_directories = true;
+            }
+            match fs::symlink_metadata(&target) {
+                Ok(metadata) => {
+                    reject_reparse_metadata(&target, &metadata)?;
+                    if !metadata.is_file() {
+                        return Err(AgentError::ExchangePath(format!(
+                            "file destination is not a regular file: {}",
+                            target.display()
+                        )));
+                    }
+                    return Err(AgentError::ExchangePath(format!(
+                        "upload staging destination already exists: {}",
+                        target.display()
+                    )));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        "directory" => match fs::symlink_metadata(&target) {
+            Ok(metadata) => {
+                reject_reparse_metadata(&target, &metadata)?;
+                if !metadata.is_dir() {
+                    return Err(AgentError::ExchangePath(format!(
+                        "directory destination is not a directory: {}",
+                        target.display()
+                    )));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !create_directories {
+                    return Err(AgentError::ExchangePath(format!(
+                        "directory does not exist; pass --create-dirs to create it: {}",
+                        target.display()
+                    )));
+                }
+                if ensure_directory_tree(&target, true)? {
+                    changed = true;
+                    created_directories = true;
+                }
+            }
+            Err(error) => return Err(error.into()),
+        },
+        _ => return Err(AgentError::Argument("kind")),
+    }
+    ensure_path_has_no_reparse(&root)?;
+    ensure_existing_ancestors_have_no_reparse(&target)?;
+    Ok(ExchangePrepareResult {
+        exchange_root: path_string(&root)?,
+        guest_path: path_string(&target)?,
+        changed,
+        created_directories,
+        replaced_existing_file,
+    })
+}
+
+fn commit_exchange_upload(
+    project: &str,
+    branch: &str,
+    temporary_relative_path: &str,
+    destination_relative_path: &str,
+    expected_sha256: &str,
+    expected_size_bytes: u64,
+    overwrite: bool,
+) -> Result<Value, AgentError> {
+    if expected_sha256.len() != 64
+        || !expected_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || expected_size_bytes > MAX_EXCHANGE_BYTES
+    {
+        return Err(AgentError::Argument("upload hash or size"));
+    }
+    let root = ensure_exchange_root(project, branch, false)?;
+    let temporary_relative = exchange_relative_path(temporary_relative_path)?;
+    let destination_relative = exchange_relative_path(destination_relative_path)?;
+    validate_upload_temporary_path(&temporary_relative, &destination_relative)?;
+    let temporary = root.join(&temporary_relative);
+    let destination = root.join(&destination_relative);
+    ensure_existing_ancestors_have_no_reparse(&temporary)?;
+    ensure_existing_ancestors_have_no_reparse(&destination)?;
+    let temporary_metadata = fs::symlink_metadata(&temporary)?;
+    reject_reparse_metadata(&temporary, &temporary_metadata)?;
+    if !temporary_metadata.is_file()
+        || temporary_metadata.len() != expected_size_bytes
+        || !sha256(&temporary)?.eq_ignore_ascii_case(expected_sha256)
+    {
+        return Err(AgentError::ExchangePath(
+            "staged upload did not match its expected size and SHA-256".to_owned(),
+        ));
+    }
+    let mut replaced = false;
+    let mut backup = None;
+    match fs::symlink_metadata(&destination) {
+        Ok(metadata) => {
+            reject_reparse_metadata(&destination, &metadata)?;
+            if !metadata.is_file() {
+                return Err(AgentError::ExchangePath(format!(
+                    "upload destination is not a regular file: {}",
+                    destination.display()
+                )));
+            }
+            if !overwrite {
+                return Err(AgentError::ExchangePath(format!(
+                    "destination exists; pass --overwrite to replace it: {}",
+                    destination.display()
+                )));
+            }
+            let backup_path = destination.with_file_name(format!(
+                ".winbranch-backup-{}-{}.tmp",
+                std::process::id(),
+                Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            ));
+            if backup_path.exists() {
+                return Err(AgentError::ExchangePath(
+                    "upload backup path unexpectedly exists".to_owned(),
+                ));
+            }
+            fs::rename(&destination, &backup_path)?;
+            backup = Some(backup_path);
+            replaced = true;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    if let Err(error) = fs::rename(&temporary, &destination) {
+        if let Some(backup) = backup.as_ref() {
+            let _ = fs::rename(backup, &destination);
+        }
+        return Err(error.into());
+    }
+    if let Some(backup) = backup.as_ref() {
+        fs::remove_file(backup)?;
+    }
+    let committed_metadata = fs::symlink_metadata(&destination)?;
+    reject_reparse_metadata(&destination, &committed_metadata)?;
+    let committed_sha256 = sha256(&destination)?;
+    if committed_metadata.len() != expected_size_bytes
+        || !committed_sha256.eq_ignore_ascii_case(expected_sha256)
+    {
+        return Err(AgentError::ExchangePath(
+            "committed upload failed its final size and SHA-256 verification".to_owned(),
+        ));
+    }
+    Ok(json!({
+        "exchange_root": path_string(&root)?,
+        "guest_path": path_string(&destination)?,
+        "relative_path": destination_relative_path,
+        "size_bytes": committed_metadata.len(),
+        "sha256": committed_sha256,
+        "replaced_existing_file": replaced,
+        "commit": "verified_same_directory_rename"
+    }))
+}
+
+fn abort_exchange_upload(
+    project: &str,
+    branch: &str,
+    temporary_relative_path: &str,
+) -> Result<bool, AgentError> {
+    let root = ensure_exchange_root(project, branch, false)?;
+    let temporary_relative = exchange_relative_path(temporary_relative_path)?;
+    let name = temporary_relative
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| AgentError::ExchangePath("upload temporary name is invalid".to_owned()))?;
+    if !valid_upload_temporary_name(name) {
+        return Err(AgentError::ExchangePath(
+            "only WinBranch upload temporary files may be aborted".to_owned(),
+        ));
+    }
+    let temporary = root.join(temporary_relative);
+    ensure_existing_ancestors_have_no_reparse(&temporary)?;
+    match fs::symlink_metadata(&temporary) {
+        Ok(metadata) => {
+            reject_reparse_metadata(&temporary, &metadata)?;
+            if !metadata.is_file() {
+                return Err(AgentError::ExchangePath(
+                    "upload temporary path is not a regular file".to_owned(),
+                ));
+            }
+            fs::remove_file(temporary)?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn validate_upload_temporary_path(temporary: &Path, destination: &Path) -> Result<(), AgentError> {
+    let temporary_parent = temporary.parent().unwrap_or_else(|| Path::new(""));
+    let destination_parent = destination.parent().unwrap_or_else(|| Path::new(""));
+    let temporary_name = temporary
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    if temporary_parent != destination_parent || !valid_upload_temporary_name(temporary_name) {
+        return Err(AgentError::ExchangePath(
+            "upload temporary file must use the destination directory and WinBranch name"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn valid_upload_temporary_name(value: &str) -> bool {
+    value.starts_with(".winbranch-upload-")
+        && value.ends_with(".tmp")
+        && value.len() <= 96
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn inspect_exchange_path(
+    project: &str,
+    branch: &str,
+    relative_path: &str,
+) -> Result<ExchangeInspection, AgentError> {
+    let root = ensure_exchange_root(project, branch, false)?;
+    let relative = exchange_relative_path(relative_path)?;
+    let target = root.join(&relative);
+    ensure_existing_ancestors_have_no_reparse(&target)?;
+    let metadata = fs::symlink_metadata(&target)?;
+    reject_reparse_metadata(&target, &metadata)?;
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Err(AgentError::ExchangePath(format!(
+            "exchange source is not a regular file or directory: {}",
+            target.display()
+        )));
+    }
+    let mut inspection = ExchangeInspection {
+        exchange_root: path_string(&root)?,
+        guest_path: path_string(&target)?,
+        requested_relative_path: relative_path.to_owned(),
+        kind: if metadata.is_file() {
+            "file"
+        } else {
+            "directory"
+        },
+        directories: Vec::new(),
+        files: Vec::new(),
+        total_size_bytes: 0,
+    };
+    if metadata.is_file() {
+        append_exchange_file(&target, &target, &metadata, &mut inspection)?;
+    } else {
+        walk_exchange_directory(&target, &target, &mut inspection)?;
+    }
+    Ok(inspection)
+}
+
+fn walk_exchange_directory(
+    source_root: &Path,
+    directory: &Path,
+    inspection: &mut ExchangeInspection,
+) -> Result<(), AgentError> {
+    let metadata = fs::symlink_metadata(directory)?;
+    reject_reparse_metadata(directory, &metadata)?;
+    if !metadata.is_dir() {
+        return Err(AgentError::ExchangePath(format!(
+            "expected an exchange directory: {}",
+            directory.display()
+        )));
+    }
+    if inspection.directories.len() + inspection.files.len() >= MAX_EXCHANGE_FILES {
+        return Err(AgentError::ExchangePath(format!(
+            "exchange tree exceeds the {MAX_EXCHANGE_FILES} entry safety limit"
+        )));
+    }
+    inspection
+        .directories
+        .push(exchange_manifest_relative(source_root, directory)?);
+    let mut entries = fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        reject_reparse_metadata(&path, &metadata)?;
+        if metadata.is_dir() {
+            walk_exchange_directory(source_root, &path, inspection)?;
+        } else if metadata.is_file() {
+            append_exchange_file(source_root, &path, &metadata, inspection)?;
+        } else {
+            return Err(AgentError::ExchangePath(format!(
+                "unsupported filesystem entry in exchange tree: {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn append_exchange_file(
+    source_root: &Path,
+    path: &Path,
+    metadata: &fs::Metadata,
+    inspection: &mut ExchangeInspection,
+) -> Result<(), AgentError> {
+    if inspection.directories.len() + inspection.files.len() >= MAX_EXCHANGE_FILES {
+        return Err(AgentError::ExchangePath(format!(
+            "exchange tree exceeds the {MAX_EXCHANGE_FILES} entry safety limit"
+        )));
+    }
+    inspection.total_size_bytes = inspection
+        .total_size_bytes
+        .checked_add(metadata.len())
+        .ok_or_else(|| AgentError::ExchangePath("exchange byte count overflow".to_owned()))?;
+    if inspection.total_size_bytes > MAX_EXCHANGE_BYTES {
+        return Err(AgentError::ExchangePath(format!(
+            "exchange tree exceeds the {MAX_EXCHANGE_BYTES} byte safety limit"
+        )));
+    }
+    inspection.files.push(ExchangeFileEntry {
+        relative_path: exchange_manifest_relative(source_root, path)?,
+        guest_path: path_string(path)?,
+        size_bytes: metadata.len(),
+        sha256: sha256(path)?,
+        modified_at: metadata
+            .modified()
+            .ok()
+            .map(chrono::DateTime::<Utc>::from)
+            .map(|value| value.to_rfc3339()),
+    });
+    Ok(())
+}
+
+fn ensure_exchange_root(project: &str, branch: &str, create: bool) -> Result<PathBuf, AgentError> {
+    validate_exchange_identifier(project, "project")?;
+    validate_exchange_identifier(branch, "branch")?;
+    let root = Path::new(EXCHANGE_ROOT).join(project).join(branch);
+    if create {
+        ensure_directory_tree(&root, true)?;
+    } else {
+        let metadata = fs::symlink_metadata(&root)?;
+        reject_reparse_metadata(&root, &metadata)?;
+        if !metadata.is_dir() {
+            return Err(AgentError::ExchangePath(format!(
+                "exchange root is not a directory: {}",
+                root.display()
+            )));
+        }
+    }
+    ensure_path_has_no_reparse(&root)?;
+    Ok(root)
+}
+
+fn ensure_directory_tree(path: &Path, create: bool) -> Result<bool, AgentError> {
+    let mut current = PathBuf::new();
+    let mut changed = false;
+    for component in path.components() {
+        current.push(component.as_os_str());
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                reject_reparse_metadata(&current, &metadata)?;
+                if !metadata.is_dir() {
+                    return Err(AgentError::ExchangePath(format!(
+                        "path component is not a directory: {}",
+                        current.display()
+                    )));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound && create => {
+                fs::create_dir(&current)?;
+                let metadata = fs::symlink_metadata(&current)?;
+                reject_reparse_metadata(&current, &metadata)?;
+                changed = true;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(AgentError::ExchangePath(format!(
+                    "directory does not exist and creation is disabled: {}",
+                    current.display()
+                )));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(changed)
+}
+
+fn ensure_path_has_no_reparse(path: &Path) -> Result<(), AgentError> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        let metadata = fs::symlink_metadata(&current)?;
+        reject_reparse_metadata(&current, &metadata)?;
+    }
+    Ok(())
+}
+
+fn ensure_existing_ancestors_have_no_reparse(path: &Path) -> Result<(), AgentError> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => reject_reparse_metadata(&current, &metadata)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn reject_reparse_metadata(path: &Path, metadata: &fs::Metadata) -> Result<(), AgentError> {
+    #[cfg(windows)]
+    let is_reparse = metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    #[cfg(not(windows))]
+    let is_reparse = metadata.file_type().is_symlink();
+    if is_reparse || metadata.file_type().is_symlink() {
+        return Err(AgentError::ExchangePath(format!(
+            "reparse points and symbolic links are not allowed: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn exchange_relative_path(value: &str) -> Result<PathBuf, AgentError> {
+    if value.is_empty() || value.len() > 1024 || value.starts_with(['\\', '/']) {
+        return Err(AgentError::ExchangePath(
+            "path must be a non-empty relative guest path".to_owned(),
+        ));
+    }
+    let parts = value.split(['\\', '/']).collect::<Vec<_>>();
+    if parts.is_empty() || parts.len() > 32 || parts.iter().any(|part| !valid_exchange_name(part)) {
+        return Err(AgentError::ExchangePath(format!(
+            "path contains an unsafe Windows component: {value:?}"
+        )));
+    }
+    let mut result = PathBuf::new();
+    for part in parts {
+        result.push(part);
+    }
+    Ok(result)
+}
+
+fn valid_exchange_name(value: &str) -> bool {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.len() > 240
+        || value.ends_with([' ', '.'])
+        || value
+            .chars()
+            .any(|character| character.is_control() || r#"<>:"/\|?*"#.contains(character))
+    {
+        return false;
+    }
+    let stem = value
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !(stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0')
+}
+
+fn validate_exchange_identifier(value: &str, field: &'static str) -> Result<(), AgentError> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err(AgentError::Argument(field));
+    }
+    Ok(())
+}
+
+fn exchange_manifest_relative(root: &Path, path: &Path) -> Result<String, AgentError> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| AgentError::ExchangePath("manifest path escaped exchange root".to_owned()))?;
+    Ok(relative.to_string_lossy().replace('\\', "/"))
+}
+
+fn path_string(path: &Path) -> Result<String, AgentError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| AgentError::ExchangePath("path is not valid Unicode".to_owned()))
+}
+
 fn required_string(args: &Value, field: &'static str) -> Result<String, AgentError> {
     args.get(field)
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
+        .ok_or(AgentError::Argument(field))
+}
+
+fn required_bool(args: &Value, field: &'static str) -> Result<bool, AgentError> {
+    args.get(field)
+        .and_then(Value::as_bool)
         .ok_or(AgentError::Argument(field))
 }
 
@@ -1362,6 +2393,39 @@ fn valid_firewall_rule(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn valid_tls_server_name(value: &str) -> bool {
+    value == "agent.winbranch.internal"
+}
+
+fn read_staged_control_asset(path: &str, expected_sha256: &str) -> Result<Vec<u8>, AgentError> {
+    let staged = fs::canonicalize(path)?;
+    let bootstrap = fs::canonicalize(Path::new(DEFAULT_ROOT).join("bootstrap"))?;
+    if staged.parent() != Some(bootstrap.as_path()) || !staged.is_file() {
+        return Err(AgentError::Argument("staged TLS asset path"));
+    }
+    let body = fs::read(staged)?;
+    if body.is_empty() || body.len() > 1024 * 1024 {
+        return Err(AgentError::Argument("staged TLS asset size"));
+    }
+    if !sha256_bytes(&body).eq_ignore_ascii_case(expected_sha256) {
+        return Err(AgentError::Argument("staged TLS asset SHA-256"));
+    }
+    Ok(body)
+}
+
+fn atomic_write_bytes(path: &Path, value: &[u8]) -> Result<(), AgentError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension(format!(
+        "{}.tmp",
+        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    fs::write(&temporary, value)?;
+    fs::rename(temporary, path)?;
+    Ok(())
 }
 
 fn configure_tcp_firewall(rule: &str, guest_port: u16, enabled: bool) -> Result<(), AgentError> {
@@ -1515,6 +2579,8 @@ fn error_code(error: &AgentError) -> &'static str {
         AgentError::Argument(_) => "INVALID_ARGUMENT",
         AgentError::Unsupported(_) => "OPERATION_NOT_ALLOWED",
         AgentError::Busy(_) => "AGENT_BUSY",
+        AgentError::Canceled(_) => "OPERATION_CANCELED",
+        AgentError::ExchangePath(_) => "EXCHANGE_PATH_POLICY",
         AgentError::Command { .. } => "WINDOWS_COMMAND_FAILED",
     }
 }
@@ -1617,6 +2683,51 @@ mod tests {
         assert!(implementation.contains("powershell_with_timeout"));
         assert!(implementation.contains("Write-Output \"[script] $line\""));
         assert!(implementation.contains("timeout_seconds"));
+        assert!(implementation.contains("Test-WinBranchKdnetBcdEdit"));
+        assert!(implementation.contains("$values[1]-eq'/debug'"));
+        assert!(implementation.contains("$values[1]-eq'/dbgsettings'"));
+        assert!(implementation.contains("$values[2]-eq'{dbgsettings}'"));
+        assert!(implementation.contains("$values[3]-eq'busparams'"));
+        assert!(implementation.contains("$exe=$values[0].ToLowerInvariant()"));
+        assert!(implementation.contains("only the fixed KDNET BCDEdit subset is allowed"));
+        assert!(implementation.contains("malformed PowerShell automatic variable $* detected"));
+    }
+
+    #[test]
+    fn exchange_paths_are_relative_and_windows_safe() {
+        assert_eq!(
+            exchange_relative_path(r"reports\nested\result.bin").unwrap(),
+            PathBuf::from("reports").join("nested").join("result.bin")
+        );
+        for rejected in [
+            r"C:\Windows\System32\config\SAM",
+            r"..\escape.bin",
+            r"reports\..\escape.bin",
+            r"reports\CON.txt",
+            r"reports\bad:name.txt",
+            r"reports\trailing. ",
+            r"\\server\share\file",
+        ] {
+            assert!(exchange_relative_path(rejected).is_err(), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn exchange_operations_derive_paths_below_a_fixed_agent_root() {
+        let source = include_str!("main.rs");
+        let prepare = source.find("\"file.exchange.prepare\"").unwrap();
+        let driver = source[prepare..].find("\"driver.install\"").unwrap() + prepare;
+        let implementation = &source[prepare..driver];
+        assert!(implementation.contains("prepare_exchange_destination"));
+        assert!(implementation.contains("inspect_exchange_path"));
+        assert!(implementation.contains("commit_exchange_upload"));
+        assert!(implementation.contains("abort_exchange_upload"));
+        assert!(source.contains(r#"C:\ProgramData\WinBranch\exchange"#));
+        assert!(source.contains("FILE_ATTRIBUTE_REPARSE_POINT"));
+        assert!(valid_upload_temporary_name(
+            ".winbranch-upload-0123456789abcdef.tmp"
+        ));
+        assert!(!valid_upload_temporary_name("user-file.tmp"));
     }
 
     #[test]
@@ -1646,6 +2757,20 @@ mod tests {
     }
 
     #[test]
+    fn interactive_recovery_ui_is_suppressed_without_removing_winre() {
+        let source = include_str!("main.rs");
+        let start = source.find("\"boot.recovery.suppress\"").unwrap();
+        let end = source[start..].find("\"update.search\"").unwrap() + start;
+        let implementation = &source[start..end];
+        assert!(implementation.contains("recoveryenabled"));
+        assert!(implementation.contains("IgnoreAllFailures"));
+        assert!(implementation.contains("displaybootmenu"));
+        assert!(implementation.contains("timeout"));
+        assert!(implementation.contains("recovery_ui_suppressed"));
+        assert!(!implementation.contains("reagentc"));
+    }
+
+    #[test]
     fn tcp_control_is_token_hash_authenticated_and_firewall_owned() {
         assert!(constant_time_eq(b"same", b"same"));
         assert!(!constant_time_eq(b"same", b"diff"));
@@ -1656,6 +2781,26 @@ mod tests {
         assert!(source.contains("remoteip=10.0.2.2"));
         assert!(source.contains("token_sha256"));
         assert!(source.contains("control.cancel"));
+        assert!(source.contains("WebPkiClientVerifier"));
+        assert!(source.contains("mutual_tls"));
+        assert!(source.contains("client certificate"));
+        assert!(source.contains("ca_certificate_sha256"));
+        assert!(source.contains("encrypted\": true"));
+    }
+
+    #[test]
+    fn tcp_jobs_have_persistent_journal_replay_and_cancel_states() {
+        let source = include_str!("main.rs");
+        assert!(source.contains("control.replay"));
+        assert!(source.contains("replay_tcp_journal"));
+        assert!(source.contains("stream.set_nonblocking(false)"));
+        assert!(source.contains("control.journal.status"));
+        assert!(source.contains("\"CANCELED\""));
+        assert!(source.contains("events.jsonl"));
+        assert!(source.contains("result.json"));
+        assert!(source.contains("CANCEL_REQUESTED"));
+        assert!(source.contains("SESSION_LOST_AGENT_RESTART"));
+        assert!(source.contains("OPERATION_CANCELED"));
     }
 
     #[test]

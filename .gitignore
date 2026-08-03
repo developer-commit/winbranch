@@ -65,6 +65,7 @@
 
 # Credentials, private keys, certificates and local environment files
 /secrets/
+/kdnet-key.txt
 *.pem
 *.key
 *.ppk

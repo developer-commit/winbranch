@@ -11,6 +11,7 @@ serde.workspace = true
 serde_json.workspace = true
 winbranch-vbox.workspace = true
 winbranch-domain.workspace = true
+winbranch-hypervisor.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

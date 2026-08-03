@@ -62,6 +62,8 @@ pub enum StateError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Invariant(String),
 }
 
 pub struct StateStore {
@@ -135,6 +137,26 @@ impl StateStore {
         }
         if version < 5 {
             self.migrate_native_v5()?;
+            version = 5;
+        }
+        if version < 6 {
+            self.migrate_native_v6()?;
+            version = 6;
+        }
+        if version < 7 {
+            self.migrate_native_v7()?;
+            version = 7;
+        }
+        if version < 8 {
+            self.migrate_native_v8()?;
+            version = 8;
+        }
+        if version < 9 {
+            self.migrate_native_v9()?;
+            version = 9;
+        }
+        if version < 10 {
+            self.migrate_native_v10()?;
         }
         Ok(())
     }

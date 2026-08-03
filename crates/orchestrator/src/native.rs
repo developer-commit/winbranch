@@ -1,36 +1,54 @@
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
-use keyring::Entry;
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName, DnType,
+    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
+};
+use rustls::{
+    ClientConfig, ClientConnection, RootCertStore, StreamOwned,
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 #[cfg(windows)]
-use std::os::windows::process::CommandExt;
+use std::os::windows::{fs::MetadataExt, process::CommandExt};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    io::{self, BufRead, BufReader, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 use winbranch_domain::{
     BaseSpec, BaseState, Firmware, NativeBranchState, content_hash, sha256_file,
 };
-use winbranch_state::{IsoFingerprint, IsoResource, NewNativeBase, NewNativeBranch, StateStore};
-use winbranch_vbox_backend::{
+use winbranch_hypervisor::{
     BaseFinalizeReport, BaseMachineResources, BaseMachineSpec, GuestAdditionsInfo,
-    GuestFileCopyRequest, GuestProcessReport, GuestProcessRequest, HostEnvironment, IsoInspection,
-    LinkedCloneResult, LinkedCloneSpec, MachineStateInfo, OwnedMachineDeleteSpec, ProgressReport,
-    SerialPortState, SnapshotResult, UnattendedInstallRequest, VBoxBackend,
-    connect_default_backend, discover_isos,
+    GuestFileCopyRequest, GuestProcessReport, GuestProcessRequest, HostEnvironment,
+    HostOnlyAttachmentReport, HostOnlyNetworkSpec, HostOnlyNetworkState, HypervisorBackend,
+    IsoInspection, LinkedCloneResult, LinkedCloneSpec, MachineStateInfo, NatRedirectRule,
+    NetworkAdapterState, OwnedMachineDeleteSpec, ProgressReport, SerialPortState, SnapshotResult,
+    UnattendedInstallRequest, discover_isos,
+};
+use winbranch_state::{
+    BranchKdnetRelayRecord, HostNetworkResourceRecord, IsoFingerprint, IsoResource,
+    KdnetRelayRuntimeUpdate, NewBranchKdnetRelay, NewHostNetworkResource, NewNativeBase,
+    NewNativeBranch, StateStore,
 };
 
-const CREDENTIAL_SERVICE: &str = "winbranch";
-const AGENT_TCP_CREDENTIAL_SERVICE: &str = "winbranch-agent-control";
+use crate::{KdnetRelayConfig, KdnetRelayStats, run_kdnet_relay};
+
+const GUEST_CREDENTIAL_KIND: &str = "guest-admin";
+const AGENT_TCP_CREDENTIAL_KIND: &str = "agent-tcp";
 const MSCATALOGLTS_VERSION: &str = "2.1.0.2";
 const WINDOWS_10_2004_STANDALONE_SSU: &str = "KB5005260";
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+const MAX_EXCHANGE_FILES: usize = 10_000;
+const MAX_EXCHANGE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IsoScanReport {
@@ -84,6 +102,12 @@ pub struct BaseResumeReport {
     pub os_identity: Value,
     pub finalization: Option<BaseFinalizeReport>,
     pub snapshot: Option<SnapshotResult>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BaseCreateReport {
+    pub provision: BaseProvisionReport,
+    pub sealed: BaseResumeReport,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -155,13 +179,70 @@ pub struct BranchPowershellReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct BranchFileRootReport {
+    pub project: String,
+    pub branch_id: String,
+    pub vm_uuid: String,
+    pub guest_exchange_root: String,
+    pub directory_creation_policy: &'static str,
+    pub prohibited_scope: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BranchFileTransferEntry {
+    pub guest_relative_path: String,
+    pub host_path: PathBuf,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BranchFileTransferReport {
+    pub project: String,
+    pub branch_id: String,
+    pub vm_uuid: String,
+    pub direction: &'static str,
+    pub kind: String,
+    pub guest_exchange_root: String,
+    pub guest_relative_path: String,
+    pub host_path: PathBuf,
+    pub created_directories: bool,
+    pub overwrite: bool,
+    pub file_count: usize,
+    pub total_size_bytes: u64,
+    pub files: Vec<BranchFileTransferEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ExchangeInspection {
+    exchange_root: String,
+    guest_path: String,
+    requested_relative_path: String,
+    kind: String,
+    directories: Vec<String>,
+    files: Vec<ExchangeInspectionFile>,
+    total_size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ExchangeInspectionFile {
+    relative_path: String,
+    guest_path: String,
+    size_bytes: u64,
+    sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DestroyReport {
     pub project: String,
     pub resource_kind: String,
     pub resource_id: String,
     pub vm_uuid: String,
     pub reclaimed_bytes: u64,
-    pub delete_progress: ProgressReport,
+    pub delete_progress: Option<ProgressReport>,
+    pub host_network_delete_progress: Option<ProgressReport>,
+    pub cleanup_complete: bool,
+    pub next_step: Option<String>,
     pub resource_directory: PathBuf,
 }
 
@@ -270,6 +351,9 @@ pub struct AgentTcpTransportReport {
     pub firewall_rule_name: String,
     pub token_credential_id: String,
     pub encrypted: bool,
+    pub tls_server_name: String,
+    pub ca_certificate_sha256: String,
+    pub client_certificate_sha256: String,
     pub agent_status: Value,
     pub warning: &'static str,
 }
@@ -281,6 +365,100 @@ pub struct AgentTcpControlReport {
     pub host_endpoint: String,
     pub operation: String,
     pub data: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentDiagnosticsReport {
+    pub project: String,
+    pub branch_id: String,
+    pub vm_uuid: String,
+    pub data: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KdnetPrepareReport {
+    pub project: String,
+    pub branch_id: String,
+    pub vm_uuid: String,
+    pub attachment: HostOnlyAttachmentReport,
+    pub target_fixed_endpoint: String,
+    pub debugger_endpoint: String,
+    pub uplink_ip: String,
+    pub forwarding_model: &'static str,
+    pub kdnet_guest_configuration_performed: bool,
+    pub guest_script: KdnetGuestScriptFile,
+    pub suggested_branch_command: String,
+    pub external_debugger_command_template: String,
+    pub host_debugger_started: bool,
+    pub security_warning: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KdnetGuestScriptFile {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub reused: bool,
+    pub overwritten: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KdnetGuestScriptReport {
+    pub project: String,
+    pub branch_id: String,
+    pub guest_script: KdnetGuestScriptFile,
+    pub suggested_branch_command: String,
+    pub guest_configuration_performed: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct KdnetGuestScriptOptions {
+    pub output: Option<PathBuf>,
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HostNetworkProvisionReport {
+    pub project: String,
+    pub branch_id: String,
+    pub vm_uuid: String,
+    pub reused: bool,
+    pub network: HostOnlyNetworkState,
+    pub ownership: HostNetworkResourceRecord,
+    pub next_step: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KdnetStatusReport {
+    pub stored: BranchKdnetRelayRecord,
+    pub primary_nic: NetworkAdapterState,
+    pub secondary_nic: NetworkAdapterState,
+    pub primary_unchanged: bool,
+    pub secondary_unchanged: bool,
+    pub host_interface_present: bool,
+    pub host_network_unchanged: bool,
+    pub relay_socket_owned: bool,
+    pub host_debugger_started: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KdnetRelayRunReport {
+    pub project: String,
+    pub branch_id: String,
+    pub stats: KdnetRelayStats,
+    pub host_debugger_started: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KdnetConnectionReport {
+    pub project: String,
+    pub branch_id: String,
+    pub transport: &'static str,
+    pub debugger_port: u16,
+    pub manual_host_command: String,
+    pub host_debugger_started: bool,
+    pub key_persisted_by_winbranch: bool,
+    pub warning: &'static str,
 }
 
 #[derive(Debug, Deserialize)]
@@ -304,6 +482,38 @@ struct GuestAuthentication<'a> {
 }
 
 #[derive(Debug, Clone)]
+struct AgentTlsMaterial {
+    directory: PathBuf,
+    server_name: String,
+    ca_certificate_sha256: String,
+    server_certificate_sha256: String,
+    server_private_key_sha256: String,
+    client_certificate_sha256: String,
+}
+
+impl AgentTlsMaterial {
+    fn ca_certificate(&self) -> PathBuf {
+        self.directory.join("ca.der")
+    }
+
+    fn server_certificate(&self) -> PathBuf {
+        self.directory.join("server-cert.der")
+    }
+
+    fn server_private_key(&self) -> PathBuf {
+        self.directory.join("server-key.der")
+    }
+
+    fn client_certificate(&self) -> PathBuf {
+        self.directory.join("client-cert.der")
+    }
+
+    fn client_private_key(&self) -> PathBuf {
+        self.directory.join("client-key.der")
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct LoadedBaseSpec {
     pub spec: BaseSpec,
     pub hash: String,
@@ -314,16 +524,27 @@ pub struct LoadedBaseSpec {
 pub struct NativeOrchestrator {
     store: StateStore,
     workspace: PathBuf,
-    backend_factory: fn() -> Result<Box<dyn VBoxBackend>>,
+    backend_factory: fn() -> Result<Box<dyn HypervisorBackend>>,
+    host_memory_reserve_mb: Option<u64>,
 }
 
 impl NativeOrchestrator {
-    pub fn new(store: StateStore, workspace: impl Into<PathBuf>) -> Self {
+    pub fn new(
+        store: StateStore,
+        workspace: impl Into<PathBuf>,
+        backend_factory: fn() -> Result<Box<dyn HypervisorBackend>>,
+    ) -> Self {
         Self {
             store,
             workspace: workspace.into(),
-            backend_factory: connect_default_backend,
+            backend_factory,
+            host_memory_reserve_mb: None,
         }
+    }
+
+    pub fn with_host_memory_reserve(mut self, reserve_mb: Option<u64>) -> Self {
+        self.host_memory_reserve_mb = reserve_mb;
+        self
     }
 
     pub fn store(&self) -> &StateStore {
@@ -394,14 +615,14 @@ impl NativeOrchestrator {
     ) -> Result<CredentialReport> {
         validate_identifier("credential", credential_id)?;
         validate_strong_password(password)?;
-        let entry = Entry::new(CREDENTIAL_SERVICE, credential_id)
-            .context("Windows Credential Manager entry creation failed")?;
-        entry
-            .set_password(password)
-            .context("Windows Credential Manager write failed")?;
-        let store_target = format!("{CREDENTIAL_SERVICE}/{credential_id}");
-        self.store
-            .save_credential_ref(credential_id, &store_target, username)?;
+        self.store.save_plaintext_credential(
+            GUEST_CREDENTIAL_KIND,
+            credential_id,
+            username,
+            password,
+        )?;
+        let store_target =
+            format!("sqlite:plaintext_credentials/{GUEST_CREDENTIAL_KIND}/{credential_id}");
         Ok(CredentialReport {
             credential_id: credential_id.to_owned(),
             username: username.map(str::to_owned),
@@ -413,17 +634,17 @@ impl NativeOrchestrator {
     pub fn show_credential(&self, credential_id: &str) -> Result<CredentialView> {
         validate_identifier("credential", credential_id)?;
         let password = self.credential_password(credential_id)?;
-        let reference = self.store.credential_ref(credential_id)?;
+        let credential = self
+            .store
+            .plaintext_credential(GUEST_CREDENTIAL_KIND, credential_id)?;
         Ok(CredentialView {
             credential_id: credential_id.to_owned(),
-            username: reference
-                .as_ref()
-                .and_then(|(_, username)| username.clone()),
+            username: credential.and_then(|credential| credential.username),
             password,
-            store_target: reference
-                .map(|(target, _)| target)
-                .unwrap_or_else(|| format!("{CREDENTIAL_SERVICE}/{credential_id}")),
-            warning: "This command intentionally reveals a VM administrator password. Do not redirect its output to logs, CI artifacts, or shell history.",
+            store_target: format!(
+                "sqlite:plaintext_credentials/{GUEST_CREDENTIAL_KIND}/{credential_id}"
+            ),
+            warning: "This command intentionally reveals a VM administrator password. The password is stored as plaintext in the project SQLite database by explicit product policy; protect the database and do not redirect this output to logs, CI artifacts, or shell history.",
         })
     }
 
@@ -433,12 +654,20 @@ impl NativeOrchestrator {
         username: &str,
     ) -> Result<CredentialReport> {
         validate_identifier("credential", credential_id)?;
-        let entry = Entry::new(CREDENTIAL_SERVICE, credential_id)
-            .context("Windows Credential Manager entry creation failed")?;
-        if entry.get_password().is_ok() {
-            let store_target = format!("{CREDENTIAL_SERVICE}/{credential_id}");
-            self.store
-                .save_credential_ref(credential_id, &store_target, Some(username))?;
+        if let Some(existing) = self
+            .store
+            .plaintext_credential(GUEST_CREDENTIAL_KIND, credential_id)?
+        {
+            let store_target =
+                format!("sqlite:plaintext_credentials/{GUEST_CREDENTIAL_KIND}/{credential_id}");
+            if existing.username.as_deref() != Some(username) {
+                self.store.save_plaintext_credential(
+                    GUEST_CREDENTIAL_KIND,
+                    credential_id,
+                    Some(username),
+                    &existing.secret,
+                )?;
+            }
             return Ok(CredentialReport {
                 credential_id: credential_id.to_owned(),
                 username: Some(username.to_owned()),
@@ -451,12 +680,14 @@ impl NativeOrchestrator {
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
-        entry
-            .set_password(&password)
-            .context("temporary credential write failed")?;
-        let store_target = format!("{CREDENTIAL_SERVICE}/{credential_id}");
-        self.store
-            .save_credential_ref(credential_id, &store_target, Some(username))?;
+        self.store.save_plaintext_credential(
+            GUEST_CREDENTIAL_KIND,
+            credential_id,
+            Some(username),
+            &password,
+        )?;
+        let store_target =
+            format!("sqlite:plaintext_credentials/{GUEST_CREDENTIAL_KIND}/{credential_id}");
         Ok(CredentialReport {
             credential_id: credential_id.to_owned(),
             username: Some(username.to_owned()),
@@ -466,11 +697,44 @@ impl NativeOrchestrator {
     }
 
     pub(crate) fn credential_password(&self, credential_id: &str) -> Result<String> {
-        let entry = Entry::new(CREDENTIAL_SERVICE, credential_id)
-            .context("Windows Credential Manager entry creation failed")?;
-        entry
-            .get_password()
-            .context("credential is missing from Windows Credential Manager")
+        self.store
+            .plaintext_credential(GUEST_CREDENTIAL_KIND, credential_id)?
+            .map(|credential| credential.secret)
+            .ok_or_else(|| {
+                anyhow!("credential {credential_id:?} is missing from the project SQLite database")
+            })
+    }
+
+    fn ensure_agent_tcp_token(&self, credential_id: &str) -> Result<String> {
+        if let Some(credential) = self
+            .store
+            .plaintext_credential(AGENT_TCP_CREDENTIAL_KIND, credential_id)?
+        {
+            return Ok(credential.secret);
+        }
+        let token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        self.store.save_plaintext_credential(
+            AGENT_TCP_CREDENTIAL_KIND,
+            credential_id,
+            None,
+            &token,
+        )?;
+        Ok(token)
+    }
+
+    fn agent_tcp_token(&self, credential_id: &str) -> Result<String> {
+        self.store
+            .plaintext_credential(AGENT_TCP_CREDENTIAL_KIND, credential_id)?
+            .map(|credential| credential.secret)
+            .ok_or_else(|| {
+                anyhow!(
+                    "agent TCP token {credential_id:?} is missing from the project SQLite database"
+                )
+            })
     }
 
     pub fn load_base_spec(&self, source: &Path) -> Result<LoadedBaseSpec> {
@@ -690,10 +954,7 @@ impl NativeOrchestrator {
         force: bool,
     ) -> Result<BranchStopReport> {
         let branch_id = self.resolve_branch_id(project, requested_branch)?;
-        let branch = self
-            .store
-            .native_branch(project, &branch_id)?
-            .ok_or_else(|| anyhow!("branch {project}/{branch_id} does not exist"))?;
+        let branch = self.native_branch_with_project_hint(project, &branch_id)?;
         let vm_uuid = branch
             .vm_uuid
             .clone()
@@ -812,10 +1073,7 @@ impl NativeOrchestrator {
         requested_branch: Option<&str>,
     ) -> Result<BranchStartReport> {
         let branch_id = self.resolve_branch_id(project, requested_branch)?;
-        let branch = self
-            .store
-            .native_branch(project, &branch_id)?
-            .ok_or_else(|| anyhow!("branch {project}/{branch_id} does not exist"))?;
+        let branch = self.native_branch_with_project_hint(project, &branch_id)?;
         if branch.state == NativeBranchState::Drifted {
             bail!("DRIFTED: refusing to start branch {branch_id}");
         }
@@ -844,10 +1102,7 @@ impl NativeOrchestrator {
                 &branch_id,
                 base_spec.resources.max_running_branches,
             )?;
-            ensure_host_memory_capacity(
-                u64::from(base_spec.vm.memory_mb),
-                base_spec.resources.min_host_free_after_start_mb,
-            )?;
+            self.enforce_host_memory_policy(u64::from(base_spec.vm.memory_mb))?;
             (false, Some(backend.start_machine(&vm_uuid)?))
         } else if initial_state.running {
             (true, None)
@@ -1072,6 +1327,20 @@ impl NativeOrchestrator {
                 .unwrap_or(&base_spec.windows.username),
             password: &password,
         };
+        let (one_shot_agent, expected_agent_hash) = self.stage_current_agent(
+            backend.as_ref(),
+            &authentication,
+            &base_spec,
+            Duration::from_secs(300),
+        )?;
+        self.ensure_current_agent_service(
+            backend.as_ref(),
+            &authentication,
+            &vm_uuid,
+            &base_spec.guest_agent.service_name,
+            &one_shot_agent,
+            &expected_agent_hash,
+        )?;
         let privilege = self.agent_service_call(
             backend.as_ref(),
             &authentication,
@@ -1138,6 +1407,521 @@ impl NativeOrchestrator {
         })
     }
 
+    pub fn branch_file_root(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+    ) -> Result<BranchFileRootReport> {
+        let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        let branch = self
+            .store
+            .native_branch(project, &branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} does not exist"))?;
+        let vm_uuid = branch
+            .vm_uuid
+            .ok_or_else(|| anyhow!("branch VM UUID is missing"))?;
+        Ok(BranchFileRootReport {
+            project: project.to_owned(),
+            branch_id: branch_id.clone(),
+            vm_uuid,
+            guest_exchange_root: exchange_guest_root(project, &branch_id)?,
+            directory_creation_policy: "--create-dirs may create directories only below this branch exchange root",
+            prohibited_scope: "absolute guest paths, parent traversal, reparse points, and every path outside the exchange root are always rejected",
+        })
+    }
+
+    pub fn branch_file_put(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        host_source: &Path,
+        guest_relative_path: &str,
+        create_directories: bool,
+        overwrite: bool,
+    ) -> Result<BranchFileTransferReport> {
+        let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        let guest_relative_path = normalize_exchange_relative(guest_relative_path)?;
+        let plan = build_host_source_plan(&self.workspace, host_source)?;
+        let branch = self
+            .store
+            .native_branch(project, &branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} does not exist"))?;
+        ensure_file_exchange_branch_state(branch.state)?;
+        let vm_uuid = branch
+            .vm_uuid
+            .clone()
+            .ok_or_else(|| anyhow!("branch VM UUID is missing"))?;
+        let base = self
+            .store
+            .native_base(project, &branch.base_id)?
+            .ok_or_else(|| anyhow!("branch base {project}/{} does not exist", branch.base_id))?;
+        let base_spec: BaseSpec =
+            serde_json::from_value(base.spec).context("stored base specification is invalid")?;
+        let backend = (self.backend_factory)()?;
+        self.ensure_branch_running(
+            backend.as_ref(),
+            &vm_uuid,
+            base_spec.timeouts.guest_control_seconds,
+            project,
+            &branch_id,
+            base_spec.resources.max_running_branches,
+        )?;
+        let credential = self.ensure_credential(
+            &base_spec.windows.credential_id,
+            &base_spec.windows.username,
+        )?;
+        let password = self.credential_password(&base_spec.windows.credential_id)?;
+        let authentication = GuestAuthentication {
+            machine_id: &vm_uuid,
+            user: credential
+                .username
+                .as_deref()
+                .unwrap_or(&base_spec.windows.username),
+            password: &password,
+        };
+        let (one_shot_agent, expected_agent_hash) = self.stage_current_agent(
+            backend.as_ref(),
+            &authentication,
+            &base_spec,
+            Duration::from_secs(300),
+        )?;
+        self.ensure_current_agent_service(
+            backend.as_ref(),
+            &authentication,
+            &vm_uuid,
+            &base_spec.guest_agent.service_name,
+            &one_shot_agent,
+            &expected_agent_hash,
+        )?;
+
+        if plan.kind == "directory" {
+            self.prepare_exchange_item(
+                backend.as_ref(),
+                &authentication,
+                project,
+                &branch_id,
+                &guest_relative_path,
+                "directory",
+                create_directories,
+                false,
+            )?;
+            for directory in plan.directories.iter().filter(|value| !value.is_empty()) {
+                let guest_directory = join_exchange_relative(&guest_relative_path, directory)?;
+                self.prepare_exchange_item(
+                    backend.as_ref(),
+                    &authentication,
+                    project,
+                    &branch_id,
+                    &guest_directory,
+                    "directory",
+                    create_directories,
+                    false,
+                )?;
+            }
+        }
+
+        let mut transferred = Vec::with_capacity(plan.files.len());
+        for file in &plan.files {
+            let destination = if plan.kind == "file" {
+                guest_relative_path.clone()
+            } else {
+                join_exchange_relative(&guest_relative_path, &file.relative_path)?
+            };
+            let temporary = exchange_upload_temporary(&destination);
+            let prepared = self.prepare_exchange_item(
+                backend.as_ref(),
+                &authentication,
+                project,
+                &branch_id,
+                &temporary,
+                "file",
+                create_directories,
+                false,
+            )?;
+            let expected_guest_path = exchange_guest_path(project, &branch_id, &temporary)?;
+            let actual_guest_path = prepared
+                .get("guest_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("agent exchange prepare response omitted guest_path"))?;
+            if !actual_guest_path.eq_ignore_ascii_case(&expected_guest_path) {
+                bail!(
+                    "agent exchange path drift: expected {expected_guest_path:?}, got {actual_guest_path:?}"
+                );
+            }
+            let copy_result = copy_to_guest(
+                backend.as_ref(),
+                &authentication,
+                &host_path_for_vbox(&file.host_path),
+                &expected_guest_path,
+                Duration::from_secs(300),
+            );
+            if let Err(error) = copy_result {
+                let _ = self.abort_exchange_upload(
+                    backend.as_ref(),
+                    &authentication,
+                    project,
+                    &branch_id,
+                    &temporary,
+                );
+                return Err(error);
+            }
+            let staged_inspection = self.inspect_exchange_item(
+                backend.as_ref(),
+                &authentication,
+                project,
+                &branch_id,
+                &temporary,
+            )?;
+            let [staged] = staged_inspection.files.as_slice() else {
+                bail!("uploaded exchange file did not inspect as exactly one regular file");
+            };
+            validate_exchange_inspection(project, &branch_id, &temporary, &staged_inspection)?;
+            if staged_inspection.kind != "file"
+                || staged.size_bytes != file.size_bytes
+                || !staged.sha256.eq_ignore_ascii_case(&file.sha256)
+            {
+                let _ = self.abort_exchange_upload(
+                    backend.as_ref(),
+                    &authentication,
+                    project,
+                    &branch_id,
+                    &temporary,
+                );
+                bail!(
+                    "uploaded file verification failed for {destination:?}: host {} bytes/{}, guest {} bytes/{}",
+                    file.size_bytes,
+                    file.sha256,
+                    staged.size_bytes,
+                    staged.sha256
+                );
+            }
+            if let Err(error) = self.commit_exchange_upload(
+                backend.as_ref(),
+                &authentication,
+                project,
+                &branch_id,
+                &temporary,
+                &destination,
+                &file.sha256,
+                file.size_bytes,
+                overwrite,
+            ) {
+                let _ = self.abort_exchange_upload(
+                    backend.as_ref(),
+                    &authentication,
+                    project,
+                    &branch_id,
+                    &temporary,
+                );
+                return Err(error);
+            }
+            let inspection = self.inspect_exchange_item(
+                backend.as_ref(),
+                &authentication,
+                project,
+                &branch_id,
+                &destination,
+            )?;
+            let [verified] = inspection.files.as_slice() else {
+                bail!("committed exchange file did not inspect as exactly one regular file");
+            };
+            validate_exchange_inspection(project, &branch_id, &destination, &inspection)?;
+            if verified.size_bytes != file.size_bytes
+                || !verified.sha256.eq_ignore_ascii_case(&file.sha256)
+            {
+                bail!("committed exchange file failed final verification");
+            }
+            transferred.push(BranchFileTransferEntry {
+                guest_relative_path: destination,
+                host_path: file.host_path.clone(),
+                size_bytes: file.size_bytes,
+                sha256: file.sha256.clone(),
+            });
+        }
+        let final_inspection = self.inspect_exchange_item(
+            backend.as_ref(),
+            &authentication,
+            project,
+            &branch_id,
+            &guest_relative_path,
+        )?;
+        validate_exchange_inspection(project, &branch_id, &guest_relative_path, &final_inspection)?;
+        drop(password);
+        Ok(BranchFileTransferReport {
+            project: project.to_owned(),
+            branch_id: branch_id.clone(),
+            vm_uuid,
+            direction: "host_to_guest",
+            kind: plan.kind.to_owned(),
+            guest_exchange_root: exchange_guest_root(project, &branch_id)?,
+            guest_relative_path,
+            host_path: plan.root,
+            created_directories: create_directories,
+            overwrite,
+            file_count: transferred.len(),
+            total_size_bytes: transferred.iter().map(|entry| entry.size_bytes).sum(),
+            files: transferred,
+        })
+    }
+
+    pub fn branch_file_get(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        guest_relative_path: &str,
+        host_destination: &Path,
+        create_directories: bool,
+        overwrite: bool,
+    ) -> Result<BranchFileTransferReport> {
+        let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        let guest_relative_path = normalize_exchange_relative(guest_relative_path)?;
+        let branch = self
+            .store
+            .native_branch(project, &branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} does not exist"))?;
+        ensure_file_exchange_branch_state(branch.state)?;
+        let vm_uuid = branch
+            .vm_uuid
+            .clone()
+            .ok_or_else(|| anyhow!("branch VM UUID is missing"))?;
+        let base = self
+            .store
+            .native_base(project, &branch.base_id)?
+            .ok_or_else(|| anyhow!("branch base {project}/{} does not exist", branch.base_id))?;
+        let base_spec: BaseSpec =
+            serde_json::from_value(base.spec).context("stored base specification is invalid")?;
+        let backend = (self.backend_factory)()?;
+        self.ensure_branch_running(
+            backend.as_ref(),
+            &vm_uuid,
+            base_spec.timeouts.guest_control_seconds,
+            project,
+            &branch_id,
+            base_spec.resources.max_running_branches,
+        )?;
+        let credential = self.ensure_credential(
+            &base_spec.windows.credential_id,
+            &base_spec.windows.username,
+        )?;
+        let password = self.credential_password(&base_spec.windows.credential_id)?;
+        let authentication = GuestAuthentication {
+            machine_id: &vm_uuid,
+            user: credential
+                .username
+                .as_deref()
+                .unwrap_or(&base_spec.windows.username),
+            password: &password,
+        };
+        let (one_shot_agent, expected_agent_hash) = self.stage_current_agent(
+            backend.as_ref(),
+            &authentication,
+            &base_spec,
+            Duration::from_secs(300),
+        )?;
+        self.ensure_current_agent_service(
+            backend.as_ref(),
+            &authentication,
+            &vm_uuid,
+            &base_spec.guest_agent.service_name,
+            &one_shot_agent,
+            &expected_agent_hash,
+        )?;
+        let inspection = self.inspect_exchange_item(
+            backend.as_ref(),
+            &authentication,
+            project,
+            &branch_id,
+            &guest_relative_path,
+        )?;
+        validate_exchange_inspection(project, &branch_id, &guest_relative_path, &inspection)?;
+        if inspection.files.len() + inspection.directories.len() > MAX_EXCHANGE_FILES
+            || inspection.total_size_bytes > MAX_EXCHANGE_BYTES
+        {
+            bail!("guest exchange manifest exceeds host safety limits");
+        }
+        let destination = resolve_host_destination(&self.workspace, host_destination);
+        let mut transferred = Vec::with_capacity(inspection.files.len());
+        if inspection.kind == "file" {
+            prepare_host_file_destination(&destination, create_directories, overwrite)?;
+            let file = inspection
+                .files
+                .first()
+                .ok_or_else(|| anyhow!("guest file manifest is empty"))?;
+            let guest_source = exchange_guest_path(project, &branch_id, &guest_relative_path)?;
+            copy_guest_file_verified(
+                backend.as_ref(),
+                &authentication,
+                &guest_source,
+                &destination,
+                file,
+            )?;
+            transferred.push(BranchFileTransferEntry {
+                guest_relative_path: guest_relative_path.clone(),
+                host_path: destination.clone(),
+                size_bytes: file.size_bytes,
+                sha256: file.sha256.clone(),
+            });
+        } else if inspection.kind == "directory" {
+            prepare_host_directory_destination(&destination, create_directories)?;
+            for directory in &inspection.directories {
+                let relative = safe_exchange_manifest_relative(directory, true)?;
+                let host_directory = destination.join(relative);
+                prepare_host_directory_destination(&host_directory, create_directories)?;
+            }
+            for file in &inspection.files {
+                let relative = safe_exchange_manifest_relative(&file.relative_path, false)?;
+                let host_file = destination.join(&relative);
+                prepare_host_file_destination(&host_file, create_directories, overwrite)?;
+                let guest_file_relative =
+                    join_exchange_relative(&guest_relative_path, &file.relative_path)?;
+                let guest_source = exchange_guest_path(project, &branch_id, &guest_file_relative)?;
+                copy_guest_file_verified(
+                    backend.as_ref(),
+                    &authentication,
+                    &guest_source,
+                    &host_file,
+                    file,
+                )?;
+                transferred.push(BranchFileTransferEntry {
+                    guest_relative_path: guest_file_relative,
+                    host_path: host_file,
+                    size_bytes: file.size_bytes,
+                    sha256: file.sha256.clone(),
+                });
+            }
+        } else {
+            bail!("agent returned an unsupported exchange item kind");
+        }
+        drop(password);
+        let host_path = if destination.exists() {
+            fs::canonicalize(&destination)?
+        } else {
+            destination
+        };
+        Ok(BranchFileTransferReport {
+            project: project.to_owned(),
+            branch_id: branch_id.clone(),
+            vm_uuid,
+            direction: "guest_to_host",
+            kind: inspection.kind,
+            guest_exchange_root: exchange_guest_root(project, &branch_id)?,
+            guest_relative_path,
+            host_path,
+            created_directories: create_directories,
+            overwrite,
+            file_count: transferred.len(),
+            total_size_bytes: transferred.iter().map(|entry| entry.size_bytes).sum(),
+            files: transferred,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_exchange_item(
+        &self,
+        backend: &dyn HypervisorBackend,
+        authentication: &GuestAuthentication<'_>,
+        project: &str,
+        branch: &str,
+        relative_path: &str,
+        kind: &str,
+        create_directories: bool,
+        overwrite: bool,
+    ) -> Result<Value> {
+        Ok(self
+            .agent_service_call(
+                backend,
+                authentication,
+                "file.exchange.prepare",
+                json!({
+                    "project": project,
+                    "branch": branch,
+                    "relative_path": relative_path,
+                    "kind": kind,
+                    "create_directories": create_directories,
+                    "overwrite": overwrite,
+                }),
+                Duration::from_secs(120),
+            )?
+            .data)
+    }
+
+    fn inspect_exchange_item(
+        &self,
+        backend: &dyn HypervisorBackend,
+        authentication: &GuestAuthentication<'_>,
+        project: &str,
+        branch: &str,
+        relative_path: &str,
+    ) -> Result<ExchangeInspection> {
+        let response = self.agent_service_call(
+            backend,
+            authentication,
+            "file.exchange.inspect",
+            json!({
+                "project": project,
+                "branch": branch,
+                "relative_path": relative_path,
+            }),
+            Duration::from_secs(300),
+        )?;
+        serde_json::from_value(response.data).context("agent exchange manifest is invalid")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_exchange_upload(
+        &self,
+        backend: &dyn HypervisorBackend,
+        authentication: &GuestAuthentication<'_>,
+        project: &str,
+        branch: &str,
+        temporary_relative_path: &str,
+        destination_relative_path: &str,
+        sha256: &str,
+        size_bytes: u64,
+        overwrite: bool,
+    ) -> Result<Value> {
+        Ok(self
+            .agent_service_call(
+                backend,
+                authentication,
+                "file.exchange.commit",
+                json!({
+                    "project": project,
+                    "branch": branch,
+                    "temporary_relative_path": temporary_relative_path,
+                    "destination_relative_path": destination_relative_path,
+                    "sha256": sha256,
+                    "size_bytes": size_bytes,
+                    "overwrite": overwrite,
+                }),
+                Duration::from_secs(120),
+            )?
+            .data)
+    }
+
+    fn abort_exchange_upload(
+        &self,
+        backend: &dyn HypervisorBackend,
+        authentication: &GuestAuthentication<'_>,
+        project: &str,
+        branch: &str,
+        temporary_relative_path: &str,
+    ) -> Result<Value> {
+        Ok(self
+            .agent_service_call(
+                backend,
+                authentication,
+                "file.exchange.abort",
+                json!({
+                    "project": project,
+                    "branch": branch,
+                    "temporary_relative_path": temporary_relative_path,
+                }),
+                Duration::from_secs(60),
+            )?
+            .data)
+    }
+
     pub fn destroy_branch(
         &self,
         project: &str,
@@ -1164,9 +1948,15 @@ impl NativeOrchestrator {
             bail!("stop the branch WinDbg process before destroying the VM");
         }
         let backend = (self.backend_factory)()?;
-        let state = backend.machine_state(&vm_uuid)?;
-        if !state.powered_off || state.saved {
-            bail!("branch destroy requires cold PoweredOff state");
+        let machine_registered = backend
+            .list_machines()?
+            .iter()
+            .any(|machine| machine.id == vm_uuid);
+        if machine_registered {
+            let state = backend.machine_state(&vm_uuid)?;
+            if (!state.powered_off && !state.aborted) || state.saved {
+                bail!("branch destroy requires cold PoweredOff or failed Aborted state");
+            }
         }
         let resource_directory = self
             .workspace
@@ -1181,22 +1971,105 @@ impl NativeOrchestrator {
             .join("vms")
             .join(project)
             .join("branches");
-        let validated_directory =
-            validate_owned_resource_directory(&resource_root, &resource_directory, branch_id)?;
-        let reclaimed_bytes = directory_size(&validated_directory)?;
-        let delete_progress = backend.delete_owned_machine(&OwnedMachineDeleteSpec {
-            machine_id: vm_uuid.clone(),
-            expected_name: branch.clone_name.clone(),
-            allowed_groups: vec![
-                "/WinBranch/Branches".to_owned(),
-                "/WinBranch/Templates".to_owned(),
-            ],
-            ownership_key: "WinBranch/Ownership".to_owned(),
-            expected_ownership_value: format!(
-                "winbranch/{project}/branch/{branch_id}/{}",
-                branch.recipe_hash
-            ),
-        })?;
+        let validated_directory = validate_owned_resource_directory_allow_missing(
+            &resource_root,
+            &resource_directory,
+            branch_id,
+        )?;
+        let reclaimed_bytes = if validated_directory.exists() {
+            directory_size(&validated_directory)?
+        } else {
+            0
+        };
+        let owned_host_network = if let Some(network) =
+            self.store.host_network_resource(project, branch_id)?
+        {
+            let live = backend
+                .host_only_networks()?
+                .into_iter()
+                .find(|candidate| candidate.id == network.host_interface_id);
+            if let Some(live) = live {
+                if live.name != network.host_interface_name
+                    || live.network_name != network.host_network_name
+                    || live.host_ip != network.host_only_ip
+                    || live.network_mask != network.network_mask
+                {
+                    bail!(
+                        "DRIFTED: project-owned KDNET host-only interface differs from its SQLite ownership record"
+                    );
+                }
+                let dhcp_matches = live.dhcp_server_ip == network.dhcp_server_ip
+                    && live.lower_ip == network.dhcp_lower_ip
+                    && live.upper_ip == network.dhcp_upper_ip;
+                let dhcp_was_already_removed = !live.dhcp_enabled
+                    && live.dhcp_server_ip.is_empty()
+                    && live.lower_ip.is_empty()
+                    && live.upper_ip.is_empty();
+                if !dhcp_matches && !dhcp_was_already_removed {
+                    bail!(
+                        "DRIFTED: project-owned KDNET DHCP configuration differs from its SQLite ownership record"
+                    );
+                }
+                for machine in backend.list_machines()? {
+                    if machine.id == vm_uuid {
+                        continue;
+                    }
+                    for slot in 0..8 {
+                        let adapter = backend.network_adapter_state(&machine.id, slot)?;
+                        if adapter.enabled && adapter.host_only_network == live.name {
+                            bail!(
+                                "refusing to remove project host-only interface {:?}; unrelated VM {} NIC{} uses it",
+                                live.name,
+                                machine.id,
+                                slot + 1
+                            );
+                        }
+                    }
+                }
+                Some(live)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let delete_progress = if machine_registered {
+            Some(backend.delete_owned_machine(&OwnedMachineDeleteSpec {
+                machine_id: vm_uuid.clone(),
+                expected_name: branch.clone_name.clone(),
+                allowed_groups: vec![
+                    "/WinBranch/Branches".to_owned(),
+                    "/WinBranch/Templates".to_owned(),
+                ],
+                ownership_key: "WinBranch/Ownership".to_owned(),
+                expected_ownership_value: format!(
+                    "winbranch/{project}/branch/{branch_id}/{}",
+                    branch.recipe_hash
+                ),
+            })?)
+        } else {
+            None
+        };
+        if owned_host_network.is_some() {
+            if validated_directory.exists() {
+                fs::remove_dir_all(&validated_directory)?;
+            }
+            self.store.delete_native_branch_record(project, branch_id)?;
+            return Ok(DestroyReport {
+                project: project.to_owned(),
+                resource_kind: "branch".to_owned(),
+                resource_id: branch_id.to_owned(),
+                vm_uuid,
+                reclaimed_bytes,
+                delete_progress,
+                host_network_delete_progress: None,
+                cleanup_complete: false,
+                next_step: Some(format!(
+                    "Run from an Administrator PowerShell only after this command exits: winbranch host-network cleanup --project {project} --branch {branch_id} --confirm"
+                )),
+                resource_directory: validated_directory,
+            });
+        }
         if validated_directory.exists() {
             fs::remove_dir_all(&validated_directory)?;
         }
@@ -1208,6 +2081,126 @@ impl NativeOrchestrator {
             vm_uuid,
             reclaimed_bytes,
             delete_progress,
+            host_network_delete_progress: None,
+            cleanup_complete: true,
+            next_step: None,
+            resource_directory: validated_directory,
+        })
+    }
+
+    pub fn cleanup_branch_host_network(
+        &self,
+        project: &str,
+        branch_id: &str,
+        confirm: bool,
+    ) -> Result<DestroyReport> {
+        if !confirm {
+            bail!("host-network cleanup requires --confirm");
+        }
+        validate_identifier("project", project)?;
+        validate_identifier("branch", branch_id)?;
+        let network = self
+            .store
+            .host_network_resource(project, branch_id)?
+            .ok_or_else(|| anyhow!("branch has no pending project-owned host-only network"))?;
+        let vm_uuid = network.vm_uuid.clone();
+        if vm_uuid.eq_ignore_ascii_case("e0b26239-4e20-4e3d-bff0-e44798844d54") {
+            bail!("refusing to clean resources associated with the unrelated Kali VM");
+        }
+        let backend = (self.backend_factory)()?;
+        if backend
+            .list_machines()?
+            .iter()
+            .any(|machine| machine.id == vm_uuid)
+        {
+            bail!(
+                "PRIVILEGE_ORDER_VIOLATION: branch VM is still registered; exit this Administrator terminal and run branch destroy from a normal non-administrator PowerShell first"
+            );
+        }
+        let live = backend
+            .host_only_networks()?
+            .into_iter()
+            .find(|candidate| candidate.id == network.host_interface_id);
+        let host_network_delete_progress = if let Some(live) = live {
+            if live.name != network.host_interface_name
+                || live.network_name != network.host_network_name
+                || live.host_ip != network.host_only_ip
+                || live.network_mask != network.network_mask
+            {
+                bail!(
+                    "DRIFTED: project-owned KDNET host-only interface differs from its SQLite ownership record"
+                );
+            }
+            let dhcp_matches = live.dhcp_server_ip == network.dhcp_server_ip
+                && live.lower_ip == network.dhcp_lower_ip
+                && live.upper_ip == network.dhcp_upper_ip;
+            let dhcp_was_already_removed = !live.dhcp_enabled
+                && live.dhcp_server_ip.is_empty()
+                && live.lower_ip.is_empty()
+                && live.upper_ip.is_empty();
+            if !dhcp_matches && !dhcp_was_already_removed {
+                bail!(
+                    "DRIFTED: project-owned KDNET DHCP configuration differs from its SQLite ownership record"
+                );
+            }
+            for machine in backend.list_machines()? {
+                for slot in 0..8 {
+                    let adapter = backend.network_adapter_state(&machine.id, slot)?;
+                    if adapter.enabled && adapter.host_only_network == live.name {
+                        bail!(
+                            "refusing to remove project host-only interface {:?}; VM {} NIC{} uses it",
+                            live.name,
+                            machine.id,
+                            slot + 1
+                        );
+                    }
+                }
+            }
+            Some(backend.remove_host_only_network(&live.id)?)
+        } else {
+            None
+        };
+        let resource_directory = self
+            .workspace
+            .join("state")
+            .join("vms")
+            .join(project)
+            .join("branches")
+            .join(branch_id);
+        let resource_root = self
+            .workspace
+            .join("state")
+            .join("vms")
+            .join(project)
+            .join("branches");
+        let validated_directory = validate_owned_resource_directory_allow_missing(
+            &resource_root,
+            &resource_directory,
+            branch_id,
+        )?;
+        let reclaimed_bytes = if validated_directory.exists() {
+            directory_size(&validated_directory)?
+        } else {
+            0
+        };
+        if validated_directory.exists() {
+            fs::remove_dir_all(&validated_directory)?;
+        }
+        self.store
+            .delete_host_network_resource(project, branch_id)?;
+        if self.store.native_branch(project, branch_id)?.is_some() {
+            self.store.delete_native_branch_record(project, branch_id)?;
+        }
+        Ok(DestroyReport {
+            project: project.to_owned(),
+            resource_kind: "branch+host-network".to_owned(),
+            resource_id: branch_id.to_owned(),
+            vm_uuid,
+            reclaimed_bytes,
+            delete_progress: None,
+            host_network_delete_progress,
+            cleanup_complete: true,
+            next_step: None,
             resource_directory: validated_directory,
         })
     }
@@ -1274,19 +2267,9 @@ impl NativeOrchestrator {
         )?;
 
         let token_credential_id = format!("{project}/{branch_id}");
-        let token_entry = Entry::new(AGENT_TCP_CREDENTIAL_SERVICE, &token_credential_id)
-            .context("agent TCP Credential Manager entry creation failed")?;
-        let token = token_entry.get_password().unwrap_or_else(|_| {
-            format!(
-                "{}{}",
-                uuid::Uuid::new_v4().simple(),
-                uuid::Uuid::new_v4().simple()
-            )
-        });
-        token_entry
-            .set_password(&token)
-            .context("agent TCP token persistence failed")?;
+        let token = self.ensure_agent_tcp_token(&token_credential_id)?;
         let token_sha256 = sha256_string(&token);
+        let tls_material = ensure_agent_tls_material(&self.workspace, project, &branch_id)?;
         let nat_rule_name = format!("winbranch-agent-{branch_id}");
         let firewall_rule_name = format!("WinBranch-Agent-{branch_id}");
 
@@ -1319,6 +2302,30 @@ impl NativeOrchestrator {
                 }
             }
         }
+        let staged_ca = format!(r"C:\ProgramData\WinBranch\bootstrap\{branch_id}-agent-ca.der");
+        let staged_server_certificate =
+            format!(r"C:\ProgramData\WinBranch\bootstrap\{branch_id}-agent-server-cert.der");
+        let staged_server_private_key =
+            format!(r"C:\ProgramData\WinBranch\bootstrap\{branch_id}-agent-server-key.der");
+        for (host, guest) in [
+            (tls_material.ca_certificate(), staged_ca.as_str()),
+            (
+                tls_material.server_certificate(),
+                staged_server_certificate.as_str(),
+            ),
+            (
+                tls_material.server_private_key(),
+                staged_server_private_key.as_str(),
+            ),
+        ] {
+            copy_to_guest(
+                backend.as_ref(),
+                &authentication,
+                &host_path_for_vbox(&host),
+                guest,
+                Duration::from_secs(120),
+            )?;
+        }
         let configured = self.agent_service_call_file(
             backend.as_ref(),
             &authentication,
@@ -1327,6 +2334,13 @@ impl NativeOrchestrator {
                 "guest_port": guest_port,
                 "token_sha256": token_sha256,
                 "firewall_rule": firewall_rule_name,
+                "tls_server_name": tls_material.server_name,
+                "staged_ca_certificate_path": staged_ca,
+                "staged_server_certificate_path": staged_server_certificate,
+                "staged_server_private_key_path": staged_server_private_key,
+                "ca_certificate_sha256": tls_material.ca_certificate_sha256,
+                "server_certificate_sha256": tls_material.server_certificate_sha256,
+                "server_private_key_sha256": tls_material.server_private_key_sha256,
             }),
             Duration::from_secs(120),
         )?;
@@ -1348,7 +2362,7 @@ impl NativeOrchestrator {
         if powered_off.saved {
             bail!("agent TCP NAT configuration reached Saved instead of PoweredOff");
         }
-        let rule = winbranch_vbox_backend::NatRedirectRule {
+        let rule = NatRedirectRule {
             name: nat_rule_name.clone(),
             protocol: "tcp".to_owned(),
             host_ip: "127.0.0.1".to_owned(),
@@ -1357,10 +2371,7 @@ impl NativeOrchestrator {
             guest_port,
         };
         backend.configure_nat_redirect(&vm_uuid, &rule, true)?;
-        ensure_host_memory_capacity(
-            u64::from(base_spec.vm.memory_mb),
-            base_spec.resources.min_host_free_after_start_mb,
-        )?;
+        self.enforce_host_memory_policy(u64::from(base_spec.vm.memory_mb))?;
         backend.start_machine(&vm_uuid)?;
         wait_for_guest_additions(
             backend.as_ref(),
@@ -1377,12 +2388,16 @@ impl NativeOrchestrator {
             &nat_rule_name,
             &firewall_rule_name,
             &token_credential_id,
-            false,
+            true,
+            &tls_material.server_name,
+            &tls_material.ca_certificate_sha256,
+            &tls_material.client_certificate_sha256,
         )?;
         thread::sleep(Duration::from_secs(2));
         let health = tcp_agent_call(
             host_port,
             &token,
+            &tls_material,
             "health",
             Value::Null,
             Duration::from_secs(30),
@@ -1399,9 +2414,12 @@ impl NativeOrchestrator {
             nat_rule_name,
             firewall_rule_name,
             token_credential_id,
-            encrypted: false,
+            encrypted: true,
+            tls_server_name: tls_material.server_name,
+            ca_certificate_sha256: tls_material.ca_certificate_sha256,
+            client_certificate_sha256: tls_material.client_certificate_sha256,
             agent_status: json!({"configuration": configured.data, "health": health.data}),
-            warning: "The endpoint is bound to host loopback and token-authenticated, but transport encryption is not yet enabled. Do not rebind it to a LAN address.",
+            warning: "The endpoint is bound to host loopback and protected by branch-owned mutual TLS plus a token. Do not rebind the NAT rule or guest firewall to a LAN address.",
         })
     }
 
@@ -1424,13 +2442,12 @@ impl NativeOrchestrator {
             .branch_agent_transport(project, &branch_id)?
             .ok_or_else(|| anyhow!("agent TCP is not configured for branch {branch_id}"))?;
         let agent_status = if transport.enabled {
-            let token = Entry::new(AGENT_TCP_CREDENTIAL_SERVICE, &transport.token_credential_id)
-                .context("agent TCP Credential Manager entry creation failed")?
-                .get_password()
-                .context("agent TCP token is missing from Credential Manager")?;
+            let token = self.agent_tcp_token(&transport.token_credential_id)?;
+            let tls_material = tls_material_for_transport(&self.workspace, &transport)?;
             let result = tcp_agent_call(
                 transport.host_port,
                 &token,
+                &tls_material,
                 "control.tcp.status",
                 Value::Null,
                 Duration::from_secs(30),
@@ -1454,8 +2471,11 @@ impl NativeOrchestrator {
             firewall_rule_name: transport.firewall_rule_name,
             token_credential_id: transport.token_credential_id,
             encrypted: transport.encrypted,
+            tls_server_name: transport.tls_server_name,
+            ca_certificate_sha256: transport.ca_certificate_sha256,
+            client_certificate_sha256: transport.client_certificate_sha256,
             agent_status,
-            warning: "The endpoint is host-loopback only. Payload encryption is pending; token authentication and the project-owned NAT/firewall rules are mandatory.",
+            warning: "The endpoint is host-loopback only and mutual-TLS authenticated. The project-owned NAT/firewall rules and certificate fingerprints must continue to match SQLite state.",
         })
     }
 
@@ -1487,13 +2507,12 @@ impl NativeOrchestrator {
         if !initial_state.running {
             bail!("agent TCP disable requires the branch VM to be Running");
         }
-        let token = Entry::new(AGENT_TCP_CREDENTIAL_SERVICE, &transport.token_credential_id)
-            .context("agent TCP Credential Manager entry creation failed")?
-            .get_password()
-            .context("agent TCP token is missing from Credential Manager")?;
+        let token = self.agent_tcp_token(&transport.token_credential_id)?;
+        let tls_material = tls_material_for_transport(&self.workspace, &transport)?;
         let disabled = tcp_agent_call(
             transport.host_port,
             &token,
+            &tls_material,
             "control.tcp.disable",
             Value::Null,
             Duration::from_secs(30),
@@ -1529,7 +2548,7 @@ impl NativeOrchestrator {
         if powered_off.saved {
             bail!("agent TCP cleanup reached Saved instead of PoweredOff");
         }
-        let rule = winbranch_vbox_backend::NatRedirectRule {
+        let rule = NatRedirectRule {
             name: transport.nat_rule_name.clone(),
             protocol: "tcp".to_owned(),
             host_ip: transport.host_ip.clone(),
@@ -1548,12 +2567,12 @@ impl NativeOrchestrator {
             &transport.nat_rule_name,
             &transport.firewall_rule_name,
             &transport.token_credential_id,
-            false,
+            true,
+            &transport.tls_server_name,
+            &transport.ca_certificate_sha256,
+            &transport.client_certificate_sha256,
         )?;
-        ensure_host_memory_capacity(
-            u64::from(base_spec.vm.memory_mb),
-            base_spec.resources.min_host_free_after_start_mb,
-        )?;
+        self.enforce_host_memory_policy(u64::from(base_spec.vm.memory_mb))?;
         backend.start_machine(&vm_uuid)?;
         wait_for_guest_additions(
             backend.as_ref(),
@@ -1572,9 +2591,12 @@ impl NativeOrchestrator {
             nat_rule_name: transport.nat_rule_name,
             firewall_rule_name: transport.firewall_rule_name,
             token_credential_id: transport.token_credential_id,
-            encrypted: false,
+            encrypted: true,
+            tls_server_name: transport.tls_server_name,
+            ca_certificate_sha256: transport.ca_certificate_sha256,
+            client_certificate_sha256: transport.client_certificate_sha256,
             agent_status: disabled.data,
-            warning: "The project-owned guest firewall and VirtualBox NAT rules were disabled through a normal shutdown; the branch was restarted and the token remains in Credential Manager for idempotent re-enable.",
+            warning: "The project-owned guest firewall, guest TLS server keys, and VirtualBox NAT rule were removed through a normal shutdown. Host mTLS material and the SQLite plaintext token remain for idempotent re-enable.",
         })
     }
 
@@ -1586,23 +2608,87 @@ impl NativeOrchestrator {
         self.agent_tcp_control(project, requested_branch, "control.active", Value::Null)
     }
 
+    /// Read the allowlisted agent diagnostic snapshot over Guest Control.
+    /// This deliberately bypasses the optional TCP transport so it remains
+    /// usable when diagnosing TLS, NAT, listener, or replay failures.
+    pub fn agent_diagnostics(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+    ) -> Result<AgentDiagnosticsReport> {
+        let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        let branch = self
+            .store
+            .native_branch(project, &branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} does not exist"))?;
+        let vm_uuid = branch
+            .vm_uuid
+            .ok_or_else(|| anyhow!("branch VM UUID is missing"))?;
+        let base = self
+            .store
+            .native_base(project, &branch.base_id)?
+            .ok_or_else(|| anyhow!("branch base {} is missing", branch.base_id))?;
+        let base_spec: BaseSpec = serde_json::from_value(base.spec)?;
+        let backend = (self.backend_factory)()?;
+        let state = backend.machine_state(&vm_uuid)?;
+        if !state.running {
+            bail!("agent diagnostics requires the branch VM to be Running");
+        }
+        let credential = self.ensure_credential(
+            &base_spec.windows.credential_id,
+            &base_spec.windows.username,
+        )?;
+        let password = self.credential_password(&base_spec.windows.credential_id)?;
+        let authentication = GuestAuthentication {
+            machine_id: &vm_uuid,
+            user: credential
+                .username
+                .as_deref()
+                .unwrap_or(&base_spec.windows.username),
+            password: &password,
+        };
+        let response = self.agent_service_call_file(
+            backend.as_ref(),
+            &authentication,
+            "service.diagnostics",
+            Value::Null,
+            Duration::from_secs(120),
+        )?;
+        drop(password);
+        Ok(AgentDiagnosticsReport {
+            project: project.to_owned(),
+            branch_id,
+            vm_uuid,
+            data: response.data,
+        })
+    }
+
     pub fn agent_tcp_cancel(
         &self,
         project: &str,
         requested_branch: Option<&str>,
         request_id: &str,
     ) -> Result<AgentTcpControlReport> {
-        if !request_id.starts_with("tcp-")
-            || !request_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        {
-            bail!("agent TCP request id is invalid");
-        }
+        validate_tcp_request_id(request_id)?;
         self.agent_tcp_control(
             project,
             requested_branch,
             "control.cancel",
+            json!({"request_id": request_id}),
+        )
+    }
+
+    pub fn agent_tcp_journal(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        request_id: &str,
+    ) -> Result<AgentTcpControlReport> {
+        validate_tcp_request_id(request_id)?;
+        self.agent_tcp_control(
+            project,
+            requested_branch,
+            "control.journal.status",
             json!({"request_id": request_id}),
         )
     }
@@ -1620,13 +2706,12 @@ impl NativeOrchestrator {
             .branch_agent_transport(project, &branch_id)?
             .filter(|transport| transport.enabled)
             .ok_or_else(|| anyhow!("agent TCP is not enabled for branch {branch_id}"))?;
-        let token = Entry::new(AGENT_TCP_CREDENTIAL_SERVICE, &transport.token_credential_id)
-            .context("agent TCP Credential Manager entry creation failed")?
-            .get_password()
-            .context("agent TCP token is missing from Credential Manager")?;
+        let token = self.agent_tcp_token(&transport.token_credential_id)?;
+        let tls_material = tls_material_for_transport(&self.workspace, &transport)?;
         let response = tcp_agent_call(
             transport.host_port,
             &token,
+            &tls_material,
             operation,
             args,
             Duration::from_secs(30),
@@ -1681,8 +2766,8 @@ impl NativeOrchestrator {
             if !powered_off.powered_off || powered_off.saved {
                 bail!("confirmed failed base did not reach PoweredOff after recovery cleanup");
             }
-        } else if !state.powered_off || state.saved {
-            bail!("base destroy requires cold PoweredOff state");
+        } else if (!state.powered_off && !state.aborted) || state.saved {
+            bail!("base destroy requires cold PoweredOff or failed Aborted state");
         }
         let resource_root = self.workspace.join("state").join("vms").join(project);
         let resource_directory = resource_root.join(base_id);
@@ -1700,7 +2785,10 @@ impl NativeOrchestrator {
             resource_id: base_id.to_owned(),
             vm_uuid,
             reclaimed_bytes,
-            delete_progress,
+            delete_progress: Some(delete_progress),
+            host_network_delete_progress: None,
+            cleanup_complete: true,
+            next_step: None,
             resource_directory: validated_directory,
         })
     }
@@ -1807,10 +2895,7 @@ impl NativeOrchestrator {
                 branch_id,
                 base_spec.resources.max_running_branches,
             )?;
-            ensure_host_memory_capacity(
-                u64::from(base_spec.vm.memory_mb),
-                base_spec.resources.min_host_free_after_start_mb,
-            )?;
+            self.enforce_host_memory_policy(u64::from(base_spec.vm.memory_mb))?;
             self.store.update_native_branch_state(
                 project,
                 branch_id,
@@ -1894,11 +2979,19 @@ impl NativeOrchestrator {
             Duration::from_secs(120),
         )?;
         verify_update_policy_frozen(&update_policy.data, "branch")?;
+        let recovery_policy = self.agent_service_call(
+            backend.as_ref(),
+            &authentication,
+            "boot.recovery.suppress",
+            Value::Null,
+            Duration::from_secs(120),
+        )?;
+        verify_interactive_recovery_suppressed(&recovery_policy.data, "branch")?;
         self.store.update_native_branch_state(
             project,
             branch_id,
             NativeBranchState::AgentReady,
-            Some("automatic_windows_update_policy_frozen"),
+            Some("interactive_boot_recovery_suppressed"),
             None,
             true,
         )?;
@@ -2342,7 +3435,7 @@ impl NativeOrchestrator {
     #[allow(clippy::too_many_arguments)]
     fn ensure_kb_prerequisite(
         &self,
-        backend: &dyn VBoxBackend,
+        backend: &dyn HypervisorBackend,
         authentication: &GuestAuthentication<'_>,
         project: &str,
         branch_id: &str,
@@ -3075,6 +4168,481 @@ impl NativeOrchestrator {
         })
     }
 
+    pub fn provision_branch_host_network(
+        &self,
+        project: &str,
+        branch_id: &str,
+    ) -> Result<HostNetworkProvisionReport> {
+        validate_identifier("project", project)?;
+        validate_identifier("branch", branch_id)?;
+        let branch = self
+            .store
+            .native_branch(project, branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} is not registered"))?;
+        if branch.state != NativeBranchState::Ready {
+            bail!(
+                "host-only network provisioning is allowed only after branch KB verification reaches READY; current state is {}",
+                branch.state
+            );
+        }
+        let vm_uuid = branch
+            .vm_uuid
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} has no VM UUID"))?;
+        let backend = (self.backend_factory)()?;
+        let existing_networks = backend.host_only_networks()?;
+        let existing_resource = self.store.host_network_resource(project, branch_id)?;
+        let reused = existing_resource.is_some();
+        let spec = if let Some(resource) = existing_resource.as_ref() {
+            HostOnlyNetworkSpec {
+                name: format!("winbranch-kdnet-{project}-{branch_id}"),
+                expected_interface_id: Some(resource.host_interface_id.clone()),
+                host_ip: resource.host_only_ip.clone(),
+                dhcp_server_ip: resource.dhcp_server_ip.clone(),
+                network_mask: resource.network_mask.clone(),
+                lower_ip: resource.dhcp_lower_ip.clone(),
+                upper_ip: resource.dhcp_upper_ip.clone(),
+            }
+        } else {
+            allocate_kdnet_host_only_spec(project, branch_id, &existing_networks)?
+        };
+        let network = backend.ensure_host_only_network(&spec)?;
+        let ownership = self
+            .store
+            .save_host_network_resource(NewHostNetworkResource {
+                project_id: project,
+                branch_id,
+                vm_uuid: &vm_uuid,
+                status: "PROVISIONED",
+                host_interface_id: &network.id,
+                host_interface_name: &network.name,
+                host_network_name: &network.network_name,
+                host_only_ip: &network.host_ip,
+                network_mask: &network.network_mask,
+                dhcp_server_ip: &network.dhcp_server_ip,
+                dhcp_lower_ip: &network.lower_ip,
+                dhcp_upper_ip: &network.upper_ip,
+            })?;
+        Ok(HostNetworkProvisionReport {
+            project: project.to_owned(),
+            branch_id: branch_id.to_owned(),
+            vm_uuid,
+            reused,
+            network,
+            ownership,
+            next_step: format!(
+                "Exit the Administrator terminal, stop the branch from a normal PowerShell, then run: winbranch debug kdnet prepare --project {project} --branch {branch_id} --debugger-ip <IP> --debugger-port 50000 --target-port 50001"
+            ),
+        })
+    }
+
+    pub fn prepare_kdnet_relay(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        debugger_ip: &str,
+        debugger_port: u16,
+        target_port: u16,
+        script_options: KdnetGuestScriptOptions,
+    ) -> Result<KdnetPrepareReport> {
+        if !(49_152..=65_535).contains(&debugger_port) || !(49_152..=65_535).contains(&target_port)
+        {
+            bail!("KDNET ports must be in 49152..=65535 (Microsoft recommends 50000..=50039)");
+        }
+        let debugger_ip: Ipv4Addr = debugger_ip
+            .parse()
+            .context("debugger IP must be an explicit IPv4 address")?;
+        if debugger_ip.is_unspecified() || debugger_ip.is_multicast() || debugger_ip.is_broadcast()
+        {
+            bail!("debugger IP may not be wildcard, multicast, or broadcast");
+        }
+        let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        let branch = self
+            .store
+            .native_branch(project, &branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} is not registered"))?;
+        if branch.state != NativeBranchState::Ready {
+            bail!(
+                "KDNET NIC2 preparation is allowed only after KB verification reaches READY; current state is {}",
+                branch.state
+            );
+        }
+        let vm_uuid = branch
+            .vm_uuid
+            .clone()
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} has no VM UUID"))?;
+        if let Some(existing) = self.store.branch_kdnet_relay(project, &branch_id)?
+            && (existing.debugger_ip != debugger_ip.to_string()
+                || existing.debugger_port != debugger_port
+                || existing.target_port != target_port)
+        {
+            bail!(
+                "DRIFTED: branch already owns a different KDNET fixed point; explicit removal is required before endpoint changes"
+            );
+        }
+
+        let backend = (self.backend_factory)()?;
+        let machine_state = backend.machine_state(&vm_uuid)?;
+        if !machine_state.powered_off || machine_state.saved {
+            bail!(
+                "KDNET NIC2 preparation requires a PoweredOff, non-Saved branch; run branch stop first"
+            );
+        }
+        let resource = self
+            .store
+            .host_network_resource(project, &branch_id)?
+            .ok_or_else(|| {
+                anyhow!(
+                    "ADMIN_NETWORK_SETUP_REQUIRED: Windows host-only device creation is separated from VM control. From an Administrator PowerShell run `winbranch host-network create --project {project} --branch {branch_id}`, exit it, then retry this command from a normal PowerShell"
+                )
+            })?;
+        if resource.vm_uuid != vm_uuid {
+            bail!("DRIFTED: host-network ownership VM UUID differs from the branch UUID");
+        }
+        let live = backend
+            .host_only_networks()?
+            .into_iter()
+            .find(|network| network.id == resource.host_interface_id)
+            .ok_or_else(|| {
+                anyhow!(
+                    "DRIFTED: project-owned host-only interface {} is missing",
+                    resource.host_interface_id
+                )
+            })?;
+        if live.host_ip != resource.host_only_ip
+            || live.network_mask != resource.network_mask
+            || !live.dhcp_enabled
+            || live.dhcp_server_ip != resource.dhcp_server_ip
+            || live.lower_ip != resource.dhcp_lower_ip
+            || live.upper_ip != resource.dhcp_upper_ip
+        {
+            bail!("DRIFTED: project-owned host-only network differs from SQLite ownership");
+        }
+        let spec = HostOnlyNetworkSpec {
+            name: format!("winbranch-kdnet-{project}-{branch_id}"),
+            expected_interface_id: Some(resource.host_interface_id),
+            host_ip: resource.host_only_ip,
+            dhcp_server_ip: resource.dhcp_server_ip,
+            network_mask: resource.network_mask,
+            lower_ip: resource.dhcp_lower_ip,
+            upper_ip: resource.dhcp_upper_ip,
+        };
+        if ipv4_in_range(debugger_ip, &spec.lower_ip, &spec.upper_ip)?
+            || debugger_ip.to_string() == spec.host_ip
+        {
+            bail!("debugger endpoint must not be inside the target host-only network");
+        }
+        let uplink_ip = route_local_ipv4(debugger_ip, debugger_port)?;
+        if uplink_ip.to_string() == spec.host_ip {
+            bail!("debugger route unexpectedly selected the target host-only interface");
+        }
+        if debugger_ip == uplink_ip && debugger_port == target_port {
+            bail!(
+                "KDNET_PORT_CONFLICT: the debugger endpoint is on this host, so its exclusive UDP listener and the target-facing relay socket must use different ports; keep --debugger-port {debugger_port} and choose a different --target-port (recommended 50001)"
+            );
+        }
+
+        let attachment = backend
+            .configure_host_only_adapter(&vm_uuid, 1, &spec)
+            .context(
+                "non-elevated VirtualBox host-only setup failed; verify the VBoxSDS service and VirtualBox networking driver instead of rerunning WinBranch as Administrator",
+            )?;
+        if !attachment.primary_unchanged {
+            bail!("DRIFTED: immutable NIC1 changed during KDNET NIC2 setup");
+        }
+        let primary = serde_json::to_value(&attachment.primary_after)?;
+        let secondary = serde_json::to_value(&attachment.secondary)?;
+        self.store.save_branch_kdnet_relay(NewBranchKdnetRelay {
+            project_id: project,
+            branch_id: &branch_id,
+            host_interface_id: &attachment.network.id,
+            host_interface_name: &attachment.network.name,
+            host_network_name: &attachment.network.network_name,
+            host_only_ip: &attachment.network.host_ip,
+            network_mask: &attachment.network.network_mask,
+            dhcp_server_ip: &attachment.network.dhcp_server_ip,
+            dhcp_lower_ip: &attachment.network.lower_ip,
+            dhcp_upper_ip: &attachment.network.upper_ip,
+            primary_nic: &primary,
+            secondary_nic: &secondary,
+            target_port,
+            debugger_ip: &debugger_ip.to_string(),
+            debugger_port,
+            uplink_ip: &uplink_ip.to_string(),
+        })?;
+        self.store
+            .save_host_network_resource(NewHostNetworkResource {
+                project_id: project,
+                branch_id: &branch_id,
+                vm_uuid: &vm_uuid,
+                status: "ATTACHED",
+                host_interface_id: &attachment.network.id,
+                host_interface_name: &attachment.network.name,
+                host_network_name: &attachment.network.network_name,
+                host_only_ip: &attachment.network.host_ip,
+                network_mask: &attachment.network.network_mask,
+                dhcp_server_ip: &attachment.network.dhcp_server_ip,
+                dhcp_lower_ip: &attachment.network.lower_ip,
+                dhcp_upper_ip: &attachment.network.upper_ip,
+            })?;
+
+        let guest_script = self.write_kdnet_guest_script_file(
+            project,
+            &branch_id,
+            &attachment.secondary.mac_address,
+            &attachment.network.host_ip,
+            target_port,
+            &script_options,
+        )?;
+        let script_argument = guest_script.path.clone();
+        Ok(KdnetPrepareReport {
+            project: project.to_owned(),
+            branch_id: branch_id.clone(),
+            vm_uuid,
+            target_fixed_endpoint: format!("{}:{target_port}", attachment.network.host_ip),
+            debugger_endpoint: format!("{debugger_ip}:{debugger_port}"),
+            uplink_ip: uplink_ip.to_string(),
+            attachment,
+            forwarding_model: "opaque bidirectional KDNET datagram rendezvous relay; no Windows portproxy/NAT rule",
+            kdnet_guest_configuration_performed: false,
+            guest_script,
+            suggested_branch_command: format!(
+                "winbranch branch powershell --script \"{}\" --branch {branch_id} --project {project}",
+                script_argument.display()
+            ),
+            external_debugger_command_template: format!(
+                "& \"C:\\Program Files (x86)\\Windows Kits\\10\\Debuggers\\x64\\kd.exe\" -k \"net:port={debugger_port},key=<KEY_PRINTED_BY_BCDEDIT>\""
+            ),
+            host_debugger_started: false,
+            security_warning: "The relay adds no encryption of its own and forwards KDNET datagrams opaquely to one pinned debugger IP. BCDEdit returns the generated key through branch PowerShell output; treat that output as a secret and prefer --key-file when rendering the manual debugger command.",
+        })
+    }
+
+    pub fn create_kdnet_guest_script(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        script_options: KdnetGuestScriptOptions,
+    ) -> Result<KdnetGuestScriptReport> {
+        let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        let stored = self
+            .store
+            .branch_kdnet_relay(project, &branch_id)?
+            .ok_or_else(|| {
+                anyhow!("KDNET fixed point is not prepared for {project}/{branch_id}")
+            })?;
+        let secondary: NetworkAdapterState = serde_json::from_value(stored.secondary_nic)
+            .context("stored KDNET NIC2 state is invalid")?;
+        let guest_script = self.write_kdnet_guest_script_file(
+            project,
+            &branch_id,
+            &secondary.mac_address,
+            &stored.host_only_ip,
+            stored.target_port,
+            &script_options,
+        )?;
+        Ok(KdnetGuestScriptReport {
+            project: project.to_owned(),
+            branch_id: branch_id.clone(),
+            suggested_branch_command: format!(
+                "winbranch branch powershell --script \"{}\" --branch {branch_id} --project {project}",
+                guest_script.path.display()
+            ),
+            guest_script,
+            guest_configuration_performed: false,
+        })
+    }
+
+    fn write_kdnet_guest_script_file(
+        &self,
+        project: &str,
+        branch_id: &str,
+        expected_mac: &str,
+        host_only_ip: &str,
+        target_port: u16,
+        options: &KdnetGuestScriptOptions,
+    ) -> Result<KdnetGuestScriptFile> {
+        let body = render_kdnet_guest_script(expected_mac, host_only_ip, target_port);
+        let output = resolve_kdnet_script_output(
+            &self.workspace,
+            project,
+            branch_id,
+            options.output.as_deref(),
+        )?;
+        write_verified_kdnet_script(&output, body.as_bytes(), options.overwrite)
+    }
+
+    pub fn kdnet_status(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+    ) -> Result<KdnetStatusReport> {
+        let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        let stored = self
+            .store
+            .branch_kdnet_relay(project, &branch_id)?
+            .ok_or_else(|| {
+                anyhow!("KDNET fixed point is not prepared for {project}/{branch_id}")
+            })?;
+        let branch = self
+            .store
+            .native_branch(project, &branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} is not registered"))?;
+        let vm_uuid = branch
+            .vm_uuid
+            .ok_or_else(|| anyhow!("branch VM UUID is missing"))?;
+        let backend = (self.backend_factory)()?;
+        let primary_nic = backend.network_adapter_state(&vm_uuid, 0)?;
+        let secondary_nic = backend.network_adapter_state(&vm_uuid, 1)?;
+        let primary_unchanged = serde_json::to_value(&primary_nic)? == stored.primary_nic;
+        let secondary_unchanged = serde_json::to_value(&secondary_nic)? == stored.secondary_nic;
+        let host_networks = backend.host_only_networks()?;
+        let owned_host_network = host_networks
+            .iter()
+            .find(|network| network.id == stored.host_interface_id);
+        let host_interface_present = owned_host_network.is_some_and(|network| {
+            network.host_ip == stored.host_only_ip && network.network_mask == stored.network_mask
+        });
+        let host_network_unchanged = owned_host_network.is_some_and(|network| {
+            network.host_ip == stored.host_only_ip
+                && network.network_mask == stored.network_mask
+                && network.dhcp_enabled
+                && network.dhcp_server_ip == stored.dhcp_server_ip
+                && network.lower_ip == stored.dhcp_lower_ip
+                && network.upper_ip == stored.dhcp_upper_ip
+        });
+        let relay_socket_owned =
+            match UdpSocket::bind(format!("{}:{}", stored.host_only_ip, stored.target_port)) {
+                Ok(socket) => {
+                    drop(socket);
+                    false
+                }
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => true,
+                Err(_) => false,
+            };
+        Ok(KdnetStatusReport {
+            stored,
+            primary_nic,
+            secondary_nic,
+            primary_unchanged,
+            secondary_unchanged,
+            host_interface_present,
+            host_network_unchanged,
+            relay_socket_owned,
+            host_debugger_started: false,
+        })
+    }
+
+    pub fn kdnet_connection(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        key: &str,
+    ) -> Result<KdnetConnectionReport> {
+        let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        let stored = self
+            .store
+            .branch_kdnet_relay(project, &branch_id)?
+            .ok_or_else(|| {
+                anyhow!("KDNET fixed point is not prepared for {project}/{branch_id}")
+            })?;
+        validate_kdnet_key(key)?;
+        Ok(KdnetConnectionReport {
+            project: project.to_owned(),
+            branch_id,
+            transport: "kdnet_over_project_owned_udp_relay",
+            debugger_port: stored.debugger_port,
+            manual_host_command: format!(
+                "& \"C:\\Program Files (x86)\\Windows Kits\\10\\Debuggers\\x64\\kd.exe\" -k \"net:port={},key={}\"",
+                stored.debugger_port, key
+            ),
+            host_debugger_started: false,
+            key_persisted_by_winbranch: false,
+            warning: "Run this command manually from an Administrator debugger terminal only after the normal-user relay is listening. WinBranch never starts or connects the debugger, and it does not store the KDNET key.",
+        })
+    }
+
+    pub fn run_prepared_kdnet_relay(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        max_runtime_seconds: Option<u64>,
+    ) -> Result<KdnetRelayRunReport> {
+        let status = self.kdnet_status(project, requested_branch)?;
+        if !status.primary_unchanged
+            || !status.secondary_unchanged
+            || !status.host_interface_present
+            || !status.host_network_unchanged
+        {
+            bail!(
+                "DRIFTED: KDNET host-only network, NIC2, or immutable NIC1 no longer matches SQLite"
+            );
+        }
+        if status.relay_socket_owned {
+            bail!("KDNET fixed-point socket is already owned; a second relay is forbidden");
+        }
+        let stored = status.stored;
+        let config = KdnetRelayConfig {
+            target_bind: SocketAddrV4::new(stored.host_only_ip.parse()?, stored.target_port),
+            lease_lower: stored.dhcp_lower_ip.parse()?,
+            lease_upper: stored.dhcp_upper_ip.parse()?,
+            uplink_bind_ip: stored.uplink_ip.parse()?,
+            debugger_endpoint: SocketAddrV4::new(stored.debugger_ip.parse()?, stored.debugger_port),
+            rebind_quiet: Duration::from_secs(5),
+            max_runtime: max_runtime_seconds.map(Duration::from_secs),
+        };
+        self.store.update_branch_kdnet_relay_runtime(
+            project,
+            &stored.branch_id,
+            KdnetRelayRuntimeUpdate {
+                relay_state: "STARTING",
+                last_target_endpoint: None,
+                target_to_debugger_packets: 0,
+                debugger_to_target_packets: 0,
+                dropped_packets: 0,
+            },
+        )?;
+        let run_result = run_kdnet_relay(&config, |checkpoint| {
+            self.store.update_branch_kdnet_relay_runtime(
+                project,
+                &stored.branch_id,
+                KdnetRelayRuntimeUpdate {
+                    relay_state: checkpoint.state,
+                    last_target_endpoint: checkpoint
+                        .target_endpoint
+                        .map(|endpoint| endpoint.to_string())
+                        .as_deref(),
+                    target_to_debugger_packets: checkpoint.target_to_debugger_packets,
+                    debugger_to_target_packets: checkpoint.debugger_to_target_packets,
+                    dropped_packets: checkpoint.dropped_packets,
+                },
+            )?;
+            Ok(())
+        });
+        let stats = match run_result {
+            Ok(stats) => stats,
+            Err(error) => {
+                self.store.update_branch_kdnet_relay_runtime(
+                    project,
+                    &stored.branch_id,
+                    KdnetRelayRuntimeUpdate {
+                        relay_state: "FAILED",
+                        last_target_endpoint: None,
+                        target_to_debugger_packets: 0,
+                        debugger_to_target_packets: 0,
+                        dropped_packets: 0,
+                    },
+                )?;
+                return Err(error);
+            }
+        };
+        Ok(KdnetRelayRunReport {
+            project: project.to_owned(),
+            branch_id: stored.branch_id,
+            stats,
+            host_debugger_started: false,
+        })
+    }
+
     pub fn debug_status(
         &self,
         project: &str,
@@ -3319,10 +4887,7 @@ impl NativeOrchestrator {
         {
             bail!("DRIFTED: VirtualBox serial port does not match the requested debug policy");
         }
-        ensure_host_memory_capacity(
-            u64::from(base_spec.vm.memory_mb),
-            base_spec.resources.min_host_free_after_start_mb,
-        )?;
+        self.enforce_host_memory_policy(u64::from(base_spec.vm.memory_mb))?;
         backend.start_machine(&vm_uuid)?;
         self.ensure_branch_running(
             backend.as_ref(),
@@ -3409,10 +4974,6 @@ impl NativeOrchestrator {
         if !branch.guest_debug_enabled {
             bail!("guest debug is not enabled for branch {branch_id:?}");
         }
-        let vm_uuid = branch
-            .vm_uuid
-            .clone()
-            .ok_or_else(|| anyhow!("branch VM UUID is missing"))?;
         let pipe_name = branch
             .debug_pipe
             .clone()
@@ -3452,39 +5013,6 @@ impl NativeOrchestrator {
                 "ENVIRONMENT_BLOCKED: Microsoft requires an elevated debugger for VM serial-pipe kernel debugging; restart the terminal as Administrator"
             );
         }
-        let backend = (self.backend_factory)()?;
-        let machine_state = backend.machine_state(&vm_uuid)?;
-        if !machine_state.powered_off || machine_state.saved {
-            bail!(
-                "debug start requires a cold PoweredOff target; stop the branch normally before starting KD"
-            );
-        }
-        let serial = backend.serial_port_state(&vm_uuid)?;
-        if !serial.enabled
-            || serial.io_address != 0x3F8
-            || serial.irq != 4
-            || serial.host_mode != 1
-            || !serial.server
-            || serial.path != pipe_name
-        {
-            bail!("DRIFTED: UART1 is not the expected VirtualBox named-pipe server");
-        }
-        let base = self
-            .store
-            .native_base(project, &branch.base_id)?
-            .ok_or_else(|| anyhow!("branch base {} is missing", branch.base_id))?;
-        let base_spec: BaseSpec = serde_json::from_value(base.spec)?;
-        self.ensure_branch_start_capacity(
-            backend.as_ref(),
-            project,
-            &branch_id,
-            base_spec.resources.max_running_branches,
-        )?;
-        ensure_host_memory_capacity(
-            u64::from(base_spec.vm.memory_mb),
-            base_spec.resources.min_host_free_after_start_mb,
-        )?;
-
         let debugger = find_kd_executable()?;
         let transport = format!("com:pipe,port={pipe_name},resets=0,reconnect");
         let mut command = Command::new(&debugger);
@@ -3517,37 +5045,11 @@ impl NativeOrchestrator {
             "WAITING_FOR_TARGET",
             Some(pid),
         )?;
-        if let Err(error) = backend.start_machine(&vm_uuid) {
-            let _ = stop_owned_kd_process(pid);
-            let _ = self
-                .store
-                .set_native_branch_host_debugger(project, &branch_id, "STOPPED", None);
-            return Err(error).context("failed to start target after launching KD");
-        }
-        wait_for_guest_additions(
-            backend.as_ref(),
-            &vm_uuid,
-            Duration::from_secs(base_spec.timeouts.guest_control_seconds),
-        )?;
-        let connection_deadline = Instant::now()
-            .checked_add(Duration::from_secs(60))
-            .ok_or_else(|| anyhow!("debugger connection deadline overflow"))?;
-        while Instant::now() < connection_deadline
-            && running_kd_pids()?.contains(&pid)
-            && !debugger_log_connected(&log_path)?
-        {
-            thread::sleep(Duration::from_secs(2));
-        }
-        if !running_kd_pids()?.contains(&pid) {
-            self.store
-                .set_native_branch_host_debugger(project, &branch_id, "STOPPED", None)?;
-            bail!("kernel debugger process {pid} exited before a connection was verified");
-        }
-        let state = if debugger_log_connected(&log_path)? {
-            "CONNECTED"
-        } else {
-            "WAITING_FOR_TARGET"
-        };
+        // Elevated debugger process control is deliberately isolated from the
+        // non-elevated VirtualBox control plane.  This command never starts or
+        // queries the VM and never claims a kernel connection from a PID or
+        // pipe alone.  Run `branch start` separately from a normal terminal.
+        let state = "WAITING_FOR_TARGET";
         self.store
             .set_native_branch_host_debugger(project, &branch_id, state, Some(pid))?;
         Ok(DebugProcessReport {
@@ -3814,10 +5316,7 @@ impl NativeOrchestrator {
                 None,
                 true,
             )?;
-            ensure_host_memory_capacity(
-                u64::from(spec.vm.memory_mb),
-                spec.resources.min_host_free_after_start_mb,
-            )?;
+            self.enforce_host_memory_policy(u64::from(spec.vm.memory_mb))?;
             backend.start_machine(&machine.machine.id)?;
             serde_json::to_value(detected)?
         } else {
@@ -3835,6 +5334,14 @@ impl NativeOrchestrator {
             credential,
             unattended_detection: detection,
         })
+    }
+
+    /// Product-level base creation: configure/start unattended installation,
+    /// then wait, verify, shut down, and seal the cold snapshot in one command.
+    pub fn create_and_seal_base(&self, source: &Path) -> Result<BaseCreateReport> {
+        let provision = self.create_base(source)?;
+        let sealed = self.resume_base(source)?;
+        Ok(BaseCreateReport { provision, sealed })
     }
 
     pub fn resume_base(&self, source: &Path) -> Result<BaseResumeReport> {
@@ -3969,7 +5476,11 @@ impl NativeOrchestrator {
                         .with_context(|| format!("failed to hash guest agent {}", path.display()))
                 })
                 .ok();
-            let finalization = backend.finalize_base_machine(&vm_uuid)?;
+            let finalization = finalize_base_machine_after_shutdown(
+                backend.as_ref(),
+                &vm_uuid,
+                Duration::from_secs(30),
+            )?;
             self.store.update_native_base_state(
                 &spec.project,
                 &spec.base_id,
@@ -4023,10 +5534,7 @@ impl NativeOrchestrator {
 
         let current_state = backend.machine_state(&vm_uuid)?;
         if current_state.powered_off {
-            ensure_host_memory_capacity(
-                u64::from(spec.vm.memory_mb),
-                spec.resources.min_host_free_after_start_mb,
-            )?;
+            self.enforce_host_memory_policy(u64::from(spec.vm.memory_mb))?;
             backend.start_machine(&vm_uuid)?;
         }
 
@@ -4089,10 +5597,7 @@ impl NativeOrchestrator {
                 }
             }
             wait_for_powered_off(backend.as_ref(), &vm_uuid, Duration::from_secs(300))?;
-            ensure_host_memory_capacity(
-                u64::from(spec.vm.memory_mb),
-                spec.resources.min_host_free_after_start_mb,
-            )?;
+            self.enforce_host_memory_policy(u64::from(spec.vm.memory_mb))?;
             backend.start_machine(&vm_uuid)?;
             additions = wait_for_guest_additions(
                 backend.as_ref(),
@@ -4298,11 +5803,19 @@ impl NativeOrchestrator {
             Duration::from_secs(120),
         )?;
         verify_update_policy_frozen(&update_policy.data, "base")?;
+        let recovery_policy = self.agent_service_call(
+            backend.as_ref(),
+            &authentication,
+            "boot.recovery.suppress",
+            Value::Null,
+            Duration::from_secs(120),
+        )?;
+        verify_interactive_recovery_suppressed(&recovery_policy.data, "base")?;
         self.store.update_native_base_state(
             &spec.project,
             &spec.base_id,
             BaseState::Preparing,
-            Some("automatic_windows_update_policy_frozen"),
+            Some("interactive_boot_recovery_suppressed"),
             None,
             true,
         )?;
@@ -4389,7 +5902,11 @@ impl NativeOrchestrator {
         if powered_off.saved {
             bail!("base reached Saved state instead of cold PoweredOff state");
         }
-        let finalization = backend.finalize_base_machine(&vm_uuid)?;
+        let finalization = finalize_base_machine_after_shutdown(
+            backend.as_ref(),
+            &vm_uuid,
+            Duration::from_secs(30),
+        )?;
         self.store.update_native_base_state(
             &spec.project,
             &spec.base_id,
@@ -4439,7 +5956,7 @@ impl NativeOrchestrator {
 
     fn stage_current_agent(
         &self,
-        backend: &dyn VBoxBackend,
+        backend: &dyn HypervisorBackend,
         authentication: &GuestAuthentication<'_>,
         base_spec: &BaseSpec,
         timeout: Duration,
@@ -4487,7 +6004,7 @@ impl NativeOrchestrator {
 
     fn ensure_branch_start_capacity(
         &self,
-        backend: &dyn VBoxBackend,
+        backend: &dyn HypervisorBackend,
         project: &str,
         requested_branch: &str,
         max_running_branches: u32,
@@ -4521,7 +6038,7 @@ impl NativeOrchestrator {
 
     fn ensure_current_agent_service(
         &self,
-        backend: &dyn VBoxBackend,
+        backend: &dyn HypervisorBackend,
         authentication: &GuestAuthentication<'_>,
         _machine_id: &str,
         service_name: &str,
@@ -4556,7 +6073,7 @@ impl NativeOrchestrator {
             );
         }
         let initial_health = self
-            .agent_service_call(
+            .agent_service_call_file(
                 backend,
                 authentication,
                 "health",
@@ -4567,7 +6084,7 @@ impl NativeOrchestrator {
         let health = match initial_health {
             Ok(response) => response,
             Err(initial_error) => {
-                self.agent_service_call(
+                self.agent_service_call_file(
                     backend,
                     authentication,
                     "agent.upgrade",
@@ -4605,7 +6122,7 @@ impl NativeOrchestrator {
                     );
                 }
                 match self
-                    .agent_service_call(
+                    .agent_service_call_file(
                         backend,
                         authentication,
                         "health",
@@ -4665,7 +6182,7 @@ impl NativeOrchestrator {
 
     fn agent_call_with_fallback(
         &self,
-        backend: &dyn VBoxBackend,
+        backend: &dyn HypervisorBackend,
         authentication: &GuestAuthentication<'_>,
         one_shot_agent: &str,
         operation: &str,
@@ -4699,7 +6216,7 @@ impl NativeOrchestrator {
 
     fn agent_call_once(
         &self,
-        backend: &dyn VBoxBackend,
+        backend: &dyn HypervisorBackend,
         authentication: &GuestAuthentication<'_>,
         guest_agent: &str,
         operation: &str,
@@ -4754,7 +6271,7 @@ impl NativeOrchestrator {
 
     fn agent_service_call(
         &self,
-        backend: &dyn VBoxBackend,
+        backend: &dyn HypervisorBackend,
         authentication: &GuestAuthentication<'_>,
         operation: &str,
         args: Value,
@@ -4765,11 +6282,16 @@ impl NativeOrchestrator {
             .branch_agent_transport_by_vm_uuid(authentication.machine_id)?
             .filter(|transport| transport.enabled)
         {
-            let token = Entry::new(AGENT_TCP_CREDENTIAL_SERVICE, &transport.token_credential_id)
-                .context("agent TCP Credential Manager entry creation failed")?
-                .get_password()
-                .context("agent TCP token is missing from Credential Manager")?;
-            let response = tcp_agent_call(transport.host_port, &token, operation, args, timeout);
+            let token = self.agent_tcp_token(&transport.token_credential_id)?;
+            let tls_material = tls_material_for_transport(&self.workspace, &transport)?;
+            let response = tcp_agent_call(
+                transport.host_port,
+                &token,
+                &tls_material,
+                operation,
+                args,
+                timeout,
+            );
             drop(token);
             return response;
         }
@@ -4778,7 +6300,7 @@ impl NativeOrchestrator {
 
     fn agent_service_call_file(
         &self,
-        backend: &dyn VBoxBackend,
+        backend: &dyn HypervisorBackend,
         authentication: &GuestAuthentication<'_>,
         operation: &str,
         args: Value,
@@ -4877,9 +6399,40 @@ impl NativeOrchestrator {
         Ok(branch)
     }
 
+    fn enforce_host_memory_policy(&self, guest_memory_mb: u64) -> Result<Option<HostMemoryInfo>> {
+        self.host_memory_reserve_mb
+            .map(|reserve_mb| ensure_host_memory_capacity(guest_memory_mb, reserve_mb))
+            .transpose()
+    }
+
+    fn native_branch_with_project_hint(
+        &self,
+        project: &str,
+        branch_id: &str,
+    ) -> Result<winbranch_state::NativeBranchRecord> {
+        if let Some(branch) = self.store.native_branch(project, branch_id)? {
+            return Ok(branch);
+        }
+        let candidates = self.store.native_branch_projects(branch_id)?;
+        if candidates.len() == 1 {
+            bail!(
+                "branch {project}/{branch_id} does not exist; branch {branch_id} exists in project {}; rerun with --project {}",
+                candidates[0],
+                candidates[0]
+            );
+        }
+        if candidates.is_empty() {
+            bail!("branch {project}/{branch_id} does not exist");
+        }
+        bail!(
+            "branch {project}/{branch_id} does not exist; the same branch ID exists in projects: {}",
+            candidates.join(", ")
+        )
+    }
+
     fn ensure_branch_running(
         &self,
-        backend: &dyn VBoxBackend,
+        backend: &dyn HypervisorBackend,
         machine_id: &str,
         timeout_seconds: u64,
         project: &str,
@@ -4903,10 +6456,7 @@ impl NativeOrchestrator {
                 })
                 .ok_or_else(|| anyhow!("branch base resource is missing"))?;
             let base_spec: BaseSpec = serde_json::from_value(base.spec)?;
-            ensure_host_memory_capacity(
-                u64::from(base_spec.vm.memory_mb),
-                base_spec.resources.min_host_free_after_start_mb,
-            )?;
+            self.enforce_host_memory_policy(u64::from(base_spec.vm.memory_mb))?;
             backend.start_machine(machine_id)?;
         } else if !state.running {
             bail!("branch VM is neither PoweredOff nor Running");
@@ -5045,7 +6595,7 @@ impl NativeOrchestrator {
 }
 
 fn wait_for_guest_additions(
-    backend: &dyn VBoxBackend,
+    backend: &dyn HypervisorBackend,
     machine_id: &str,
     timeout: Duration,
 ) -> Result<GuestAdditionsInfo> {
@@ -5121,6 +6671,36 @@ fn validate_owned_resource_directory(
     Ok(candidate)
 }
 
+fn validate_owned_resource_directory_allow_missing(
+    root: &Path,
+    candidate: &Path,
+    expected_leaf: &str,
+) -> Result<PathBuf> {
+    if candidate.exists() {
+        return validate_owned_resource_directory(root, candidate, expected_leaf);
+    }
+    let root = fs::canonicalize(root)
+        .with_context(|| format!("failed to canonicalize resource root {}", root.display()))?;
+    let parent = candidate
+        .parent()
+        .ok_or_else(|| anyhow!("resource directory has no parent: {}", candidate.display()))?;
+    let parent = fs::canonicalize(parent).with_context(|| {
+        format!(
+            "failed to canonicalize absent resource directory parent {}",
+            parent.display()
+        )
+    })?;
+    if parent != root
+        || candidate.file_name().and_then(|value| value.to_str()) != Some(expected_leaf)
+    {
+        bail!(
+            "absent resource directory escaped its exact project root: {}",
+            candidate.display()
+        );
+    }
+    Ok(root.join(expected_leaf))
+}
+
 fn directory_size(directory: &Path) -> Result<u64> {
     let mut size = 0_u64;
     for entry in fs::read_dir(directory)? {
@@ -5140,7 +6720,7 @@ fn directory_size(directory: &Path) -> Result<u64> {
 }
 
 fn wait_for_guest_additions_restart(
-    backend: &dyn VBoxBackend,
+    backend: &dyn HypervisorBackend,
     machine_id: &str,
     previous_service_timestamp_ms: i64,
     timeout: Duration,
@@ -5298,24 +6878,6 @@ fn host_process_is_elevated() -> Result<bool> {
     }
 }
 
-fn debugger_log_connected(path: &Path) -> Result<bool> {
-    let log = match fs::read_to_string(path) {
-        Ok(log) => log,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to read debugger log {}", path.display()));
-        }
-    };
-    Ok([
-        "Kernel Debugger connection established",
-        "Connected to Windows",
-        "Windows Kernel Version",
-    ]
-    .iter()
-    .any(|marker| log.contains(marker)))
-}
-
 fn stop_owned_kd_process(pid: u32) -> Result<()> {
     let output = Command::new("taskkill.exe")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
@@ -5383,7 +6945,7 @@ fn find_kd_executable() -> Result<PathBuf> {
 }
 
 fn wait_for_powered_off(
-    backend: &dyn VBoxBackend,
+    backend: &dyn HypervisorBackend,
     machine_id: &str,
     timeout: Duration,
 ) -> Result<MachineStateInfo> {
@@ -5398,6 +6960,34 @@ fn wait_for_powered_off(
         thread::sleep(Duration::from_secs(2));
     }
     bail!("normal shutdown did not reach PoweredOff state before timeout")
+}
+
+fn finalize_base_machine_after_shutdown(
+    backend: &dyn HypervisorBackend,
+    machine_id: &str,
+    timeout: Duration,
+) -> Result<BaseFinalizeReport> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| anyhow!("base finalization deadline overflow"))?;
+    loop {
+        let state = backend.machine_state(machine_id)?;
+        if !state.powered_off || state.saved {
+            bail!("base finalization requires cold PoweredOff state");
+        }
+        match backend.finalize_base_machine(machine_id) {
+            Ok(report) => return Ok(report),
+            Err(error) => {
+                let detail = format!("{error:#}");
+                let transient_shutdown_lock =
+                    detail.contains("IMachine::LockMachine") && detail.contains("0x80BB0007");
+                if !transient_shutdown_lock || Instant::now() >= deadline {
+                    return Err(error).context("native base media/boot finalization failed");
+                }
+                thread::sleep(Duration::from_secs(2));
+            }
+        }
+    }
 }
 
 fn resolve_agent_binary(loaded: &LoadedBaseSpec) -> Result<PathBuf> {
@@ -5472,8 +7062,26 @@ fn verify_update_policy_frozen(data: &Value, resource_kind: &str) -> Result<()> 
     Ok(())
 }
 
+fn verify_interactive_recovery_suppressed(data: &Value, resource_kind: &str) -> Result<()> {
+    if data.get("recovery_enabled").and_then(Value::as_bool) != Some(false)
+        || data.get("recovery_ui_suppressed").and_then(Value::as_bool) != Some(true)
+        || data.get("boot_failures_ignored").and_then(Value::as_bool) != Some(true)
+        || data.get("display_boot_menu").and_then(Value::as_bool) != Some(false)
+        || data
+            .get("boot_menu_timeout_seconds")
+            .and_then(Value::as_u64)
+            != Some(0)
+        || data.get("normal_boot_preferred").and_then(Value::as_bool) != Some(true)
+    {
+        bail!(
+            "DRIFTED: {resource_kind} can still enter an unattended interactive recovery/boot UI: {data:?}"
+        );
+    }
+    Ok(())
+}
+
 fn run_guest_process_checked(
-    backend: &dyn VBoxBackend,
+    backend: &dyn HypervisorBackend,
     authentication: &GuestAuthentication<'_>,
     executable: &str,
     arguments: &[&str],
@@ -5505,7 +7113,7 @@ fn run_guest_process_checked(
 }
 
 fn wait_for_guest_control_probe(
-    backend: &dyn VBoxBackend,
+    backend: &dyn HypervisorBackend,
     authentication: &GuestAuthentication<'_>,
     timeout: Duration,
 ) -> Result<()> {
@@ -5532,7 +7140,7 @@ fn wait_for_guest_control_probe(
 }
 
 fn copy_to_guest(
-    backend: &dyn VBoxBackend,
+    backend: &dyn HypervisorBackend,
     authentication: &GuestAuthentication<'_>,
     host_source: &str,
     guest_destination: &str,
@@ -5575,7 +7183,7 @@ fn copy_to_guest(
 }
 
 fn copy_from_guest(
-    backend: &dyn VBoxBackend,
+    backend: &dyn HypervisorBackend,
     authentication: &GuestAuthentication<'_>,
     guest_source: &str,
     host_destination: &str,
@@ -5625,7 +7233,7 @@ fn guest_copy_error_is_retryable(error: &anyhow::Error) -> bool {
 }
 
 fn install_agent_service(
-    backend: &dyn VBoxBackend,
+    backend: &dyn HypervisorBackend,
     authentication: &GuestAuthentication<'_>,
     service_name: &str,
     guest_binary: &str,
@@ -5681,7 +7289,7 @@ fn install_agent_service(
 }
 
 fn wait_for_agent_service_running(
-    backend: &dyn VBoxBackend,
+    backend: &dyn HypervisorBackend,
     authentication: &GuestAuthentication<'_>,
     service_name: &str,
     timeout: Duration,
@@ -5736,75 +7344,289 @@ fn read_agent_response(path: &Path, expected_request_id: &str) -> Result<AgentRe
     Ok(response)
 }
 
+fn ensure_agent_tls_material(
+    workspace: &Path,
+    project: &str,
+    branch_id: &str,
+) -> Result<AgentTlsMaterial> {
+    let directory = workspace
+        .join("state")
+        .join("tls")
+        .join(project)
+        .join(branch_id);
+    let files = [
+        directory.join("ca.der"),
+        directory.join("server-cert.der"),
+        directory.join("server-key.der"),
+        directory.join("client-cert.der"),
+        directory.join("client-key.der"),
+    ];
+    let present = files.iter().filter(|path| path.is_file()).count();
+    if present == files.len() {
+        return load_agent_tls_material(&directory, "agent.winbranch.internal", None);
+    }
+    if present != 0 || directory.exists() && fs::read_dir(&directory)?.next().is_some() {
+        bail!(
+            "DRIFTED: partial agent mTLS material exists at {}; refusing to overwrite it",
+            directory.display()
+        );
+    }
+    fs::create_dir_all(&directory)?;
+
+    let mut ca_params = CertificateParams::new(Vec::<String>::new())?;
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::DigitalSignature,
+        KeyUsagePurpose::CrlSign,
+    ];
+    let mut ca_name = DistinguishedName::new();
+    ca_name.push(
+        DnType::CommonName,
+        format!("WinBranch {project}/{branch_id} agent CA"),
+    );
+    ca_params.distinguished_name = ca_name;
+    let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate()?)?;
+
+    let server_key = KeyPair::generate()?;
+    let mut server_params = CertificateParams::new(vec!["agent.winbranch.internal".to_owned()])?;
+    server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    server_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    let mut server_name = DistinguishedName::new();
+    server_name.push(DnType::CommonName, "WinBranch guest agent");
+    server_params.distinguished_name = server_name;
+    let server_certificate = server_params.signed_by(&server_key, &ca)?;
+
+    let client_key = KeyPair::generate()?;
+    let mut client_params = CertificateParams::new(Vec::<String>::new())?;
+    client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    client_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    let mut client_name = DistinguishedName::new();
+    client_name.push(
+        DnType::CommonName,
+        format!("WinBranch host {project}/{branch_id}"),
+    );
+    client_params.distinguished_name = client_name;
+    let client_certificate = client_params.signed_by(&client_key, &ca)?;
+
+    write_new_file(&files[0], ca.der().as_ref())?;
+    write_new_file(&files[1], server_certificate.der().as_ref())?;
+    write_new_file(&files[2], &server_key.serialize_der())?;
+    write_new_file(&files[3], client_certificate.der().as_ref())?;
+    write_new_file(&files[4], &client_key.serialize_der())?;
+    load_agent_tls_material(&directory, "agent.winbranch.internal", None)
+}
+
+fn write_new_file(path: &Path, body: &[u8]) -> Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("refusing to overwrite {}", path.display()))?;
+    file.write_all(body)?;
+    file.flush()?;
+    Ok(())
+}
+
+fn load_agent_tls_material(
+    directory: &Path,
+    server_name: &str,
+    expected: Option<&winbranch_state::BranchAgentTransportRecord>,
+) -> Result<AgentTlsMaterial> {
+    let material = AgentTlsMaterial {
+        directory: directory.to_path_buf(),
+        server_name: server_name.to_owned(),
+        ca_certificate_sha256: sha256_file(&directory.join("ca.der"))?,
+        server_certificate_sha256: sha256_file(&directory.join("server-cert.der"))?,
+        server_private_key_sha256: sha256_file(&directory.join("server-key.der"))?,
+        client_certificate_sha256: sha256_file(&directory.join("client-cert.der"))?,
+    };
+    let _client_key_sha256 = sha256_file(&directory.join("client-key.der"))?;
+    if let Some(expected) = expected
+        && (!expected.encrypted
+            || expected.tls_server_name != material.server_name
+            || !expected
+                .ca_certificate_sha256
+                .eq_ignore_ascii_case(&material.ca_certificate_sha256)
+            || !expected
+                .client_certificate_sha256
+                .eq_ignore_ascii_case(&material.client_certificate_sha256))
+    {
+        bail!(
+            "DRIFTED: host agent mTLS material does not match SQLite ownership metadata for {}/{}",
+            expected.project_id,
+            expected.branch_id
+        );
+    }
+    Ok(material)
+}
+
+fn tls_material_for_transport(
+    workspace: &Path,
+    transport: &winbranch_state::BranchAgentTransportRecord,
+) -> Result<AgentTlsMaterial> {
+    let directory = workspace
+        .join("state")
+        .join("tls")
+        .join(&transport.project_id)
+        .join(&transport.branch_id);
+    load_agent_tls_material(&directory, &transport.tls_server_name, Some(transport))
+}
+
 fn tcp_agent_call(
     host_port: u16,
     token: &str,
+    tls_material: &AgentTlsMaterial,
     operation: &str,
     args: Value,
     timeout: Duration,
 ) -> Result<AgentResponse> {
     let request_id = format!("tcp-{}", uuid::Uuid::new_v4().simple());
     let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), host_port);
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(10))
-        .with_context(|| format!("agent TCP endpoint {address} is unreachable"))?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-    let envelope = json!({
-        "schema_version": 1,
-        "token": token,
-        "request": {
-            "schema_version": 1,
-            "request_id": request_id,
-            "operation": operation,
-            "args": args,
-        }
-    });
-    stream.write_all(&serde_json::to_vec(&envelope)?)?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
-    let mut reader = BufReader::new(stream);
+    let deadline = Instant::now() + timeout;
+    let mut replay = false;
+    let mut last_sequence = 0_u64;
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line)?;
-        if read == 0 {
-            bail!("agent TCP endpoint closed before returning a result");
+        if Instant::now() >= deadline {
+            bail!(
+                "agent mTLS operation {request_id} timed out after {} seconds",
+                timeout.as_secs()
+            );
         }
-        if line.len() > 1024 * 1024 {
-            bail!("agent TCP response frame exceeded 1 MiB");
-        }
-        let frame: Value = serde_json::from_str(&line)?;
-        if frame.get("frame_type").and_then(Value::as_str) == Some("result") {
-            let response: AgentResponse = serde_json::from_value(
-                frame
-                    .get("response")
-                    .cloned()
-                    .ok_or_else(|| anyhow!("agent TCP result omitted response"))?,
-            )?;
-            if response.schema_version != 1 || response.request_id != request_id {
-                bail!("agent TCP response protocol identity mismatch");
+        let mut stream = connect_agent_tls(address, tls_material, deadline)?;
+        let envelope = if replay {
+            json!({
+                "schema_version": 1,
+                "token": token,
+                "request": {
+                    "schema_version": 1,
+                    "request_id": format!("tcp-replay-{}", uuid::Uuid::new_v4().simple()),
+                    "operation": "control.replay",
+                    "args": {
+                        "request_id": request_id,
+                        "after_sequence": last_sequence,
+                    },
+                }
+            })
+        } else {
+            json!({
+                "schema_version": 1,
+                "token": token,
+                "request": {
+                    "schema_version": 1,
+                    "request_id": request_id,
+                    "operation": operation,
+                    "args": args,
+                }
+            })
+        };
+        stream.write_all(&serde_json::to_vec(&envelope)?)?;
+        stream.write_all(b"\n")?;
+        stream.flush()?;
+        let mut reader = BufReader::new(stream);
+        loop {
+            let mut line = String::new();
+            let read = match reader.read_line(&mut line) {
+                Ok(read) => read,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if read == 0 {
+                break;
             }
-            if response.status != "success" {
-                bail!(
-                    "agent TCP operation failed: error={:?}, exit_code={:?}, stdout={:?}, stderr={:?}",
-                    response.error,
-                    response.exit_code,
-                    response.stdout,
-                    response.stderr
-                );
+            if line.len() > 1024 * 1024 {
+                bail!("agent mTLS response frame exceeded 1 MiB");
             }
-            return Ok(response);
+            let frame: Value = serde_json::from_str(&line)?;
+            last_sequence =
+                last_sequence.max(frame.get("sequence").and_then(Value::as_u64).unwrap_or(0));
+            match frame.get("frame_type").and_then(Value::as_str) {
+                Some("result") => {
+                    let response: AgentResponse = serde_json::from_value(
+                        frame
+                            .get("response")
+                            .cloned()
+                            .ok_or_else(|| anyhow!("agent mTLS result omitted response"))?,
+                    )?;
+                    if response.schema_version != 1 || response.request_id != request_id {
+                        bail!("agent mTLS response protocol identity mismatch");
+                    }
+                    if response.status != "success" {
+                        bail!(
+                            "agent mTLS operation failed: error={:?}, exit_code={:?}, stdout={:?}, stderr={:?}",
+                            response.error,
+                            response.exit_code,
+                            response.stdout,
+                            response.stderr
+                        );
+                    }
+                    return Ok(response);
+                }
+                Some("replay_pending") => {
+                    break;
+                }
+                Some("replay_missing") => {
+                    bail!(
+                        "agent journal for {request_id} is missing; refusing to replay or duplicate the operation"
+                    );
+                }
+                _ => {}
+            }
+            if let (Some(kind), Some(message)) = (
+                frame.get("kind").and_then(Value::as_str),
+                frame.get("message").and_then(Value::as_str),
+            ) {
+                let event_request = frame
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&request_id);
+                eprintln!("[agent:{event_request}:{kind}] {message}");
+            }
         }
-        if let (Some(kind), Some(message)) = (
-            frame.get("kind").and_then(Value::as_str),
-            frame.get("message").and_then(Value::as_str),
-        ) {
-            let event_request = frame
-                .get("request_id")
-                .and_then(Value::as_str)
-                .unwrap_or(&request_id);
-            eprintln!("[agent:{event_request}:{kind}] {message}");
-        }
+        replay = true;
+        thread::sleep(Duration::from_millis(500));
     }
+}
+
+fn connect_agent_tls(
+    address: SocketAddr,
+    material: &AgentTlsMaterial,
+    deadline: Instant,
+) -> Result<StreamOwned<ClientConnection, TcpStream>> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let connect_timeout = remaining.min(Duration::from_secs(10));
+    let stream = TcpStream::connect_timeout(&address, connect_timeout)
+        .with_context(|| format!("agent mTLS endpoint {address} is unreachable"))?;
+    stream.set_read_timeout(Some(remaining.min(Duration::from_secs(15))))?;
+    stream.set_write_timeout(Some(remaining.min(Duration::from_secs(30))))?;
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(fs::read(material.ca_certificate())?))
+        .map_err(|error| anyhow!("invalid agent CA certificate: {error}"))?;
+    let tls = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![CertificateDer::from(fs::read(
+                material.client_certificate(),
+            )?)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(fs::read(
+                material.client_private_key(),
+            )?)),
+        )?;
+    let server_name = ServerName::try_from(material.server_name.clone())?;
+    let connection = ClientConnection::new(Arc::new(tls), server_name)?;
+    Ok(StreamOwned::new(connection, stream))
 }
 
 fn print_new_agent_events(path: &Path, printed_bytes: usize) -> Result<usize> {
@@ -5839,6 +7661,17 @@ fn sha256_string(value: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(value.as_bytes());
     hex::encode(digest.finalize())
+}
+
+fn validate_tcp_request_id(request_id: &str) -> Result<()> {
+    if !request_id.starts_with("tcp-")
+        || !request_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        bail!("agent TCP request id is invalid");
+    }
+    Ok(())
 }
 
 fn validate_agent_binary_hash(
@@ -5929,6 +7762,408 @@ fn safe_artifact_relative_path(value: &str) -> Result<PathBuf> {
         bail!("artifact path must be a normal relative path: {value:?}");
     }
     Ok(path.to_path_buf())
+}
+
+#[derive(Debug)]
+struct HostExchangePlan {
+    root: PathBuf,
+    kind: &'static str,
+    directories: Vec<String>,
+    files: Vec<HostExchangeFile>,
+}
+
+#[derive(Debug)]
+struct HostExchangeFile {
+    relative_path: String,
+    host_path: PathBuf,
+    size_bytes: u64,
+    sha256: String,
+}
+
+fn ensure_file_exchange_branch_state(state: NativeBranchState) -> Result<()> {
+    if matches!(
+        state,
+        NativeBranchState::Ready | NativeBranchState::Failed | NativeBranchState::NeedsUserAction
+    ) {
+        return Ok(());
+    }
+    bail!(
+        "branch file exchange is allowed only for READY, FAILED, or NEEDS_USER_ACTION branches; current state is {state}"
+    )
+}
+
+fn build_host_source_plan(workspace: &Path, source: &Path) -> Result<HostExchangePlan> {
+    let candidate = if source.is_absolute() {
+        source.to_path_buf()
+    } else {
+        workspace.join(source)
+    };
+    ensure_host_existing_ancestors_no_reparse(&candidate)?;
+    let root = fs::canonicalize(&candidate)
+        .with_context(|| format!("failed to canonicalize host source {}", candidate.display()))?;
+    let metadata = fs::symlink_metadata(&root)?;
+    reject_host_reparse(&root, &metadata)?;
+    if metadata.is_file() {
+        if metadata.len() > MAX_EXCHANGE_BYTES {
+            bail!("host source exceeds the {MAX_EXCHANGE_BYTES} byte safety limit");
+        }
+        return Ok(HostExchangePlan {
+            root: root.clone(),
+            kind: "file",
+            directories: Vec::new(),
+            files: vec![HostExchangeFile {
+                relative_path: String::new(),
+                host_path: root.clone(),
+                size_bytes: metadata.len(),
+                sha256: sha256_file(&root)?,
+            }],
+        });
+    }
+    if !metadata.is_dir() {
+        bail!("host source must be a regular file or directory");
+    }
+    let mut plan = HostExchangePlan {
+        root: root.clone(),
+        kind: "directory",
+        directories: vec![String::new()],
+        files: Vec::new(),
+    };
+    let mut total_size = 0_u64;
+    walk_host_source(&root, &root, &mut plan, &mut total_size)?;
+    Ok(plan)
+}
+
+fn walk_host_source(
+    source_root: &Path,
+    directory: &Path,
+    plan: &mut HostExchangePlan,
+    total_size: &mut u64,
+) -> Result<()> {
+    let mut entries = fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        if plan.files.len() + plan.directories.len() >= MAX_EXCHANGE_FILES {
+            bail!("host source exceeds the {MAX_EXCHANGE_FILES} entry safety limit");
+        }
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        reject_host_reparse(&path, &metadata)?;
+        let relative = path
+            .strip_prefix(source_root)
+            .context("host source path escaped its selected root")?;
+        let relative = safe_exchange_manifest_relative(&path_to_forward_slashes(relative), false)?;
+        let relative = path_to_forward_slashes(&relative);
+        if metadata.is_dir() {
+            plan.directories.push(relative);
+            walk_host_source(source_root, &path, plan, total_size)?;
+        } else if metadata.is_file() {
+            *total_size = total_size
+                .checked_add(metadata.len())
+                .ok_or_else(|| anyhow!("host source byte count overflow"))?;
+            if *total_size > MAX_EXCHANGE_BYTES {
+                bail!("host source exceeds the {MAX_EXCHANGE_BYTES} byte safety limit");
+            }
+            plan.files.push(HostExchangeFile {
+                relative_path: relative,
+                host_path: path.clone(),
+                size_bytes: metadata.len(),
+                sha256: sha256_file(&path)?,
+            });
+        } else {
+            bail!("unsupported host filesystem entry: {}", path.display());
+        }
+    }
+    Ok(())
+}
+
+fn normalize_exchange_relative(value: &str) -> Result<String> {
+    let path = safe_exchange_manifest_relative(value, false)?;
+    Ok(path_to_forward_slashes(&path))
+}
+
+fn safe_exchange_manifest_relative(value: &str, allow_empty: bool) -> Result<PathBuf> {
+    if value.is_empty() {
+        if allow_empty {
+            return Ok(PathBuf::new());
+        }
+        bail!("exchange path must not be empty");
+    }
+    if value.len() > 1024 || value.starts_with(['\\', '/']) {
+        bail!("exchange path must be a relative guest path");
+    }
+    let parts = value.split(['\\', '/']).collect::<Vec<_>>();
+    if parts.is_empty()
+        || parts.len() > 32
+        || parts.iter().any(|part| !valid_exchange_component(part))
+    {
+        bail!("exchange path contains an unsafe Windows component: {value:?}");
+    }
+    let mut result = PathBuf::new();
+    for part in parts {
+        result.push(part);
+    }
+    Ok(result)
+}
+
+fn valid_exchange_component(value: &str) -> bool {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.len() > 240
+        || value.ends_with([' ', '.'])
+        || value
+            .chars()
+            .any(|character| character.is_control() || r#"<>:"/\|?*"#.contains(character))
+    {
+        return false;
+    }
+    let stem = value
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !(stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0')
+}
+
+fn join_exchange_relative(parent: &str, child: &str) -> Result<String> {
+    let parent = normalize_exchange_relative(parent)?;
+    let child = normalize_exchange_relative(child)?;
+    normalize_exchange_relative(&format!("{parent}/{child}"))
+}
+
+fn exchange_upload_temporary(destination: &str) -> String {
+    let temporary_name = format!(".winbranch-upload-{}.tmp", uuid::Uuid::new_v4().simple());
+    destination
+        .rsplit_once('/')
+        .map_or(temporary_name.clone(), |(parent, _)| {
+            format!("{parent}/{temporary_name}")
+        })
+}
+
+fn exchange_guest_root(project: &str, branch: &str) -> Result<String> {
+    validate_identifier("project", project)?;
+    validate_identifier("branch", branch)?;
+    Ok(format!(
+        r"C:\ProgramData\WinBranch\exchange\{project}\{branch}"
+    ))
+}
+
+fn exchange_guest_path(project: &str, branch: &str, relative: &str) -> Result<String> {
+    let relative = normalize_exchange_relative(relative)?.replace('/', r"\");
+    Ok(format!(
+        "{}\\{relative}",
+        exchange_guest_root(project, branch)?
+    ))
+}
+
+fn validate_exchange_inspection(
+    project: &str,
+    branch: &str,
+    requested_relative: &str,
+    inspection: &ExchangeInspection,
+) -> Result<()> {
+    let expected_root = exchange_guest_root(project, branch)?;
+    let expected_path = exchange_guest_path(project, branch, requested_relative)?;
+    if !inspection
+        .exchange_root
+        .eq_ignore_ascii_case(&expected_root)
+        || !inspection.guest_path.eq_ignore_ascii_case(&expected_path)
+        || normalize_exchange_relative(&inspection.requested_relative_path)?
+            != normalize_exchange_relative(requested_relative)?
+    {
+        bail!("agent exchange manifest path drift was detected");
+    }
+    for directory in &inspection.directories {
+        safe_exchange_manifest_relative(directory, true)?;
+    }
+    for file in &inspection.files {
+        let relative =
+            safe_exchange_manifest_relative(&file.relative_path, inspection.kind == "file")?;
+        let expected_file = if inspection.kind == "file" {
+            expected_path.clone()
+        } else {
+            exchange_guest_path(
+                project,
+                branch,
+                &join_exchange_relative(requested_relative, &path_to_forward_slashes(&relative))?,
+            )?
+        };
+        if !file.guest_path.eq_ignore_ascii_case(&expected_file)
+            || file.sha256.len() != 64
+            || !file.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            bail!("agent exchange file manifest failed path/hash validation");
+        }
+    }
+    let total = inspection.files.iter().try_fold(0_u64, |total, file| {
+        total
+            .checked_add(file.size_bytes)
+            .ok_or_else(|| anyhow!("exchange manifest byte count overflow"))
+    })?;
+    if total != inspection.total_size_bytes {
+        bail!("agent exchange manifest total size does not match its files");
+    }
+    Ok(())
+}
+
+fn resolve_host_destination(workspace: &Path, destination: &Path) -> PathBuf {
+    if destination.is_absolute() {
+        destination.to_path_buf()
+    } else {
+        workspace.join(destination)
+    }
+}
+
+fn prepare_host_directory_destination(path: &Path, create: bool) -> Result<()> {
+    ensure_host_existing_ancestors_no_reparse(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            reject_host_reparse(path, &metadata)?;
+            if !metadata.is_dir() {
+                bail!("host destination is not a directory: {}", path.display());
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound && create => {
+            fs::create_dir_all(path)?;
+            ensure_host_existing_ancestors_no_reparse(path)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => bail!(
+            "host destination directory is missing; pass --create-dirs to create it: {}",
+            path.display()
+        ),
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+fn prepare_host_file_destination(path: &Path, create: bool, overwrite: bool) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("host destination file has no parent directory"))?;
+    prepare_host_directory_destination(parent, create)?;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            reject_host_reparse(path, &metadata)?;
+            if !metadata.is_file() {
+                bail!("host destination is not a regular file: {}", path.display());
+            }
+            if !overwrite {
+                bail!(
+                    "host destination exists; pass --overwrite to replace it: {}",
+                    path.display()
+                );
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+fn copy_guest_file_verified(
+    backend: &dyn HypervisorBackend,
+    authentication: &GuestAuthentication<'_>,
+    guest_source: &str,
+    host_destination: &Path,
+    expected: &ExchangeInspectionFile,
+) -> Result<()> {
+    let parent = host_destination
+        .parent()
+        .ok_or_else(|| anyhow!("host destination file has no parent directory"))?;
+    let temporary = parent.join(format!(
+        ".winbranch-download-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    if temporary.exists() {
+        bail!("temporary download path unexpectedly exists");
+    }
+    let copy_result = copy_from_guest(
+        backend,
+        authentication,
+        guest_source,
+        &host_path_for_vbox(&temporary),
+        Duration::from_secs(300),
+    );
+    if let Err(error) = copy_result {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    let actual_size = fs::metadata(&temporary)?.len();
+    let actual_sha256 = sha256_file(&temporary)?;
+    if actual_size != expected.size_bytes || !actual_sha256.eq_ignore_ascii_case(&expected.sha256) {
+        fs::remove_file(&temporary)?;
+        bail!(
+            "downloaded exchange file hash/size mismatch: expected {} bytes/{}, got {} bytes/{}",
+            expected.size_bytes,
+            expected.sha256,
+            actual_size,
+            actual_sha256
+        );
+    }
+    let backup = if host_destination.exists() {
+        let backup = parent.join(format!(
+            ".winbranch-download-backup-{}.tmp",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::rename(host_destination, &backup)?;
+        Some(backup)
+    } else {
+        None
+    };
+    if let Err(error) = fs::rename(&temporary, host_destination) {
+        if let Some(backup) = backup.as_ref() {
+            let _ = fs::rename(backup, host_destination);
+        }
+        return Err(error).with_context(|| {
+            format!(
+                "failed to commit verified download to {}",
+                host_destination.display()
+            )
+        });
+    }
+    if let Some(backup) = backup {
+        fs::remove_file(backup)?;
+    }
+    Ok(())
+}
+
+fn ensure_host_existing_ancestors_no_reparse(path: &Path) -> Result<()> {
+    // Building a Windows path one component at a time first produces the bare
+    // `C:` prefix. `symlink_metadata("C:")` is drive-current-directory syntax
+    // and may return ERROR_INVALID_FUNCTION. Walking complete ancestors keeps
+    // every inspected path rooted and preserves the reparse-point gate.
+    for current in path
+        .ancestors()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .filter(|ancestor| !ancestor.as_os_str().is_empty())
+    {
+        match fs::symlink_metadata(current) {
+            Ok(metadata) => reject_host_reparse(current, &metadata)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn reject_host_reparse(path: &Path, metadata: &fs::Metadata) -> Result<()> {
+    #[cfg(windows)]
+    let is_reparse = metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    #[cfg(not(windows))]
+    let is_reparse = metadata.file_type().is_symlink();
+    if is_reparse || metadata.file_type().is_symlink() {
+        bail!(
+            "host symbolic links and reparse points are not allowed in file exchange: {}",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 fn path_to_forward_slashes(path: &Path) -> String {
@@ -6312,9 +8547,6 @@ fn validate_base_spec(spec: &BaseSpec) -> Result<()> {
     if spec.resources.max_running_branches != 1 {
         bail!("resources.max_running_branches must be exactly 1");
     }
-    if spec.resources.min_host_free_after_start_mb < 1024 {
-        bail!("resources.min_host_free_after_start_mb must be at least 1024");
-    }
     if spec.snapshot_name != "frozen-base" {
         bail!("integration policy requires snapshot_name: frozen-base");
     }
@@ -6332,7 +8564,7 @@ fn unattended_agent_bootstrap_command() -> String {
     let agent_script = r#"$ErrorActionPreference='Stop';$agent='C:\ProgramData\WinBranch\bin\winbranch-agent.exe';if(Test-Path -LiteralPath $agent -PathType Leaf){& $agent --install;if($LASTEXITCODE-ne 0){exit $LASTEXITCODE};Unregister-ScheduledTask -TaskName 'WinBranch-Agent-Bootstrap' -Confirm:$false}"#;
     let agent_encoded = powershell_encoded_command(agent_script);
     let setup_script = format!(
-        "$ErrorActionPreference='Stop';$task='WinBranch-Agent-Bootstrap';$existing=Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue;if($existing){{Unregister-ScheduledTask -TaskName $task -Confirm:$false}};$action=New-ScheduledTaskAction -Execute 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe' -Argument '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {agent_encoded}';$trigger=New-ScheduledTaskTrigger -Once -At ([DateTime]::Now.AddMinutes(1)) -RepetitionInterval ([TimeSpan]::FromMinutes(1));$principal=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest;$settings=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::FromMinutes(5));Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force|Out-Null;shutdown.exe /r /t 5"
+        "$ErrorActionPreference='Stop';& bcdedit.exe /set '{{current}}' recoveryenabled No;if($LASTEXITCODE-ne 0){{throw 'failed to disable automatic recovery UI'}};& bcdedit.exe /set '{{current}}' bootstatuspolicy IgnoreAllFailures;if($LASTEXITCODE-ne 0){{throw 'failed to prefer normal boot after failures'}};& bcdedit.exe /set '{{bootmgr}}' displaybootmenu No;if($LASTEXITCODE-ne 0){{throw 'failed to hide the boot menu'}};& bcdedit.exe /set '{{bootmgr}}' timeout 0;if($LASTEXITCODE-ne 0){{throw 'failed to set the boot menu timeout'}};$task='WinBranch-Agent-Bootstrap';$existing=Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue;if($existing){{Unregister-ScheduledTask -TaskName $task -Confirm:$false}};$action=New-ScheduledTaskAction -Execute 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe' -Argument '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {agent_encoded}';$trigger=New-ScheduledTaskTrigger -Once -At ([DateTime]::Now.AddMinutes(1)) -RepetitionInterval ([TimeSpan]::FromMinutes(1));$principal=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest;$settings=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::FromMinutes(5));Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force|Out-Null;shutdown.exe /r /t 5"
     );
     format!(
         "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}",
@@ -6371,6 +8603,216 @@ fn base64_standard(input: &[u8]) -> String {
     output
 }
 
+fn allocate_kdnet_host_only_spec(
+    project: &str,
+    branch_id: &str,
+    existing: &[HostOnlyNetworkState],
+) -> Result<HostOnlyNetworkSpec> {
+    let occupied: Vec<(u32, u32)> = existing
+        .iter()
+        .filter_map(|network| {
+            Some((
+                u32::from(network.host_ip.parse::<Ipv4Addr>().ok()?),
+                u32::from(network.network_mask.parse::<Ipv4Addr>().ok()?),
+            ))
+        })
+        .collect();
+    let octet = (240u8..=254)
+        .find(|octet| {
+            let candidate = u32::from(Ipv4Addr::new(192, 168, *octet, 1));
+            occupied
+                .iter()
+                .all(|(address, mask)| address & mask != candidate & mask)
+        })
+        .ok_or_else(|| anyhow!("no unoccupied WinBranch host-only /24 is available"))?;
+    let mut hasher = Sha256::new();
+    hasher.update(project.as_bytes());
+    hasher.update([0]);
+    hasher.update(branch_id.as_bytes());
+    let suffix = hex::encode(hasher.finalize());
+    Ok(HostOnlyNetworkSpec {
+        name: format!("winbranch-kdnet-{}", &suffix[..16]),
+        expected_interface_id: None,
+        host_ip: format!("192.168.{octet}.1"),
+        dhcp_server_ip: format!("192.168.{octet}.2"),
+        network_mask: "255.255.255.0".to_owned(),
+        lower_ip: format!("192.168.{octet}.100"),
+        upper_ip: format!("192.168.{octet}.199"),
+    })
+}
+
+fn render_kdnet_guest_script(expected_mac: &str, host_only_ip: &str, target_port: u16) -> String {
+    format!(
+        "$ErrorActionPreference = 'Stop'\n$ExpectedMac = '{}'.Replace(':','').Replace('-','').ToUpperInvariant()\n$Adapters = @(Get-CimInstance Win32_NetworkAdapter | Where-Object {{ $PSItem.MACAddress -and $PSItem.PNPDeviceID -and $PSItem.MACAddress.Replace(':','').Replace('-','').ToUpperInvariant() -eq $ExpectedMac }})\nif ($Adapters.Count -ne 1) {{ throw \"expected exactly one NIC2 adapter with MAC $ExpectedMac, found $($Adapters.Count)\" }}\nif (-not (Get-Command Get-PnpDeviceProperty -ErrorAction SilentlyContinue)) {{ throw 'Get-PnpDeviceProperty is required to resolve NIC2 PCI bus parameters' }}\n$InstanceId = $Adapters[0].PNPDeviceID\n$Bus = [uint32](Get-PnpDeviceProperty -InstanceId $InstanceId -KeyName 'DEVPKEY_Device_BusNumber').Data\n$Address = [uint32](Get-PnpDeviceProperty -InstanceId $InstanceId -KeyName 'DEVPKEY_Device_Address').Data\n$Device = ($Address -shr 16) -band 0xffff\n$Function = $Address -band 0xffff\n$BusParams = \"$Bus.$Device.$Function\"\nif ($BusParams -notmatch '^\\d+\\.\\d+\\.\\d+$') {{ throw \"invalid NIC2 PCI busparams: $BusParams\" }}\nWrite-Output \"WinBranch KDNET NIC2 MAC=$ExpectedMac busparams=$BusParams fixed-point={host_only_ip}:{target_port}\"\n& bcdedit.exe /debug on\nif ($LASTEXITCODE -ne 0) {{ throw \"bcdedit /debug on failed with exit code $LASTEXITCODE\" }}\n& bcdedit.exe /dbgsettings net 'hostip:{host_only_ip}' 'port:{target_port}'\nif ($LASTEXITCODE -ne 0) {{ throw \"bcdedit /dbgsettings net failed with exit code $LASTEXITCODE\" }}\n& bcdedit.exe /set '{{dbgsettings}}' busparams $BusParams\nif ($LASTEXITCODE -ne 0) {{ throw \"bcdedit busparams failed with exit code $LASTEXITCODE\" }}\n& bcdedit.exe /dbgsettings\nif ($LASTEXITCODE -ne 0) {{ throw \"bcdedit /dbgsettings verification failed with exit code $LASTEXITCODE\" }}\nWrite-Output 'KDNET changed boot configuration. Use WinBranch branch stop/start; this script intentionally does not reboot.'\n",
+        expected_mac
+    )
+}
+
+fn resolve_kdnet_script_output(
+    workspace: &Path,
+    project: &str,
+    branch_id: &str,
+    requested: Option<&Path>,
+) -> Result<PathBuf> {
+    validate_identifier("project", project)?;
+    validate_identifier("branch", branch_id)?;
+    let candidate = requested.map_or_else(
+        || {
+            workspace
+                .join("diagnostics")
+                .join(format!("kdnet-{project}-{branch_id}.ps1"))
+        },
+        |path| {
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                workspace.join(path)
+            }
+        },
+    );
+    if !candidate
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case("ps1"))
+    {
+        bail!("KDNET script output must have a .ps1 extension");
+    }
+    let file_name = candidate
+        .file_name()
+        .ok_or_else(|| anyhow!("KDNET script output has no file name"))?;
+    let parent = candidate
+        .parent()
+        .ok_or_else(|| anyhow!("KDNET script output has no parent directory"))?;
+    fs::create_dir_all(parent)?;
+    let workspace = fs::canonicalize(workspace)?;
+    let parent = fs::canonicalize(parent)?;
+    if !parent.starts_with(&workspace) {
+        bail!("KDNET script output must remain inside the WinBranch workspace");
+    }
+    let output = parent.join(file_name);
+    ensure_host_existing_ancestors_no_reparse(&output)?;
+    Ok(output)
+}
+
+fn write_verified_kdnet_script(
+    output: &Path,
+    body: &[u8],
+    overwrite: bool,
+) -> Result<KdnetGuestScriptFile> {
+    let mut hasher = Sha256::new();
+    hasher.update(body);
+    let expected_sha256 = hex::encode(hasher.finalize());
+    match fs::symlink_metadata(output) {
+        Ok(metadata) => {
+            reject_host_reparse(output, &metadata)?;
+            if !metadata.is_file() {
+                bail!(
+                    "KDNET script output is not a regular file: {}",
+                    output.display()
+                );
+            }
+            let actual_sha256 = sha256_file(output)?;
+            if actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
+                return Ok(KdnetGuestScriptFile {
+                    path: output.to_path_buf(),
+                    size_bytes: metadata.len(),
+                    sha256: actual_sha256,
+                    reused: true,
+                    overwritten: false,
+                });
+            }
+            if !overwrite {
+                bail!(
+                    "KDNET_SCRIPT_DRIFTED: {} exists with SHA-256 {}; expected {}. Pass --overwrite-script only after reviewing the file",
+                    output.display(),
+                    actual_sha256,
+                    expected_sha256
+                );
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let parent = output
+        .parent()
+        .ok_or_else(|| anyhow!("KDNET script output has no parent"))?;
+    let temporary = parent.join(format!(
+        ".winbranch-kdnet-script-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    write_new_file(&temporary, body)?;
+    let overwritten = output.exists();
+    let backup = if overwritten {
+        let backup = parent.join(format!(
+            ".winbranch-kdnet-script-backup-{}.tmp",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::rename(output, &backup)?;
+        Some(backup)
+    } else {
+        None
+    };
+    if let Err(error) = fs::rename(&temporary, output) {
+        if let Some(backup) = backup.as_ref() {
+            let _ = fs::rename(backup, output);
+        }
+        let _ = fs::remove_file(&temporary);
+        return Err(error)
+            .with_context(|| format!("failed to commit KDNET script {}", output.display()));
+    }
+    if let Some(backup) = backup {
+        fs::remove_file(backup)?;
+    }
+    let actual_sha256 = sha256_file(output)?;
+    if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
+        bail!("written KDNET script failed SHA-256 verification");
+    }
+    Ok(KdnetGuestScriptFile {
+        path: output.to_path_buf(),
+        size_bytes: fs::metadata(output)?.len(),
+        sha256: actual_sha256,
+        reused: false,
+        overwritten,
+    })
+}
+
+fn route_local_ipv4(debugger_ip: Ipv4Addr, debugger_port: u16) -> Result<Ipv4Addr> {
+    let probe = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+        .context("failed to create debugger route probe")?;
+    probe
+        .connect(SocketAddrV4::new(debugger_ip, debugger_port))
+        .context("no IPv4 route exists to the configured debugger endpoint")?;
+    match probe.local_addr()? {
+        SocketAddr::V4(endpoint) if !endpoint.ip().is_unspecified() => Ok(*endpoint.ip()),
+        _ => bail!("debugger route did not select a concrete IPv4 uplink"),
+    }
+}
+
+fn validate_kdnet_key(key: &str) -> Result<()> {
+    let groups = key.split('.').collect::<Vec<_>>();
+    if groups.len() != 4
+        || groups
+            .iter()
+            .any(|group| group.is_empty() || group.len() > 13)
+        || groups
+            .iter()
+            .flat_map(|group| group.bytes())
+            .any(|byte| !byte.is_ascii_lowercase() && !byte.is_ascii_digit())
+    {
+        bail!(
+            "invalid KDNET key: expected four dot-separated groups of 1..=13 lowercase base-36 characters"
+        );
+    }
+    Ok(())
+}
+
+fn ipv4_in_range(address: Ipv4Addr, lower: &str, upper: &str) -> Result<bool> {
+    let lower: Ipv4Addr = lower.parse().context("invalid lower IPv4 range")?;
+    let upper: Ipv4Addr = upper.parse().context("invalid upper IPv4 range")?;
+    Ok(lower <= address && address <= upper)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6385,6 +8827,19 @@ mod tests {
         assert!(command.contains("-EncodedCommand "));
         assert!(!command.contains("WINBRANCH_ADMIN_PASSWORD"));
         assert!(!command.contains("shutdown.exe"));
+        let source = include_str!("native.rs");
+        let bootstrap = source
+            .find("fn unattended_agent_bootstrap_command")
+            .unwrap();
+        let end = source[bootstrap..]
+            .find("fn powershell_encoded_command")
+            .unwrap()
+            + bootstrap;
+        let implementation = &source[bootstrap..end];
+        assert!(implementation.contains("recoveryenabled No"));
+        assert!(implementation.contains("bootstatuspolicy IgnoreAllFailures"));
+        assert!(implementation.contains("displaybootmenu No"));
+        assert!(implementation.contains("timeout 0"));
     }
 
     #[test]
@@ -6403,7 +8858,7 @@ mod tests {
     #[test]
     fn userland_run_level_allows_real_guest_control_probe_after_unknown_facility() {
         let mut info = GuestAdditionsInfo {
-            machine: winbranch_vbox_backend::MachineSummary {
+            machine: winbranch_hypervisor::MachineSummary {
                 id: "vm".to_owned(),
                 name: "vm".to_owned(),
             },
@@ -6427,24 +8882,6 @@ mod tests {
         assert!(!guest_copy_error_is_retryable(&anyhow!(
             "guest copy requires a running VM"
         )));
-    }
-
-    #[test]
-    fn debugger_log_requires_a_connection_marker() {
-        let directory = tempfile::tempdir().unwrap();
-        let log = directory.path().join("windbg.log");
-        fs::write(
-            &log,
-            "Opened \\\\.\\pipe\\branch-kd\nWaiting to reconnect...\n",
-        )
-        .unwrap();
-        assert!(!debugger_log_connected(&log).unwrap());
-        fs::write(
-            &log,
-            "Opened \\\\.\\pipe\\branch-kd\nKernel Debugger connection established\n",
-        )
-        .unwrap();
-        assert!(debugger_log_connected(&log).unwrap());
     }
 
     #[test]
@@ -6614,6 +9051,19 @@ mod tests {
     }
 
     #[test]
+    fn branch_suppresses_interactive_recovery_before_any_kb_search() {
+        let source = include_str!("native.rs");
+        let suppress = source
+            .find("\"boot.recovery.suppress\"")
+            .expect("branch recovery suppression operation");
+        let verify = source
+            .find("Some(\"checking_existing_kb_state\")")
+            .expect("KB verification checkpoint");
+        assert!(suppress < verify);
+        assert!(source.contains("interactive_boot_recovery_suppressed"));
+    }
+
+    #[test]
     fn agent_tcp_disable_uses_a_normal_cold_nat_transition_and_restarts() {
         let source = include_str!("native.rs");
         let start = source
@@ -6648,6 +9098,42 @@ mod tests {
     }
 
     #[test]
+    fn branch_owned_mtls_material_is_complete_and_idempotently_reused() {
+        let workspace = tempfile::tempdir().unwrap();
+        let first = ensure_agent_tls_material(workspace.path(), "lab", "branch-1").unwrap();
+        let second = ensure_agent_tls_material(workspace.path(), "lab", "branch-1").unwrap();
+        assert_eq!(first.server_name, "agent.winbranch.internal");
+        assert_eq!(first.ca_certificate_sha256, second.ca_certificate_sha256);
+        assert_eq!(
+            first.client_certificate_sha256,
+            second.client_certificate_sha256
+        );
+        for path in [
+            first.ca_certificate(),
+            first.server_certificate(),
+            first.server_private_key(),
+            first.client_certificate(),
+            first.client_private_key(),
+        ] {
+            assert!(path.is_file());
+            assert!(fs::metadata(path).unwrap().len() > 0);
+        }
+    }
+
+    #[test]
+    fn agent_transport_reconnects_by_replaying_journal_without_resending_work() {
+        let source = include_str!("native.rs");
+        let start = source.find("fn tcp_agent_call").unwrap();
+        let end = source[start..].find("fn connect_agent_tls").unwrap() + start;
+        let implementation = &source[start..end];
+        assert!(implementation.contains("control.replay"));
+        assert!(implementation.contains("after_sequence"));
+        assert!(implementation.contains("replay_missing"));
+        assert!(implementation.contains("refusing to replay or duplicate"));
+        assert!(!implementation.contains("operation.clone()"));
+    }
+
+    #[test]
     fn branch_start_is_idempotent_and_checks_capacity_and_agent_readiness() {
         let source = include_str!("native.rs");
         let start = source
@@ -6658,15 +9144,111 @@ mod tests {
             .map(|offset| start + offset)
             .expect("next branch method");
         let implementation = &source[start..end];
+        assert!(implementation.contains("native_branch_with_project_hint"));
         assert!(implementation.contains("initial_state.saved"));
         assert!(implementation.contains("initial_state.powered_off"));
         assert!(implementation.contains("initial_state.running"));
         assert!(implementation.contains("ensure_branch_start_capacity"));
-        assert!(implementation.contains("ensure_host_memory_capacity"));
+        assert!(implementation.contains("enforce_host_memory_policy"));
         assert!(implementation.contains("start_machine"));
         assert!(implementation.contains("wait_for_guest_additions"));
         assert!(implementation.contains("\"health\""));
         assert!(implementation.contains("already_running"));
+        assert!(source.contains("rerun with --project"));
+    }
+
+    #[test]
+    fn host_memory_admission_is_opt_in_for_every_vm_start_path() {
+        let source = include_str!("native.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(
+            production.matches("ensure_host_memory_capacity(").count(),
+            2,
+            "only the policy wrapper and capacity function definition may call the probe"
+        );
+        assert!(
+            production.matches("enforce_host_memory_policy(").count() >= 10,
+            "every existing VM start path must use the optional policy wrapper"
+        );
+    }
+
+    #[test]
+    fn kdnet_status_exposes_nic2_and_owned_dhcp_drift() {
+        let source = include_str!("native.rs");
+        let start = source.find("pub fn kdnet_status").unwrap();
+        let end = source[start..]
+            .find("pub fn run_prepared_kdnet_relay")
+            .map(|offset| start + offset)
+            .unwrap();
+        let implementation = &source[start..end];
+        assert!(implementation.contains("secondary_unchanged"));
+        assert!(implementation.contains("host_network_unchanged"));
+        assert!(implementation.contains("network.dhcp_enabled"));
+        assert!(implementation.contains("network.dhcp_server_ip"));
+        assert!(implementation.contains("network.lower_ip"));
+        assert!(implementation.contains("network.upper_ip"));
+    }
+
+    #[test]
+    fn kdnet_key_format_matches_the_documented_four_base36_groups() {
+        assert!(validate_kdnet_key("m94cdr7mkd1g.2kr136s4s2gjn.g4fjk4arnn69.zjgk4tc396li").is_ok());
+        assert!(validate_kdnet_key("too.few.groups").is_err());
+        assert!(validate_kdnet_key("UPPERCASE.2kr136s4s2gjn.g4fjk4arnn69.zjgk4tc396li").is_err());
+        assert!(
+            validate_kdnet_key("group-with-dash.2kr136s4s2gjn.g4fjk4arnn69.zjgk4tc396li").is_err()
+        );
+    }
+
+    #[test]
+    fn kdnet_guest_script_uses_only_the_branch_powershell_bcdedit_subset() {
+        let script = render_kdnet_guest_script("080027120212", "192.168.240.1", 50_001);
+        assert!(script.contains("$PSItem.MACAddress"));
+        assert!(!script.contains("$_.MACAddress"));
+        assert!(!script.contains("$*.MACAddress"));
+        assert!(script.contains("bcdedit.exe /debug on"));
+        assert!(script.contains("bcdedit.exe /dbgsettings net"));
+        assert!(script.contains("bcdedit.exe /set '{dbgsettings}' busparams $BusParams"));
+        assert!(!script.contains("kdnet.exe"));
+        assert!(!script.contains("shutdown.exe"));
+    }
+
+    #[test]
+    fn kdnet_script_generation_is_hash_idempotent_and_never_silently_overwrites() {
+        let workspace = tempfile::tempdir().unwrap();
+        let output = resolve_kdnet_script_output(
+            workspace.path(),
+            "lab",
+            "branch-1",
+            Some(Path::new("diagnostics/kdnet.ps1")),
+        )
+        .unwrap();
+        let first = write_verified_kdnet_script(&output, b"safe-script", false).unwrap();
+        assert!(!first.reused);
+        assert!(!first.overwritten);
+        let reused = write_verified_kdnet_script(&output, b"safe-script", false).unwrap();
+        assert!(reused.reused);
+        assert!(write_verified_kdnet_script(&output, b"different", false).is_err());
+        let overwritten = write_verified_kdnet_script(&output, b"different", true).unwrap();
+        assert!(!overwritten.reused);
+        assert!(overwritten.overwritten);
+        assert_eq!(fs::read(output).unwrap(), b"different");
+    }
+
+    #[test]
+    fn elevated_debugger_process_path_never_initializes_or_controls_virtualbox() {
+        let source = include_str!("native.rs");
+        let start = source.find("pub fn debug_start").unwrap();
+        let end = source[start..]
+            .find("pub fn debug_stop")
+            .map(|offset| start + offset)
+            .unwrap();
+        let implementation = &source[start..end];
+        assert!(implementation.contains("host_process_is_elevated"));
+        assert!(implementation.contains("WAITING_FOR_TARGET"));
+        assert!(!implementation.contains("backend_factory"));
+        assert!(!implementation.contains("start_machine"));
+        assert!(!implementation.contains("machine_state"));
+        assert!(!implementation.contains("serial_port_state"));
     }
 
     #[test]
@@ -6703,6 +9285,24 @@ mod tests {
         assert!(implementation.contains("create_new(true)"));
         assert!(implementation.contains("sha256_file"));
         assert!(implementation.contains("branch screenshot requires a Running VM"));
+    }
+
+    #[test]
+    fn branch_powershell_upgrades_the_agent_before_applying_current_policy() {
+        let source = include_str!("native.rs");
+        let start = source.find("pub fn branch_powershell").unwrap();
+        let end = source[start..]
+            .find("pub fn branch_file_root")
+            .map(|offset| start + offset)
+            .unwrap();
+        let implementation = &source[start..end];
+        assert!(implementation.contains("stage_current_agent"));
+        assert!(implementation.contains("ensure_current_agent_service"));
+        assert!(implementation.contains("powershell.branch.execute"));
+        assert!(
+            implementation.find("ensure_current_agent_service").unwrap()
+                < implementation.find("powershell.branch.execute").unwrap()
+        );
     }
 
     #[test]
@@ -6778,11 +9378,103 @@ mod tests {
     }
 
     #[test]
+    fn base_suppresses_interactive_recovery_before_shutdown_and_cold_snapshot() {
+        let source = include_str!("native.rs");
+        let suppress = source
+            .rfind("\"boot.recovery.suppress\"")
+            .expect("base recovery suppression operation");
+        let checkpoint = source[suppress..]
+            .find("interactive_boot_recovery_suppressed")
+            .map(|offset| suppress + offset)
+            .expect("base recovery checkpoint");
+        let shutdown = source[checkpoint..]
+            .find("\"shutdown\"")
+            .map(|offset| checkpoint + offset)
+            .expect("base shutdown operation");
+        let snapshot = source[shutdown..]
+            .find("take_offline_snapshot")
+            .map(|offset| shutdown + offset)
+            .expect("base cold snapshot");
+        assert!(suppress < checkpoint && checkpoint < shutdown && shutdown < snapshot);
+        verify_interactive_recovery_suppressed(
+            &json!({
+                "recovery_enabled": false,
+                "recovery_ui_suppressed": true,
+                "boot_failures_ignored": true,
+                "display_boot_menu": false,
+                "boot_menu_timeout_seconds": 0,
+                "normal_boot_preferred": true
+            }),
+            "base",
+        )
+        .unwrap();
+        assert!(verify_interactive_recovery_suppressed(&json!({}), "base").is_err());
+    }
+
+    #[test]
     fn agent_drift_uses_local_system_self_upgrade_not_a_user_highest_task() {
         let source = include_str!("native.rs");
         let production = source.split("#[cfg(test)]").next().unwrap();
         assert!(production.contains("\"agent.upgrade\""));
         assert!(!production.contains("run_highest_guest_task"));
         assert!(!production.contains("WinBranch-Agent-Repair"));
+    }
+
+    #[test]
+    fn exchange_paths_cannot_escape_or_address_reserved_windows_names() {
+        assert_eq!(
+            normalize_exchange_relative(r"fixtures\nested\sample.sys").unwrap(),
+            "fixtures/nested/sample.sys"
+        );
+        for rejected in [
+            r"C:\Windows\System32\drivers\disk.sys",
+            r"..\escape",
+            r"fixtures\..\escape",
+            r"fixtures\NUL.log",
+            r"fixtures\bad:name",
+            r"\\server\share\file",
+        ] {
+            assert!(normalize_exchange_relative(rejected).is_err(), "{rejected}");
+        }
+        let root = exchange_guest_root("project-1", "branch-1").unwrap();
+        assert_eq!(
+            root,
+            r"C:\ProgramData\WinBranch\exchange\project-1\branch-1"
+        );
+    }
+
+    #[test]
+    fn host_exchange_plan_is_recursive_and_content_hashed() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("fixture");
+        fs::create_dir_all(source.join("nested")).unwrap();
+        fs::write(source.join("one.txt"), b"one").unwrap();
+        fs::write(source.join("nested").join("two.bin"), b"two").unwrap();
+        let plan = build_host_source_plan(temporary.path(), Path::new("fixture")).unwrap();
+        assert_eq!(plan.kind, "directory");
+        assert_eq!(plan.files.len(), 2);
+        assert!(plan.directories.contains(&"nested".to_owned()));
+        assert!(plan.files.iter().all(|file| file.sha256.len() == 64));
+    }
+
+    #[test]
+    fn user_exchange_is_separate_from_agent_control_and_internal_artifacts() {
+        let source = include_str!("native.rs");
+        let start = source
+            .find("pub fn branch_file_root")
+            .expect("file exchange methods");
+        let end = source[start..]
+            .find("pub fn destroy_branch")
+            .map(|offset| start + offset)
+            .expect("end of file exchange methods");
+        let implementation = &source[start..end];
+        assert!(implementation.contains("file.exchange.prepare"));
+        assert!(implementation.contains("file.exchange.inspect"));
+        assert!(implementation.contains("stage_current_agent"));
+        assert!(implementation.contains("copy_to_guest"));
+        assert!(implementation.contains("copy_guest_file_verified"));
+        assert!(!implementation.contains(r"C:\ProgramData\WinBranch\inbox"));
+        assert!(!implementation.contains(r"C:\ProgramData\WinBranch\artifacts"));
+        assert!(!implementation.contains("remove_dir_all"));
     }
 }

@@ -21,7 +21,11 @@ fn main() -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("report path is required"))?,
     );
     let store = StateStore::open(&database)?;
-    let orchestrator = NativeOrchestrator::new(store, &workspace);
+    let orchestrator = NativeOrchestrator::new(
+        store,
+        &workspace,
+        winbranch_vbox_backend::connect_default_backend,
+    );
     let scan = orchestrator.scan_isos()?;
     if scan.resources.is_empty() {
         bail!("no ISO was successfully detected");

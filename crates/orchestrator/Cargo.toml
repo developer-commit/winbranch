@@ -14,10 +14,13 @@ serde_json.workspace = true
 serde_yaml.workspace = true
 sha2.workspace = true
 uuid.workspace = true
-keyring.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+ctrlc.workspace = true
 winbranch-domain.workspace = true
 winbranch-state.workspace = true
-winbranch-vbox-backend.workspace = true
+winbranch-hypervisor.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+winbranch-vbox-backend.workspace = true

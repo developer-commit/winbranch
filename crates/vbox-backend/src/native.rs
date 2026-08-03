@@ -1,8 +1,9 @@
 use crate::{
     AbiGateReport, AcpiPowerButtonReport, BackendKind, BaseFinalizeReport, BaseMachineResources,
     BaseMachineSpec, DetectedImage, GuestAdditionsInfo, GuestFileCopyRequest, GuestProcessReport,
-    GuestProcessRequest, GuestShutdownReport, IsoDetection, LinkedCloneResult, LinkedCloneSpec,
-    MachineResetReport, MachineStateInfo, MachineSummary, NatRedirectRule, OwnedMachineDeleteSpec,
+    GuestProcessRequest, GuestShutdownReport, HostOnlyAttachmentReport, HostOnlyNetworkSpec,
+    HostOnlyNetworkState, IsoDetection, LinkedCloneResult, LinkedCloneSpec, MachineResetReport,
+    MachineStateInfo, MachineSummary, NatRedirectRule, NetworkAdapterState, OwnedMachineDeleteSpec,
     ProgressReport, RuntimeVersion, ScreenCapture, SerialPortState, SnapshotResult,
     UnattendedInstallRequest, VBoxBackend,
 };
@@ -255,6 +256,69 @@ impl VBoxBackend for NativeVBoxBackend {
             .context("native NAT redirect configuration failed")
     }
 
+    fn network_adapter_state(&self, machine_id: &str, slot: u32) -> Result<NetworkAdapterState> {
+        self.inner
+            .network_adapter_state(machine_id, slot)
+            .map(map_network_adapter)
+            .context("native network adapter query failed")
+    }
+
+    fn host_only_networks(&self) -> Result<Vec<HostOnlyNetworkState>> {
+        self.inner
+            .host_only_networks()
+            .map(|networks| networks.into_iter().map(map_host_only_network).collect())
+            .context("native host-only network enumeration failed")
+    }
+
+    fn remove_host_only_network(&self, interface_id: &str) -> Result<ProgressReport> {
+        self.inner
+            .remove_host_only_network(interface_id)
+            .map(map_progress)
+            .context("native host-only network removal failed")
+    }
+
+    fn ensure_host_only_network(
+        &self,
+        network: &HostOnlyNetworkSpec,
+    ) -> Result<HostOnlyNetworkState> {
+        self.inner
+            .ensure_host_only_network(&winbranch_vbox::HostOnlyNetworkSpec {
+                name: network.name.clone(),
+                expected_interface_id: network.expected_interface_id.clone(),
+                host_ip: network.host_ip.clone(),
+                dhcp_server_ip: network.dhcp_server_ip.clone(),
+                network_mask: network.network_mask.clone(),
+                lower_ip: network.lower_ip.clone(),
+                upper_ip: network.upper_ip.clone(),
+            })
+            .map(map_host_only_network)
+            .context("native host-only network creation failed")
+    }
+
+    fn configure_host_only_adapter(
+        &self,
+        machine_id: &str,
+        slot: u32,
+        network: &HostOnlyNetworkSpec,
+    ) -> Result<HostOnlyAttachmentReport> {
+        self.inner
+            .configure_host_only_adapter(
+                machine_id,
+                slot,
+                &winbranch_vbox::HostOnlyNetworkSpec {
+                    name: network.name.clone(),
+                    expected_interface_id: network.expected_interface_id.clone(),
+                    host_ip: network.host_ip.clone(),
+                    dhcp_server_ip: network.dhcp_server_ip.clone(),
+                    network_mask: network.network_mask.clone(),
+                    lower_ip: network.lower_ip.clone(),
+                    upper_ip: network.upper_ip.clone(),
+                },
+            )
+            .map(map_host_only_attachment)
+            .context("native host-only NIC2 configuration failed")
+    }
+
     fn finalize_base_machine(&self, machine_id: &str) -> Result<BaseFinalizeReport> {
         self.inner
             .finalize_base_machine(machine_id)
@@ -386,6 +450,7 @@ fn map_machine_state(value: winbranch_vbox::MachineStateInfo) -> MachineStateInf
         state_code: value.state_code,
         powered_off: value.powered_off,
         saved: value.saved,
+        aborted: value.aborted,
         running: value.running,
     }
 }
@@ -474,6 +539,46 @@ fn map_nat_redirect(value: winbranch_vbox::NatRedirectRule) -> NatRedirectRule {
         host_port: value.host_port,
         guest_ip: value.guest_ip,
         guest_port: value.guest_port,
+    }
+}
+
+fn map_network_adapter(value: winbranch_vbox::NetworkAdapterState) -> NetworkAdapterState {
+    NetworkAdapterState {
+        machine: map_machine(value.machine),
+        slot: value.slot,
+        enabled: value.enabled,
+        attachment_type: value.attachment_type,
+        adapter_type: value.adapter_type,
+        mac_address: value.mac_address,
+        cable_connected: value.cable_connected,
+        host_only_network: value.host_only_network,
+    }
+}
+
+fn map_host_only_network(value: winbranch_vbox::HostOnlyNetworkState) -> HostOnlyNetworkState {
+    HostOnlyNetworkState {
+        id: value.id,
+        name: value.name,
+        network_name: value.network_name,
+        interface_status: value.interface_status,
+        dhcp_enabled: value.dhcp_enabled,
+        network_mask: value.network_mask,
+        host_ip: value.host_ip,
+        dhcp_server_ip: value.dhcp_server_ip,
+        lower_ip: value.lower_ip,
+        upper_ip: value.upper_ip,
+    }
+}
+
+fn map_host_only_attachment(
+    value: winbranch_vbox::HostOnlyAttachmentReport,
+) -> HostOnlyAttachmentReport {
+    HostOnlyAttachmentReport {
+        network: map_host_only_network(value.network),
+        primary_before: map_network_adapter(value.primary_before),
+        primary_after: map_network_adapter(value.primary_after),
+        secondary: map_network_adapter(value.secondary),
+        primary_unchanged: value.primary_unchanged,
     }
 }
 

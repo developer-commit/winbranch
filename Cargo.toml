@@ -2,6 +2,7 @@
 members = [
     "crates/cli",
     "crates/domain",
+    "crates/hypervisor",
     "crates/orchestrator",
     "crates/state",
     "crates/vbox-backend",
@@ -33,11 +34,14 @@ uuid = { version = "1.18", features = ["v4", "serde"] }
 wait-timeout = "0.2"
 vbox_raw = { path = "vendor/vbox_raw", default-features = false, features = ["v7_2"] }
 winbranch-vbox = { path = "crates/winbranch-vbox" }
-keyring = { version = "4.1.6", default-features = false, features = ["v1", "windows-native-keyring-store"] }
 rpassword = "7.5.4"
 windows-service = "0.8.1"
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ctrlc = "3.5"
 
 winbranch-domain = { path = "crates/domain" }
+winbranch-hypervisor = { path = "crates/hypervisor" }
 winbranch-orchestrator = { path = "crates/orchestrator" }
 winbranch-state = { path = "crates/state" }
 winbranch-vbox-backend = { path = "crates/vbox-backend" }

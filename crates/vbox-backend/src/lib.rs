@@ -1,4 +1,5 @@
 mod native;
+mod project;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ use std::{
 use winbranch_domain::sha256_file;
 
 pub use native::NativeVBoxBackend;
+pub use project::ProjectVBoxBackend;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -232,11 +234,59 @@ pub struct NatRedirectRule {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkAdapterState {
+    pub machine: MachineSummary,
+    pub slot: u32,
+    pub enabled: bool,
+    pub attachment_type: String,
+    pub adapter_type: String,
+    pub mac_address: String,
+    pub cable_connected: bool,
+    pub host_only_network: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostOnlyNetworkState {
+    pub id: String,
+    pub name: String,
+    pub network_name: String,
+    pub interface_status: String,
+    pub dhcp_enabled: bool,
+    pub network_mask: String,
+    pub host_ip: String,
+    pub dhcp_server_ip: String,
+    pub lower_ip: String,
+    pub upper_ip: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostOnlyNetworkSpec {
+    pub name: String,
+    #[serde(default)]
+    pub expected_interface_id: Option<String>,
+    pub host_ip: String,
+    pub dhcp_server_ip: String,
+    pub network_mask: String,
+    pub lower_ip: String,
+    pub upper_ip: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostOnlyAttachmentReport {
+    pub network: HostOnlyNetworkState,
+    pub primary_before: NetworkAdapterState,
+    pub primary_after: NetworkAdapterState,
+    pub secondary: NetworkAdapterState,
+    pub primary_unchanged: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MachineStateInfo {
     pub machine: MachineSummary,
     pub state_code: i32,
     pub powered_off: bool,
     pub saved: bool,
+    pub aborted: bool,
     pub running: bool,
 }
 
@@ -395,6 +445,16 @@ pub trait VBoxBackend {
         rule: &NatRedirectRule,
         enabled: bool,
     ) -> Result<Vec<NatRedirectRule>>;
+    fn network_adapter_state(&self, machine_id: &str, slot: u32) -> Result<NetworkAdapterState>;
+    fn host_only_networks(&self) -> Result<Vec<HostOnlyNetworkState>>;
+    fn remove_host_only_network(&self, interface_id: &str) -> Result<ProgressReport>;
+    fn ensure_host_only_network(&self, spec: &HostOnlyNetworkSpec) -> Result<HostOnlyNetworkState>;
+    fn configure_host_only_adapter(
+        &self,
+        machine_id: &str,
+        slot: u32,
+        network: &HostOnlyNetworkSpec,
+    ) -> Result<HostOnlyAttachmentReport>;
     fn finalize_base_machine(&self, machine_id: &str) -> Result<BaseFinalizeReport>;
     fn cleanup_abi_gate_machine(&self, machine_id: &str) -> Result<ProgressReport>;
     fn delete_owned_machine(&self, spec: &OwnedMachineDeleteSpec) -> Result<ProgressReport>;
@@ -489,13 +549,16 @@ pub fn connect_backend(kind: BackendKind) -> Result<Box<dyn VBoxBackend>> {
 
 /// Native is the default only after its ISO/list/ABI methods passed the exact
 /// same live contract as the transitional adapter on VirtualBox 7.2.6.
-pub fn connect_default_backend() -> Result<Box<dyn VBoxBackend>> {
+pub fn connect_default_backend() -> Result<Box<dyn winbranch_hypervisor::HypervisorBackend>> {
     let kind = std::env::var("WINBRANCH_VBOX_BACKEND")
         .ok()
         .map(|value| value.parse())
         .transpose()?
         .unwrap_or(BackendKind::Native);
-    connect_backend(kind)
+    match kind {
+        BackendKind::Legacy => bail!("legacy is archival-only; use the native VirtualBox adapter"),
+        BackendKind::Native => Ok(Box::new(ProjectVBoxBackend::connect()?)),
+    }
 }
 
 pub fn run_backend_contract(

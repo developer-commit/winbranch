@@ -1,146 +1,181 @@
 # WinBranch 구현 계획과 진행 판정
 
+## Privilege boundary recovery (completed 2026-08-03)
+
+- [x] Reject all VM/Guest Control commands outside the recorded user SID and
+  Medium integrity before raw VirtualBox initialization.
+- [x] Move Windows host-only PnP device create/remove to explicit elevated
+  `host-network create/cleanup` commands that never control a VM.
+- [x] Keep host debugger process start/stop elevated and prove that path never
+  initializes `VBoxBackend` or starts a VM.
+- [x] Add SQLite migration 10 for independent host execution contexts and
+  host-network ownership/pending cleanup.
+- [x] Make branch destroy idempotent for Aborted and already-unregistered VMs;
+  delete VM/media first, then require the separate admin device cleanup.
+- [x] Handle non-UTF-8 localized `whoami.exe` output using SID-only parsing.
+- [x] Reclaim failed branch/base/VDI/host-only resources and old runtime state.
+- [x] Rebuild with `--jobs 1`; pass unit/contract tests and clippy warnings as
+  errors.
+- [x] Recreate a 4 CPU/4096 MiB/32 GiB base with `--safe 2048`, seal one cold
+  snapshot, create one KB5008212 linked clone, and verify reboot persistence.
+- [x] Complete stop/start/stop, legacy UART/BCD, screenshot, driver
+  inventory/export, file round-trip, and artifact acceptance without starting
+  a host debugger.
+
+## KDNET fixed-point relay
+
+- [x] Preserve NIC1 NAT/agent transport and legacy UART commands unchanged.
+- [x] Add hypervisor-neutral NIC/host-only DTOs and backend contracts.
+- [x] Keep all `vbox_raw`, COM pointers, and `unsafe` inside `winbranch-vbox`.
+- [x] Configure only powered-off branch NIC2 as host-only `I82540EM`.
+- [x] Persist project ownership, endpoint uniqueness, adapter snapshots, and
+  relay runtime counters in SQLite migration 8.
+- [x] Implement an explicit-bind, peer-pinned, bidirectional foreground
+  datagram relay as the guest-visible fixed point.
+- [x] Keep guest configuration exclusively in `branch powershell --script` and
+  use Microsoft's manual BCDEdit flow with explicit NIC2 PCI `/busparams` and
+  a narrow AST-validated BCDEdit subset.
+- [x] Add CLI prepare/status/relay/connection, key validation, same-host port
+  collision prevention, recovery checks, and socket contract tests.
+- [x] Generate a workspace-confined, SHA-256-verified KDNET `.ps1` directly;
+  add DB-backed `debug kdnet script` regeneration, explicit drift overwrite,
+  and malformed `$*.` rejection instead of returning script source in JSON.
+- [x] Verify non-elevated host creation fails before mutation and leaves no
+  interface or NIC attachment.
+- [ ] Run elevated VirtualBox host-only creation and NIC1 invariance acceptance.
+- [ ] Run guest BCDEdit configuration through `branch powershell`, relay
+  persistence/reboot, and user-driven external
+  classic debugger acceptance. WinBranch must not launch the debugger.
+
 업데이트: 2026-08-03
 
-이 계획은 WinBranch 명세 1.0을 유지하되 다음 제품 결정을 우선합니다.
+## 결정된 제품 방향
 
-- debugger는 외부 classic WinDbg/KD + VirtualBox UART named pipe만 지원
-- Store WinDbg/WinDbgX/guest-hosted remote mode 제거
-- Guest는 kernel debug target이며 debugger binary를 설치하지 않음
-- Guest Control file protocol은 bootstrap/fallback
-- branch agent 정상 제어는 host-loopback TCP streaming으로 점진 전환
-- Python/SSH/`virtualbox_rs`/제품 `VBoxManage` 없음
-- 한 번에 project branch VM 하나, CPU≤4/RAM≤4096MB/disk=32GB
+- external classic WinDbg/KD를 사용하며 VirtualBox UART named pipe legacy
+  mode와 별도 opt-in KDNET host-only relay를 지원
+- Store WinDbg/WinDbgX/guest-hosted debugger 제거
+- guest는 kernel-debug target이며 debugger binary를 설치하지 않음
+- Guest Control은 bootstrap/수리 fallback, branch 정상 제어는 mTLS
+- credential과 agent token은 SQLite 평문 상태 원천
+- orchestrator는 vendor-neutral hypervisor trait/DTO만 사용
+- Python/uv/SSH/`virtualbox_rs`/제품 `VBoxManage` 없음
+- branch VM 동시 실행 1개, CPU≤4, RAM≤4096MB, disk=32GB
 
 ## M0 Foundation — 완료
 
-- [x] project-owned `VBoxBackend`와 DTO
-- [x] `winbranch-vbox`에 raw/unsafe/COM lifetime 격리
-- [x] pinned `vbox_raw` 7.2/API 7002
-- [x] runtime/binding version gate
-- [x] BSTR/SAFEARRAY/out array allocator ownership
-- [x] interface pointer RAII AddRef/Release
-- [x] HRESULT `FAILED` semantics (`S_FALSE` success)
-- [x] same-thread initialize/uninitialize
-- [x] `IProgress` result/error inspection
-- [x] ABI create/register/lock/save/unlock/progress/delete gate
-- [x] native façade contract tests
-- [x] SQLite non-destructive migrations, lease/task/artifact/drift
-- [x] `virtualbox_rs` dependency removal and attribution preservation
+- [x] `winbranch-hypervisor::HypervisorBackend`와 project-owned DTO
+- [x] CLI factory injection과 VirtualBox adapter 격리
+- [x] `winbranch-vbox`에 raw/unsafe/COM ownership 격리
+- [x] pinned `vbox_raw` 7.2/API 7002와 runtime gate
+- [x] RAII/BSTR/SAFEARRAY/HRESULT/IProgress/thread lifecycle
+- [x] ABI/contract gates
+- [x] SQLite migration v7, cursor/task/artifact/drift/plaintext credential
+- [x] `virtualbox_rs` dependency 제거와 BSD-3-Clause 고지 보존
 
-## M1 Base Factory — 구현 완료, 정책 재인수 1건 남음
+## M1 Base Factory — 실제 완료
 
-- [x] ISO scan/register/detect/fingerprint/SQLite drift
-- [x] unattended VM/VDI/controller/DVD/NAT/boot configuration
-- [x] administrator credential in Windows Credential Manager
-- [x] Guest Additions unattended install
-- [x] fixed `/RL HIGHEST` LocalSystem bootstrap task
-- [x] Rust agent service install/self-upgrade
-- [x] `whoami /groups` + `net session` + SID elevation gate
-- [x] `NoAutoUpdate=1`, `wuauserv Manual/Stopped` policy implementation
-- [x] base BCD kernel debug enable/status before sealing
-- [x] normal shutdown and cold `frozen-base`
-- [x] sealed ownership/UUID/medium/snapshot metadata
-- [ ] 새 versioned base에서 수정된 update policy를 snapshot 내부까지 실제 재검증
+- [x] ISO fingerprint/detect metadata와 drift
+- [x] unattended VM/Normal VDI/controller/DVD/NAT/boot
+- [x] strong administrator credential SQLite 보존/조회
+- [x] Guest Additions와 fixed LocalSystem bootstrap
+- [x] `whoami /groups`, `net session`, SID elevation gate
+- [x] update policy freeze와 수동 servicing 허용
+- [x] Recovery/boot UI suppression을 Setup과 agent에서 검증
+- [x] base kernel debug enable/status
+- [x] 정상 종료 후 ISO detach/HDD boot/cold snapshot
+- [x] 종료 직후 transient VirtualBox lock의 제한된 재시도
+- [x] 새 versioned base 실제 ISO 재생성 및 screenshot 기반 branch boot 검증
 
-현재 base를 수정하지 않고 보존한다. 정책 재인수는 새 base ID/VM/snapshot으로 수행한다.
+## M2 Branch Factory — 실제 완료
 
-## M2 Branch Factory — 실제 검증 완료
+- [x] stored snapshot UUID-only linked clone
+- [x] differencing/root ancestry와 새 MAC
+- [x] ownership/drift/one-running/memory guard
+- [x] cursor/status/resume/safe destroy
+- [x] safe stop/start/force-stop와 screenshot CLI
+- [x] actual stop → start → stop
 
-- [x] stored snapshot UUID-only source
-- [x] `MachineState + Link`, no MAC preserve
-- [x] differencing/root ancestry verification
-- [x] ownership marker and destructive drift refusal
-- [x] one-running-branch and host memory admission
-- [x] cursor/status/resume
-- [x] reboot persistence marker
-- [x] actual KB5008212 branch READY/Running
+## M3 Patch Automation — 실제 완료
 
-## M3 Patch Automation — 핵심 실제 검증 완료
+- [x] MSCatalogLTS 2.1.0.2와 deterministic filtering
+- [x] KB5005260 SSU prerequisite
+- [x] resumable byte/percent streaming
+- [x] size/Catalog SHA-1/SHA-256
+- [x] DISM/WUSA/reboot/HotFix/package/build/UBR
+- [x] KB5008212 680,937,695-byte 실제 install/reboot
+- [x] 재부팅 및 explicit stop/start 후 KB/UBR persistence
 
-- [x] MSCatalogLTS exact version and environment checks
-- [x] deterministic KB candidate filtering
-- [x] SSU prerequisite selection/install
-- [x] HTTPS host allowlist
-- [x] resumable MSU download implementation
-- [x] live phase/stdout events
-- [x] size/Catalog SHA-1/SHA-256 verification
-- [x] DISM/WUSA exit and reboot handling
-- [x] HotFix/package/build/UBR post-verification
-- [x] already-installed idempotent reuse
-- [x] actual KB5005260 + KB5008212 result
-- [ ] uninstalled large MSU의 bytes/total/percent end-to-end acceptance
-- [ ] live download 중 active/cancel end-to-end acceptance
-
-## M4 Analysis — 부분 완료
+## M4 Analysis/Agent — 핵심 완료
 
 ### Classic debugger
 
-- [x] Store/WinDbgX remote code/resource removal
-- [x] base kernel debug inheritance
-- [x] UART1 0x3F8/IRQ4/server named pipe
-- [x] guest BCD on/off/status
-- [x] `debug connection` output and opt-in credential reveal
-- [x] host debugger process 0 acceptance evidence
-- [x] legacy command regression tests
-- [ ] user-run elevated classic WinDbg connection and actual log marker acceptance
+- [x] Store/WinDbgX code/resource 제거
+- [x] base BCD kernel-debug inheritance
+- [x] UART1 0x3F8/IRQ4/115200/server named pipe
+- [x] BCD on/off/status와 connection info
+- [x] Recovery UI 없는 실제 screenshots
+- [x] host debugger 자동 실행/권한 우회 없음
+- [ ] 사용자 주도 elevated external debugger session/log marker 회귀
 
-### Agent communication
+### Agent transport
 
-- [x] branch-owned loopback NAT and guest firewall rule
-- [x] token secret in Credential Manager, verifier in guest
-- [x] request/result/event frames over one connection
-- [x] branch PowerShell live stdout/stderr streaming
-- [x] fixed timeout and PID registry
-- [x] priority health/status/active/cancel during long operation
-- [x] agent busy rejection
-- [x] safe normal-shutdown NAT enable sequence
-- [x] safe normal-shutdown NAT disable implementation
-- [ ] mTLS or Windows-authenticated encryption
-- [ ] reconnect/replay and persistent job journal
-- [ ] bounded event buffering/back-pressure/sequence acknowledgement
+- [x] branch-owned loopback NAT/firewall
+- [x] mutual TLS, certificate fingerprints와 token verifier
+- [x] 실시간 stdout/stderr/sequence
+- [x] reconnect without resend + replay
+- [x] persistent request/event/state/result journal
+- [x] active/cancel와 exact process tree
+- [x] 실제 680MB download 중 cancel
+- [x] journal query와 final `CANCELED`
+- [x] TCP 독립 Guest Control diagnostics/repair plane
+- [x] Windows accepted socket blocking-mode fix
 
 ### Drivers/artifacts
 
-- [x] inventory/export/active binary implementation
-- [x] Authenticode/SHA-256/provenance manifest implementation
-- [ ] latest agent hash로 actual inventory/export/collect regression
+- [x] inventory/export/active binary 구현
+- [x] Authenticode/SHA-256/provenance manifest 구현
+- [x] 새 base/agent fixture에서 actual driver/export/collect 회귀
+- [x] `VBoxGuest` running service → `oem2.inf` → active SYS/export package 실제 검증
+- [x] 13-file artifact manifest의 host SHA-256 전체 재검증
+
+### Branch file exchange
+
+- [x] project/branch-owned 고정 exchange root와 상대경로-only CLI
+- [x] file/nested directory host→guest 및 guest→host
+- [x] 명시적 `--create-dirs`/`--overwrite` 정책
+- [x] absolute/traversal/reserved/reparse/symlink 거부
+- [x] staged upload hash verification, commit/abort, overwrite rollback
+- [x] staged download hash verification와 destination commit
+- [x] 실제 nested roundtrip 및 negative gate 인수
 
 ## M5 Operational — 진행 중
 
-- [x] checkpoint resume and idempotent resource reuse
-- [x] no implicit VM/snapshot/branch deletion
-- [x] credential references only in SQLite
-- [x] resource caps and one-running-branch guard
-- [x] project ownership on NAT/firewall/artifacts
-- [x] actual base/branch retained for inspection
-- [ ] Store legacy DB table cleanup policy 결정
-- [ ] long-lived staging retention/garbage-collection command
-- [ ] Server 2016 Desktop Experience/Core acceptance
-- [ ] golden full-clone/backup operator procedure validation
+- [x] checkpoint resume/idempotency/no implicit delete
+- [x] UUID/config drift의 비파괴 중단
+- [x] resource caps와 메모리 admission
+- [x] project-owned destructive checks
+- [x] README 전체 CLI와 실제 acceptance 기록
+- [x] 정식 release build와 실VM agent hash 일치
+- [ ] Server 2016 Desktop Experience acceptance
+- [ ] Server 2016 Core acceptance
+- [ ] staging/journal retention 및 명시적 garbage collection
+- [ ] golden full-clone/backup operator procedure
 
-## 다음 실행 순서
+## 다음 실제 실행 순서
 
-다음 실제 VM 작업도 메모리 보호를 위해 직렬로 수행합니다.
+1. 현재 검증된 KB branch를 정상 종료해 보존한다.
+2. Windows Server 2016 Desktop Experience용 새 project/base를 한 번에 하나 생성한다.
+3. Desktop Experience가 끝난 뒤 별도 Server Core project를 실행한다.
+4. 각 Server fixture에서 recovery suppression, stop/start, file exchange와 artifact provenance를 반복한다.
+5. 외부 debugger 연결은 사용자가 명시적으로 elevated terminal에서 수행하고 WinBranch는 상태/log만 수집한다.
 
-1. 현재 branch를 제품 `branch stop`으로 정상 종료
-2. 새 base recipe ID로 unattended provisioning
-3. `update.policy.freeze`, BCD debug, privilege evidence를 snapshot 전 저장
-4. cold snapshot/UUID/medium ancestry 검증
-5. 새 control branch 하나만 생성·부팅
-6. TCP transport enable 및 streaming/cancel smoke
-7. 미설치 테스트 KB를 선택해 download bytes/percent와 cancel/retry 검증
-8. driver inventory와 최소 active SYS export/manifest 검증
-9. branch UART/BCD 준비 후 VM Running 상태 유지
-10. 사용자가 elevated classic WinDbg를 수동 연결하고 marker 확인
-
-실행 중 host available memory가 recipe의 `memory_mb + min_host_free_after_start_mb`보다 작으면 `ENVIRONMENT_BLOCKED`로 중단합니다. VM/VDI를 암묵적으로 재생성하지 않으며 실패한 새 resource는 ownership과 실패 판정이 명확할 때만 명시적으로 cleanup합니다.
+모든 실제 VM 작업은 `memory_mb + min_host_free_after_start_mb` admission과 `max_running_branches=1`을 유지한다. 실패 자원은 ownership/UUID/실패 판정을 확인한 뒤 사용자가 명시적으로 destroy할 때만 제거한다.
 
 ## 완료 판정 규칙
 
-- unit/contract 성공은 실제 VM 성공으로 대체하지 않음
-- PID/listen/UART 존재만으로 debugger `CONNECTED`를 기록하지 않음
-- download 구현만으로 byte-progress actual acceptance를 표시하지 않음
-- cancel code만으로 live process-tree cancellation 성공을 표시하지 않음
-- 환경/권한 차단은 구현 실패와 분리해 기록
-- 최종 VM은 사용자가 요청한 경우 Running으로 남기고 안전 종료 명령을 별도 제공
+- unit/contract 결과를 실제 VM 성공으로 표시하지 않는다.
+- UART/PID/listen만으로 debugger `CONNECTED`를 기록하지 않는다.
+- 다운로드 구현만으로 progress/cancel acceptance를 표시하지 않는다.
+- cancel API 성공만으로 끝내지 않고 원 작업 결과와 persistent journal을 확인한다.
+- Recovery 억제는 BCD 값과 실제 screenshot을 함께 확인한다.
+- 환경/권한 차단은 구현 실패와 분리한다.

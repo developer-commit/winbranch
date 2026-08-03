@@ -7,6 +7,7 @@ use std::{
     ffi::{CStr, CString, c_char},
     fmt, fs,
     marker::PhantomData,
+    net::Ipv4Addr,
     path::Path,
     ptr::{self, NonNull},
     rc::Rc,
@@ -35,6 +36,8 @@ const MEDIUM_VARIANT_STANDARD: i32 = 0;
 const STORAGE_BUS_SATA: raw::StorageBus = 2;
 const FIRMWARE_BIOS: raw::FirmwareType = 1;
 const NETWORK_NAT: raw::NetworkAttachmentType = 1;
+const NETWORK_HOST_ONLY: raw::NetworkAttachmentType = 4;
+const ADAPTER_I82540EM: raw::NetworkAdapterType = 3;
 const NAT_PROTOCOL_TCP: raw::NATProtocol = 1;
 const CLONE_MODE_MACHINE_STATE: raw::CloneMode = 1;
 const CLONE_OPTION_LINK: i32 = 1;
@@ -42,6 +45,7 @@ const PORT_MODE_HOST_PIPE: raw::PortMode = 1;
 const UART_TYPE_16550A: raw::UartType = 1;
 const MACHINE_POWERED_OFF: raw::MachineState = 1;
 const MACHINE_SAVED: raw::MachineState = 2;
+const MACHINE_ABORTED: raw::MachineState = 4;
 const MACHINE_RUNNING: raw::MachineState = 6;
 const GUEST_SESSION_WAIT_START: u32 = 1;
 const GUEST_SESSION_WAIT_RESULT_START: i32 = 1;
@@ -261,11 +265,58 @@ pub struct NatRedirectRule {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkAdapterState {
+    pub machine: MachineSummary,
+    pub slot: u32,
+    pub enabled: bool,
+    pub attachment_type: String,
+    pub adapter_type: String,
+    pub mac_address: String,
+    pub cable_connected: bool,
+    pub host_only_network: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostOnlyNetworkState {
+    pub id: String,
+    pub name: String,
+    pub network_name: String,
+    pub interface_status: String,
+    pub dhcp_enabled: bool,
+    pub network_mask: String,
+    pub host_ip: String,
+    pub dhcp_server_ip: String,
+    pub lower_ip: String,
+    pub upper_ip: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostOnlyNetworkSpec {
+    pub name: String,
+    pub expected_interface_id: Option<String>,
+    pub host_ip: String,
+    pub dhcp_server_ip: String,
+    pub network_mask: String,
+    pub lower_ip: String,
+    pub upper_ip: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostOnlyAttachmentReport {
+    pub network: HostOnlyNetworkState,
+    pub primary_before: NetworkAdapterState,
+    pub primary_after: NetworkAdapterState,
+    pub secondary: NetworkAdapterState,
+    pub primary_unchanged: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MachineStateInfo {
     pub machine: MachineSummary,
     pub state_code: i32,
     pub powered_off: bool,
     pub saved: bool,
+    pub aborted: bool,
     pub running: bool,
 }
 
@@ -806,6 +857,7 @@ impl VirtualBox {
             state_code,
             powered_off: state_code == MACHINE_POWERED_OFF,
             saved: state_code == MACHINE_SAVED,
+            aborted: state_code == MACHINE_ABORTED,
             running: state_code == MACHINE_RUNNING,
         })
     }
@@ -1376,6 +1428,452 @@ impl VirtualBox {
         Ok(actual)
     }
 
+    pub fn network_adapter_state(
+        &self,
+        machine_id: &str,
+        slot: u32,
+    ) -> Result<NetworkAdapterState> {
+        self.ensure_owner("VirtualBox::network_adapter_state")?;
+        let machine = self.find_machine(machine_id)?;
+        let summary = machine.summary(self.api)?;
+        machine.network_adapter(slot)?.state(self.api, summary)
+    }
+
+    pub fn host_only_networks(&self) -> Result<Vec<HostOnlyNetworkState>> {
+        self.ensure_owner("VirtualBox::host_only_networks")?;
+        let object = self.object()?;
+        let host: ComPtr<raw::IHost> =
+            object.out_com("IVirtualBox::get_Host", |methods, out| {
+                let get = methods
+                    .get_Host
+                    .ok_or_else(|| VboxError::missing("IVirtualBox::get_Host"))?;
+                Ok(unsafe { get(object.as_ptr(), out) })
+            })?;
+        let methods = host.methods("IHost::get_NetworkInterfaces")?;
+        let get = methods
+            .get_NetworkInterfaces
+            .ok_or_else(|| VboxError::missing("IHost::get_NetworkInterfaces"))?;
+        let array = SafeArray::output(self.api, "IHost::get_NetworkInterfaces", |out| unsafe {
+            get(host.as_ptr(), out)
+        })?;
+        let interfaces = InterfaceOutArray::<raw::IHostNetworkInterface>::copy(
+            self.api,
+            &array,
+            "IHost::get_NetworkInterfaces",
+        )?;
+        let mut result = Vec::new();
+        for pointer in interfaces.pointers().iter().copied() {
+            let methods =
+                unsafe { borrowed_methods(&interfaces, pointer, "IHostNetworkInterface")? };
+            let mut interface_type = 0;
+            check_hr("IHostNetworkInterface::get_InterfaceType", unsafe {
+                methods
+                    .get_InterfaceType
+                    .ok_or_else(|| VboxError::missing("IHostNetworkInterface::get_InterfaceType"))?(
+                    pointer,
+                    &mut interface_type,
+                )
+            })?;
+            if interface_type != 2 {
+                continue;
+            }
+            let mut state = host_interface_state(self.api, &interfaces, pointer)?;
+            if let Some(server) = self.find_dhcp_server(object, &state.network_name)? {
+                let dhcp = server.state(self.api)?;
+                state.dhcp_enabled = dhcp.enabled;
+                state.dhcp_server_ip = dhcp.server_ip;
+                state.lower_ip = dhcp.lower_ip;
+                state.upper_ip = dhcp.upper_ip;
+            }
+            result.push(state);
+        }
+        Ok(result)
+    }
+
+    pub fn remove_host_only_network(&self, interface_id: &str) -> Result<ProgressReport> {
+        self.ensure_owner("VirtualBox::remove_host_only_network")?;
+        let expected = self
+            .host_only_networks()?
+            .into_iter()
+            .find(|network| network.id == interface_id)
+            .ok_or_else(|| {
+                VboxError::new(
+                    "VirtualBox::remove_host_only_network",
+                    -1,
+                    format!("host-only interface {interface_id:?} is not registered"),
+                )
+            })?;
+        let object = self.object()?;
+        let host: ComPtr<raw::IHost> =
+            object.out_com("IVirtualBox::get_Host", |methods, out| {
+                let get = methods
+                    .get_Host
+                    .ok_or_else(|| VboxError::missing("IVirtualBox::get_Host"))?;
+                Ok(unsafe { get(object.as_ptr(), out) })
+            })?;
+        let id = Bstr::input(self.api, interface_id)?;
+        let methods = host.methods("IHost::RemoveHostOnlyNetworkInterface")?;
+        let remove = methods
+            .RemoveHostOnlyNetworkInterface
+            .ok_or_else(|| VboxError::missing("IHost::RemoveHostOnlyNetworkInterface"))?;
+        let mut progress_pointer = ptr::null_mut();
+        let hresult = unsafe { remove(host.as_ptr(), id.as_ptr(), &mut progress_pointer) };
+        check_hr("IHost::RemoveHostOnlyNetworkInterface", hresult)?;
+        let report = Progress {
+            api: self.api,
+            com: unsafe {
+                ComPtr::from_owned(progress_pointer, "IHost::RemoveHostOnlyNetworkInterface")?
+            },
+        }
+        .wait(300_000)?;
+        if self
+            .host_only_networks()?
+            .iter()
+            .any(|network| network.id == interface_id)
+        {
+            return Err(VboxError::new(
+                "IHost::RemoveHostOnlyNetworkInterface verification",
+                -1,
+                format!("host-only interface {interface_id:?} remained registered"),
+            ));
+        }
+        if let Some(server) = self.find_dhcp_server(object, &expected.network_name)? {
+            server.call("IDHCPServer::put_Enabled", |methods| {
+                let disable = methods
+                    .put_Enabled
+                    .ok_or_else(|| VboxError::missing("IDHCPServer::put_Enabled"))?;
+                Ok(unsafe { disable(server.as_ptr(), 0) })
+            })?;
+            object.call("IVirtualBox::RemoveDHCPServer", |methods| {
+                let remove = methods
+                    .RemoveDHCPServer
+                    .ok_or_else(|| VboxError::missing("IVirtualBox::RemoveDHCPServer"))?;
+                Ok(unsafe { remove(object.as_ptr(), server.as_ptr()) })
+            })?;
+        }
+        Ok(report)
+    }
+
+    pub fn configure_host_only_adapter(
+        &self,
+        machine_id: &str,
+        slot: u32,
+        spec: &HostOnlyNetworkSpec,
+    ) -> Result<HostOnlyAttachmentReport> {
+        self.ensure_owner("VirtualBox::configure_host_only_adapter")?;
+        validate_host_only_network_spec(spec)?;
+        if slot != 1 {
+            return Err(VboxError::new(
+                "VirtualBox::configure_host_only_adapter",
+                -1,
+                "KDNET isolation is restricted to VM NIC2 (zero-based slot 1); NIC1 is immutable",
+            ));
+        }
+        let machine = self.find_machine(machine_id)?;
+        if machine.state()? != MACHINE_POWERED_OFF {
+            return Err(VboxError::new(
+                "VirtualBox::configure_host_only_adapter",
+                -1,
+                "network hardware may only be changed while PoweredOff",
+            ));
+        }
+
+        let primary_before = self.network_adapter_state(machine_id, 0)?;
+        let secondary_before = self.network_adapter_state(machine_id, slot)?;
+        let network = self.ensure_host_only_network(spec)?;
+
+        let desired_secondary = secondary_before.enabled
+            && secondary_before.attachment_type == "host_only_interface"
+            && secondary_before.adapter_type == "i82540em"
+            && secondary_before.cable_connected
+            && secondary_before.host_only_network == network.name;
+        if secondary_before.enabled && !desired_secondary {
+            return Err(VboxError::new(
+                "VirtualBox::configure_host_only_adapter",
+                -1,
+                format!(
+                    "DRIFTED: NIC2 is already enabled with an unowned configuration: {secondary_before:?}"
+                ),
+            ));
+        }
+        if !desired_secondary {
+            let session = self.new_session()?;
+            let mut locked = LockedMachine::lock(machine, session)?;
+            locked.configure_host_only_adapter(self.api, slot, &network.name)?;
+            locked.save_settings()?;
+            locked.unlock()?;
+        }
+
+        let primary_after = self.network_adapter_state(machine_id, 0)?;
+        let secondary = self.network_adapter_state(machine_id, slot)?;
+        let primary_unchanged = primary_before == primary_after;
+        if !primary_unchanged {
+            return Err(VboxError::new(
+                "VirtualBox::configure_host_only_adapter verification",
+                -1,
+                "DRIFTED: immutable NIC1 changed while configuring NIC2",
+            ));
+        }
+        if !secondary.enabled
+            || secondary.attachment_type != "host_only_interface"
+            || secondary.adapter_type != "i82540em"
+            || !secondary.cable_connected
+            || secondary.host_only_network != network.name
+        {
+            return Err(VboxError::new(
+                "VirtualBox::configure_host_only_adapter verification",
+                -1,
+                format!("saved NIC2 does not match the KDNET contract: {secondary:?}"),
+            ));
+        }
+        Ok(HostOnlyAttachmentReport {
+            network,
+            primary_before,
+            primary_after,
+            secondary,
+            primary_unchanged,
+        })
+    }
+
+    pub fn ensure_host_only_network(
+        &self,
+        spec: &HostOnlyNetworkSpec,
+    ) -> Result<HostOnlyNetworkState> {
+        let existing = self.host_only_networks()?;
+        if let Some(expected_id) = spec.expected_interface_id.as_deref() {
+            let network = existing
+                .iter()
+                .find(|network| network.id == expected_id)
+                .ok_or_else(|| {
+                    VboxError::new(
+                        "VirtualBox::ensure_host_only_network",
+                        -1,
+                        format!(
+                            "project-owned host-only interface {expected_id:?} is missing; non-administrator VM configuration may not recreate a Windows network device"
+                        ),
+                    )
+                })?;
+            if network.host_ip != spec.host_ip || network.network_mask != spec.network_mask {
+                return Err(VboxError::new(
+                    "VirtualBox::ensure_host_only_network",
+                    -1,
+                    format!(
+                        "DRIFTED: owned host-only interface differs from the saved endpoint: {network:?}"
+                    ),
+                ));
+            }
+            let dhcp_matches = network.dhcp_enabled
+                && network.dhcp_server_ip == spec.dhcp_server_ip
+                && network.lower_ip == spec.lower_ip
+                && network.upper_ip == spec.upper_ip;
+            if dhcp_matches {
+                return Ok(network.clone());
+            }
+            let object = self.object()?;
+            self.ensure_dhcp_server(object, &network.network_name, spec)?;
+            let actual = self
+                .host_only_networks()?
+                .into_iter()
+                .find(|candidate| candidate.id == network.id)
+                .ok_or_else(|| {
+                    VboxError::new(
+                        "VirtualBox::ensure_host_only_network repair",
+                        -1,
+                        "owned host-only interface disappeared during DHCP repair",
+                    )
+                })?;
+            if !actual.dhcp_enabled
+                || actual.dhcp_server_ip != spec.dhcp_server_ip
+                || actual.lower_ip != spec.lower_ip
+                || actual.upper_ip != spec.upper_ip
+            {
+                return Err(VboxError::new(
+                    "VirtualBox::ensure_host_only_network repair",
+                    -1,
+                    format!("owned DHCP repair did not persist: {actual:?}"),
+                ));
+            }
+            return Ok(actual);
+        }
+        if let Some(network) = existing
+            .iter()
+            .find(|network| network.host_ip == spec.host_ip)
+        {
+            return Err(VboxError::new(
+                "VirtualBox::ensure_host_only_network",
+                -1,
+                format!(
+                    "DRIFTED: refusing to adopt an unowned host-only interface at {}: {network:?}",
+                    spec.host_ip
+                ),
+            ));
+        }
+        let requested_network =
+            u32::from(spec.host_ip.parse::<Ipv4Addr>().map_err(|_| {
+                VboxError::new("host-only network validation", -1, "host IP must be IPv4")
+            })?) & u32::from(spec.network_mask.parse::<Ipv4Addr>().map_err(|_| {
+                VboxError::new(
+                    "host-only network validation",
+                    -1,
+                    "network mask must be IPv4",
+                )
+            })?);
+        if let Some(conflict) = existing.iter().find(|network| {
+            network
+                .host_ip
+                .parse::<Ipv4Addr>()
+                .ok()
+                .zip(network.network_mask.parse::<Ipv4Addr>().ok())
+                .is_some_and(|(ip, mask)| {
+                    let mask = u32::from(mask);
+                    u32::from(ip) & mask == requested_network
+                })
+        }) {
+            return Err(VboxError::new(
+                "VirtualBox::ensure_host_only_network",
+                -1,
+                format!(
+                    "DRIFTED: requested subnet overlaps existing host-only interface {conflict:?}"
+                ),
+            ));
+        }
+        let object = self.object()?;
+        let host: ComPtr<raw::IHost> =
+            object.out_com("IVirtualBox::get_Host", |methods, out| {
+                let get = methods
+                    .get_Host
+                    .ok_or_else(|| VboxError::missing("IVirtualBox::get_Host"))?;
+                Ok(unsafe { get(object.as_ptr(), out) })
+            })?;
+        let methods = host.methods("IHost::CreateHostOnlyNetworkInterface")?;
+        let create = methods
+            .CreateHostOnlyNetworkInterface
+            .ok_or_else(|| VboxError::missing("IHost::CreateHostOnlyNetworkInterface"))?;
+        let mut interface_pointer = ptr::null_mut();
+        let mut progress_pointer = ptr::null_mut();
+        let hresult =
+            unsafe { create(host.as_ptr(), &mut interface_pointer, &mut progress_pointer) };
+        if failed(hresult) {
+            if !interface_pointer.is_null() {
+                unsafe { raw::IHostNetworkInterface::release(interface_pointer) };
+            }
+            if !progress_pointer.is_null() {
+                unsafe { raw::IProgress::release(progress_pointer) };
+            }
+            return Err(VboxError::new(
+                "IHost::CreateHostOnlyNetworkInterface",
+                hresult,
+                take_exception_message(self.api)
+                    .unwrap_or_else(|| "host-only interface creation failed".to_owned()),
+            ));
+        }
+        let interface = unsafe {
+            ComPtr::<raw::IHostNetworkInterface>::from_owned(
+                interface_pointer,
+                "IHost::CreateHostOnlyNetworkInterface",
+            )?
+        };
+        let progress = Progress {
+            api: self.api,
+            com: unsafe {
+                ComPtr::from_owned(progress_pointer, "IHost::CreateHostOnlyNetworkInterface")?
+            },
+        }
+        .wait(120_000)?;
+        if !progress.completed || progress.canceled || progress.result_code < 0 {
+            return Err(VboxError::new(
+                "IHost::CreateHostOnlyNetworkInterface progress",
+                progress.result_code,
+                progress
+                    .error_info
+                    .unwrap_or_else(|| "host-only interface progress failed".to_owned()),
+            ));
+        }
+        interface.configure_static(self.api, &spec.host_ip, &spec.network_mask)?;
+        let network_name = interface.network_name(self.api)?;
+        let interface_id = interface.id(self.api)?;
+        self.ensure_dhcp_server(object, &network_name, spec)?;
+        let actual = self
+            .host_only_networks()?
+            .into_iter()
+            .find(|network| network.id == interface_id)
+            .ok_or_else(|| {
+                VboxError::new(
+                    "IHost::CreateHostOnlyNetworkInterface verification",
+                    -1,
+                    "created interface was not returned by VirtualBox enumeration",
+                )
+            })?;
+        if actual.host_ip != spec.host_ip
+            || actual.network_mask != spec.network_mask
+            || !actual.dhcp_enabled
+            || actual.dhcp_server_ip != spec.dhcp_server_ip
+            || actual.lower_ip != spec.lower_ip
+            || actual.upper_ip != spec.upper_ip
+        {
+            return Err(VboxError::new(
+                "IHost::CreateHostOnlyNetworkInterface verification",
+                -1,
+                format!("created host-only interface does not match request: {actual:?}"),
+            ));
+        }
+        Ok(actual)
+    }
+
+    fn ensure_dhcp_server(
+        &self,
+        object: &ComPtr<raw::IVirtualBox>,
+        network_name: &str,
+        spec: &HostOnlyNetworkSpec,
+    ) -> Result<()> {
+        let network_name_bstr = Bstr::input(self.api, network_name)?;
+        let server = match self.find_dhcp_server(object, network_name)? {
+            Some(server) => server,
+            None => object.out_com("IVirtualBox::CreateDHCPServer", |methods, out| {
+                let create = methods
+                    .CreateDHCPServer
+                    .ok_or_else(|| VboxError::missing("IVirtualBox::CreateDHCPServer"))?;
+                Ok(unsafe { create(object.as_ptr(), network_name_bstr.as_ptr(), out) })
+            })?,
+        };
+        server.configure(self.api, spec)
+    }
+
+    fn find_dhcp_server(
+        &self,
+        object: &ComPtr<raw::IVirtualBox>,
+        network_name: &str,
+    ) -> Result<Option<ComPtr<raw::IDHCPServer>>> {
+        let methods = object.methods("IVirtualBox::get_DHCPServers")?;
+        let get = methods
+            .get_DHCPServers
+            .ok_or_else(|| VboxError::missing("IVirtualBox::get_DHCPServers"))?;
+        let array = SafeArray::output(self.api, "IVirtualBox::get_DHCPServers", |out| unsafe {
+            get(object.as_ptr(), out)
+        })?;
+        let servers = InterfaceOutArray::<raw::IDHCPServer>::copy(
+            self.api,
+            &array,
+            "IVirtualBox::get_DHCPServers",
+        )?;
+        for pointer in servers.pointers().iter().copied() {
+            let methods = unsafe { borrowed_methods(&servers, pointer, "IDHCPServer")? };
+            let actual = output_bstr(self.api, "IDHCPServer::get_NetworkName", |out| {
+                let get = methods
+                    .get_NetworkName
+                    .ok_or_else(|| VboxError::missing("IDHCPServer::get_NetworkName"))?;
+                Ok(unsafe { get(pointer, out) })
+            })?;
+            if actual == network_name {
+                unsafe { raw::IDHCPServer::add_ref(pointer) };
+                return unsafe {
+                    ComPtr::from_owned(pointer, "IVirtualBox::get_DHCPServers").map(Some)
+                };
+            }
+        }
+        Ok(None)
+    }
+
     pub fn finalize_base_machine(&self, machine_id: &str) -> Result<BaseFinalizeReport> {
         self.ensure_owner("VirtualBox::finalize_base_machine")?;
         let machine = self.find_machine(machine_id)?;
@@ -1595,11 +2093,15 @@ impl VirtualBox {
                 ),
             ));
         }
-        if machine.state()? != MACHINE_POWERED_OFF {
+        let state = machine.state()?;
+        if state != MACHINE_POWERED_OFF && state != MACHINE_ABORTED {
             return Err(VboxError::new(
                 "owned machine deletion power-state verification",
                 -1,
-                format!("machine {:?} is not powered off", summary.name),
+                format!(
+                    "machine {:?} is neither PoweredOff nor Aborted (state {state})",
+                    summary.name
+                ),
             ));
         }
         let media = machine.unregister(self.api)?;
@@ -1866,6 +2368,9 @@ interface!(raw::IMedium, raw::IMediumVtbl);
 interface!(raw::IVirtualBoxErrorInfo, raw::IVirtualBoxErrorInfoVtbl);
 interface!(raw::INetworkAdapter, raw::INetworkAdapterVtbl);
 interface!(raw::INATEngine, raw::INATEngineVtbl);
+interface!(raw::IHost, raw::IHostVtbl);
+interface!(raw::IHostNetworkInterface, raw::IHostNetworkInterfaceVtbl);
+interface!(raw::IDHCPServer, raw::IDHCPServerVtbl);
 interface!(raw::IFirmwareSettings, raw::IFirmwareSettingsVtbl);
 interface!(raw::IStorageController, raw::IStorageControllerVtbl);
 interface!(raw::IConsole, raw::IConsoleVtbl);
@@ -2795,13 +3300,13 @@ fn unlock_session(session: &ComPtr<raw::ISession>) -> Result<()> {
 }
 
 impl ComPtr<raw::IVirtualBox> {
-    fn get_interface_array<T: Interface>(
+    fn get_interface_array<T: Interface, R>(
         &self,
         api: NonNull<raw::VBOXCAPI>,
         operation: &str,
         invoke: impl FnOnce(&raw::IVirtualBoxVtbl, *mut *mut raw::SAFEARRAY) -> Result<raw::HRESULT>,
-        mut map: impl FnMut(&InterfaceOutArray<T>, *mut T) -> Result<MachineSummary>,
-    ) -> Result<Vec<MachineSummary>> {
+        mut map: impl FnMut(&InterfaceOutArray<T>, *mut T) -> Result<R>,
+    ) -> Result<Vec<R>> {
         let allocate = unsafe { api.as_ref() }
             .pfnSafeArrayOutParamAlloc
             .ok_or_else(|| VboxError::missing("pfnSafeArrayOutParamAlloc"))?;
@@ -2933,6 +3438,15 @@ impl ComPtr<raw::IMachine> {
                 .get_MACAddress
                 .ok_or_else(|| VboxError::missing("INetworkAdapter::get_MACAddress"))?;
             Ok(unsafe { get(adapter.as_ptr(), out) })
+        })
+    }
+
+    fn network_adapter(&self, slot: u32) -> Result<ComPtr<raw::INetworkAdapter>> {
+        self.out_com("IMachine::GetNetworkAdapter", |methods, out| {
+            let get = methods
+                .GetNetworkAdapter
+                .ok_or_else(|| VboxError::missing("IMachine::GetNetworkAdapter"))?;
+            Ok(unsafe { get(self.as_ptr(), slot, out) })
         })
     }
 
@@ -3152,6 +3666,164 @@ impl ComPtr<raw::ISerialPort> {
     }
 }
 
+impl ComPtr<raw::INetworkAdapter> {
+    fn state(
+        &self,
+        api: NonNull<raw::VBOXCAPI>,
+        machine: MachineSummary,
+    ) -> Result<NetworkAdapterState> {
+        let methods = self.methods("INetworkAdapter state")?;
+        let mut slot = 0;
+        let mut enabled = 0;
+        let mut attachment_type = 0;
+        let mut adapter_type = 0;
+        let mut cable_connected = 0;
+        check_hr("INetworkAdapter::get_Slot", unsafe {
+            methods
+                .get_Slot
+                .ok_or_else(|| VboxError::missing("INetworkAdapter::get_Slot"))?(
+                self.as_ptr(),
+                &mut slot,
+            )
+        })?;
+        check_hr("INetworkAdapter::get_Enabled", unsafe {
+            methods
+                .get_Enabled
+                .ok_or_else(|| VboxError::missing("INetworkAdapter::get_Enabled"))?(
+                self.as_ptr(),
+                &mut enabled,
+            )
+        })?;
+        check_hr("INetworkAdapter::get_AttachmentType", unsafe {
+            methods
+                .get_AttachmentType
+                .ok_or_else(|| VboxError::missing("INetworkAdapter::get_AttachmentType"))?(
+                self.as_ptr(),
+                &mut attachment_type,
+            )
+        })?;
+        check_hr("INetworkAdapter::get_AdapterType", unsafe {
+            methods
+                .get_AdapterType
+                .ok_or_else(|| VboxError::missing("INetworkAdapter::get_AdapterType"))?(
+                self.as_ptr(),
+                &mut adapter_type,
+            )
+        })?;
+        check_hr("INetworkAdapter::get_CableConnected", unsafe {
+            methods
+                .get_CableConnected
+                .ok_or_else(|| VboxError::missing("INetworkAdapter::get_CableConnected"))?(
+                self.as_ptr(),
+                &mut cable_connected,
+            )
+        })?;
+        let mac_address = output_bstr(api, "INetworkAdapter::get_MACAddress", |out| {
+            let get = methods
+                .get_MACAddress
+                .ok_or_else(|| VboxError::missing("INetworkAdapter::get_MACAddress"))?;
+            Ok(unsafe { get(self.as_ptr(), out) })
+        })?;
+        let host_only_network = if attachment_type == NETWORK_HOST_ONLY {
+            output_bstr(api, "INetworkAdapter::get_HostOnlyInterface", |out| {
+                let get = methods
+                    .get_HostOnlyInterface
+                    .ok_or_else(|| VboxError::missing("INetworkAdapter::get_HostOnlyInterface"))?;
+                Ok(unsafe { get(self.as_ptr(), out) })
+            })?
+        } else if attachment_type == 8 {
+            output_bstr(api, "INetworkAdapter::get_HostOnlyNetwork", |out| {
+                let get = methods
+                    .get_HostOnlyNetwork
+                    .ok_or_else(|| VboxError::missing("INetworkAdapter::get_HostOnlyNetwork"))?;
+                Ok(unsafe { get(self.as_ptr(), out) })
+            })?
+        } else {
+            String::new()
+        };
+        Ok(NetworkAdapterState {
+            machine,
+            slot,
+            enabled: enabled != 0,
+            attachment_type: network_attachment_name(attachment_type).to_owned(),
+            adapter_type: network_adapter_name(adapter_type).to_owned(),
+            mac_address,
+            cable_connected: cable_connected != 0,
+            host_only_network,
+        })
+    }
+}
+
+impl ComPtr<raw::IHostNetworkInterface> {
+    fn configure_static(
+        &self,
+        api: NonNull<raw::VBOXCAPI>,
+        host_ip: &str,
+        network_mask: &str,
+    ) -> Result<()> {
+        let methods = self.methods("IHostNetworkInterface")?;
+        let host_ip = Bstr::input(api, host_ip)?;
+        let mask = Bstr::input(api, network_mask)?;
+        check_hr("IHostNetworkInterface::EnableStaticIPConfig", unsafe {
+            methods
+                .EnableStaticIPConfig
+                .ok_or_else(|| VboxError::missing("IHostNetworkInterface::EnableStaticIPConfig"))?(
+                self.as_ptr(),
+                host_ip.as_ptr(),
+                mask.as_ptr(),
+            )
+        })
+    }
+
+    fn id(&self, api: NonNull<raw::VBOXCAPI>) -> Result<String> {
+        let methods = self.methods("IHostNetworkInterface::get_Id")?;
+        output_bstr(api, "IHostNetworkInterface::get_Id", |out| {
+            let get = methods
+                .get_Id
+                .ok_or_else(|| VboxError::missing("IHostNetworkInterface::get_Id"))?;
+            Ok(unsafe { get(self.as_ptr(), out) })
+        })
+    }
+
+    fn network_name(&self, api: NonNull<raw::VBOXCAPI>) -> Result<String> {
+        let methods = self.methods("IHostNetworkInterface::get_NetworkName")?;
+        output_bstr(api, "IHostNetworkInterface::get_NetworkName", |out| {
+            let get = methods
+                .get_NetworkName
+                .ok_or_else(|| VboxError::missing("IHostNetworkInterface::get_NetworkName"))?;
+            Ok(unsafe { get(self.as_ptr(), out) })
+        })
+    }
+}
+
+impl ComPtr<raw::IDHCPServer> {
+    fn configure(&self, api: NonNull<raw::VBOXCAPI>, spec: &HostOnlyNetworkSpec) -> Result<()> {
+        let methods = self.methods("IDHCPServer")?;
+        let server_ip = Bstr::input(api, &spec.dhcp_server_ip)?;
+        let mask = Bstr::input(api, &spec.network_mask)?;
+        let lower = Bstr::input(api, &spec.lower_ip)?;
+        let upper = Bstr::input(api, &spec.upper_ip)?;
+        check_hr("IDHCPServer::SetConfiguration", unsafe {
+            methods
+                .SetConfiguration
+                .ok_or_else(|| VboxError::missing("IDHCPServer::SetConfiguration"))?(
+                self.as_ptr(),
+                server_ip.as_ptr(),
+                mask.as_ptr(),
+                lower.as_ptr(),
+                upper.as_ptr(),
+            )
+        })?;
+        check_hr("IDHCPServer::put_Enabled", unsafe {
+            methods
+                .put_Enabled
+                .ok_or_else(|| VboxError::missing("IDHCPServer::put_Enabled"))?(
+                self.as_ptr(), 1
+            )
+        })
+    }
+}
+
 struct LockedMachine {
     machine: ComPtr<raw::IMachine>,
     session: ComPtr<raw::ISession>,
@@ -3299,6 +3971,54 @@ impl LockedMachine {
             })?;
         }
         Ok(())
+    }
+
+    fn configure_host_only_adapter(
+        &self,
+        api: NonNull<raw::VBOXCAPI>,
+        slot: u32,
+        network_name: &str,
+    ) -> Result<()> {
+        if slot != 1 {
+            return Err(VboxError::new(
+                "LockedMachine::configure_host_only_adapter",
+                -1,
+                "only NIC2 (zero-based slot 1) may be configured for KDNET",
+            ));
+        }
+        let adapter = self.machine.network_adapter(slot)?;
+        let methods = adapter.methods("INetworkAdapter")?;
+        let name = Bstr::input(api, network_name)?;
+        let put_network = methods
+            .put_HostOnlyInterface
+            .ok_or_else(|| VboxError::missing("INetworkAdapter::put_HostOnlyInterface"))?;
+        check_hr("INetworkAdapter::put_HostOnlyInterface", unsafe {
+            put_network(adapter.as_ptr(), name.as_ptr())
+        })?;
+        let put_type = methods
+            .put_AdapterType
+            .ok_or_else(|| VboxError::missing("INetworkAdapter::put_AdapterType"))?;
+        check_hr("INetworkAdapter::put_AdapterType", unsafe {
+            put_type(adapter.as_ptr(), ADAPTER_I82540EM)
+        })?;
+        let put_cable = methods
+            .put_CableConnected
+            .ok_or_else(|| VboxError::missing("INetworkAdapter::put_CableConnected"))?;
+        check_hr("INetworkAdapter::put_CableConnected", unsafe {
+            put_cable(adapter.as_ptr(), 1)
+        })?;
+        let put_attachment = methods
+            .put_AttachmentType
+            .ok_or_else(|| VboxError::missing("INetworkAdapter::put_AttachmentType"))?;
+        check_hr("INetworkAdapter::put_AttachmentType", unsafe {
+            put_attachment(adapter.as_ptr(), NETWORK_HOST_ONLY)
+        })?;
+        let put_enabled = methods
+            .put_Enabled
+            .ok_or_else(|| VboxError::missing("INetworkAdapter::put_Enabled"))?;
+        check_hr("INetworkAdapter::put_Enabled", unsafe {
+            put_enabled(adapter.as_ptr(), 1)
+        })
     }
 
     fn begin_snapshot(
@@ -3657,39 +4377,39 @@ impl Progress {
 
         let mut completed = 0;
         let mut canceled = 0;
-        let mut result_code = 0;
         let get_completed = methods
             .get_Completed
             .ok_or_else(|| VboxError::missing("IProgress::get_Completed"))?;
         let get_canceled = methods
             .get_Canceled
             .ok_or_else(|| VboxError::missing("IProgress::get_Canceled"))?;
-        let get_result = methods
-            .get_ResultCode
-            .ok_or_else(|| VboxError::missing("IProgress::get_ResultCode"))?;
         check_hr("IProgress::get_Completed", unsafe {
             get_completed(self.com.as_ptr(), &mut completed)
         })?;
         check_hr("IProgress::get_Canceled", unsafe {
             get_canceled(self.com.as_ptr(), &mut canceled)
         })?;
+        if completed == 0 {
+            return Err(VboxError::new(
+                "IProgress completion",
+                -1,
+                "WaitForCompletion reached its timeout without a completed progress object",
+            ));
+        }
+        let mut result_code = 0;
+        let get_result = methods
+            .get_ResultCode
+            .ok_or_else(|| VboxError::missing("IProgress::get_ResultCode"))?;
         check_hr("IProgress::get_ResultCode", unsafe {
             get_result(self.com.as_ptr(), &mut result_code)
         })?;
         let error_info = self.error_info()?;
         let report = ProgressReport {
-            completed: completed != 0,
+            completed: true,
             canceled: canceled != 0,
             result_code,
             error_info,
         };
-        if !report.completed {
-            return Err(VboxError::new(
-                "IProgress completion",
-                result_code,
-                "WaitForCompletion returned without a completed progress object",
-            ));
-        }
         if report.canceled {
             return Err(VboxError::new(
                 "IProgress completion",
@@ -4151,6 +4871,215 @@ fn output_bstr(
     let value = unsafe { Bstr::from_raw(api, pointer) };
     check_hr(operation, hresult)?;
     value.to_string()
+}
+
+fn host_interface_state(
+    api: NonNull<raw::VBOXCAPI>,
+    owner: &InterfaceOutArray<raw::IHostNetworkInterface>,
+    pointer: *mut raw::IHostNetworkInterface,
+) -> Result<HostOnlyNetworkState> {
+    let methods = unsafe { borrowed_methods(owner, pointer, "IHostNetworkInterface")? };
+    let text = |operation: &'static str,
+                select: fn(
+        &raw::IHostNetworkInterfaceVtbl,
+    ) -> Option<
+        unsafe extern "C" fn(*mut raw::IHostNetworkInterface, *mut raw::BSTR) -> raw::HRESULT,
+    >|
+     -> Result<String> {
+        output_bstr(api, operation, |out| {
+            let get = select(methods).ok_or_else(|| VboxError::missing(operation))?;
+            Ok(unsafe { get(pointer, out) })
+        })
+    };
+    let mut status = 0;
+    check_hr("IHostNetworkInterface::get_Status", unsafe {
+        methods
+            .get_Status
+            .ok_or_else(|| VboxError::missing("IHostNetworkInterface::get_Status"))?(
+            pointer,
+            &mut status,
+        )
+    })?;
+    Ok(HostOnlyNetworkState {
+        id: text("IHostNetworkInterface::get_Id", |methods| methods.get_Id)?,
+        name: text("IHostNetworkInterface::get_Name", |methods| {
+            methods.get_Name
+        })?,
+        network_name: text("IHostNetworkInterface::get_NetworkName", |methods| {
+            methods.get_NetworkName
+        })?,
+        interface_status: match status {
+            1 => "up",
+            2 => "down",
+            _ => "unknown",
+        }
+        .to_owned(),
+        dhcp_enabled: false,
+        network_mask: text("IHostNetworkInterface::get_NetworkMask", |methods| {
+            methods.get_NetworkMask
+        })?,
+        host_ip: text("IHostNetworkInterface::get_IPAddress", |methods| {
+            methods.get_IPAddress
+        })?,
+        dhcp_server_ip: String::new(),
+        lower_ip: String::new(),
+        upper_ip: String::new(),
+    })
+}
+
+struct DhcpServerState {
+    enabled: bool,
+    server_ip: String,
+    lower_ip: String,
+    upper_ip: String,
+}
+
+impl ComPtr<raw::IDHCPServer> {
+    fn state(&self, api: NonNull<raw::VBOXCAPI>) -> Result<DhcpServerState> {
+        let methods = self.methods("IDHCPServer state")?;
+        let text = |operation: &'static str,
+                    select: fn(
+            &raw::IDHCPServerVtbl,
+        ) -> Option<
+            unsafe extern "C" fn(*mut raw::IDHCPServer, *mut raw::BSTR) -> raw::HRESULT,
+        >|
+         -> Result<String> {
+            output_bstr(api, operation, |out| {
+                let get = select(methods).ok_or_else(|| VboxError::missing(operation))?;
+                Ok(unsafe { get(self.as_ptr(), out) })
+            })
+        };
+        let mut enabled = 0;
+        check_hr("IDHCPServer::get_Enabled", unsafe {
+            methods
+                .get_Enabled
+                .ok_or_else(|| VboxError::missing("IDHCPServer::get_Enabled"))?(
+                self.as_ptr(),
+                &mut enabled,
+            )
+        })?;
+        Ok(DhcpServerState {
+            enabled: enabled != 0,
+            server_ip: text("IDHCPServer::get_IPAddress", |methods| {
+                methods.get_IPAddress
+            })?,
+            lower_ip: text("IDHCPServer::get_LowerIP", |methods| methods.get_LowerIP)?,
+            upper_ip: text("IDHCPServer::get_UpperIP", |methods| methods.get_UpperIP)?,
+        })
+    }
+}
+
+fn validate_host_only_network_spec(spec: &HostOnlyNetworkSpec) -> Result<()> {
+    if spec.name.trim().is_empty() || spec.name.len() > 128 {
+        return Err(VboxError::new(
+            "host-only network validation",
+            -1,
+            "network name must contain 1..=128 bytes",
+        ));
+    }
+    if spec
+        .expected_interface_id
+        .as_deref()
+        .is_some_and(|id| id.trim().is_empty())
+    {
+        return Err(VboxError::new(
+            "host-only network validation",
+            -1,
+            "expected interface ID must not be empty",
+        ));
+    }
+    let mask: Ipv4Addr = spec.network_mask.parse().map_err(|_| {
+        VboxError::new(
+            "host-only network validation",
+            -1,
+            "network mask must be an IPv4 address",
+        )
+    })?;
+    let lower: Ipv4Addr = spec.lower_ip.parse().map_err(|_| {
+        VboxError::new(
+            "host-only network validation",
+            -1,
+            "lower DHCP address must be IPv4",
+        )
+    })?;
+    let upper: Ipv4Addr = spec.upper_ip.parse().map_err(|_| {
+        VboxError::new(
+            "host-only network validation",
+            -1,
+            "upper DHCP address must be IPv4",
+        )
+    })?;
+    let host: Ipv4Addr = spec.host_ip.parse().map_err(|_| {
+        VboxError::new(
+            "host-only network validation",
+            -1,
+            "host endpoint must be IPv4",
+        )
+    })?;
+    let dhcp: Ipv4Addr = spec.dhcp_server_ip.parse().map_err(|_| {
+        VboxError::new(
+            "host-only network validation",
+            -1,
+            "DHCP server endpoint must be IPv4",
+        )
+    })?;
+    let mask = u32::from(mask);
+    if mask == 0 || (!mask).wrapping_add(1) & !mask != 0 {
+        return Err(VboxError::new(
+            "host-only network validation",
+            -1,
+            "network mask must contain contiguous high bits",
+        ));
+    }
+    let lower = u32::from(lower);
+    let upper = u32::from(upper);
+    let host = u32::from(host);
+    let dhcp = u32::from(dhcp);
+    if lower >= upper
+        || lower & mask != upper & mask
+        || host & mask != lower & mask
+        || dhcp & mask != lower & mask
+        || host == dhcp
+        || (lower..=upper).contains(&host)
+        || (lower..=upper).contains(&dhcp)
+    {
+        return Err(VboxError::new(
+            "host-only network validation",
+            -1,
+            "host, DHCP, and lease range must be distinct addresses in one ordered subnet",
+        ));
+    }
+    Ok(())
+}
+
+fn network_attachment_name(value: raw::NetworkAttachmentType) -> &'static str {
+    match value {
+        0 => "null",
+        1 => "nat",
+        2 => "bridged",
+        3 => "internal",
+        4 => "host_only_interface",
+        5 => "generic",
+        6 => "nat_network",
+        7 => "cloud",
+        8 => "host_only_network",
+        _ => "unknown",
+    }
+}
+
+fn network_adapter_name(value: raw::NetworkAdapterType) -> &'static str {
+    match value {
+        0 => "null",
+        1 => "am79c970a",
+        2 => "am79c973",
+        3 => "i82540em",
+        4 => "i82543gc",
+        5 => "i82545em",
+        6 => "virtio",
+        7 => "am79c960",
+        15 => "i82583v",
+        _ => "other",
+    }
 }
 
 fn parse_nat_redirect(value: &str) -> Result<NatRedirectRule> {

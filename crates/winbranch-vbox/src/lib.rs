@@ -10,9 +10,10 @@ mod windows;
 pub use windows::{
     AbiGateReport, BaseFinalizeReport, BaseMachineResources, BaseMachineSpec, DetectedImage,
     GuestAdditionsInfo, GuestFileCopyRequest, GuestProcessReport, GuestProcessRequest,
-    IsoDetection, LinkedCloneResult, LinkedCloneSpec, MachineStateInfo, MachineSummary,
-    NatRedirectRule, OwnedMachineDeleteSpec, ProgressReport, Result, RuntimeVersion, ScreenCapture,
-    SerialPortState, SnapshotResult, UnattendedInstall, VboxError, VirtualBox,
+    HostOnlyAttachmentReport, HostOnlyNetworkSpec, HostOnlyNetworkState, IsoDetection,
+    LinkedCloneResult, LinkedCloneSpec, MachineStateInfo, MachineSummary, NatRedirectRule,
+    NetworkAdapterState, OwnedMachineDeleteSpec, ProgressReport, Result, RuntimeVersion,
+    ScreenCapture, SerialPortState, SnapshotResult, UnattendedInstall, VboxError, VirtualBox,
 };
 
 #[cfg(not(windows))]
