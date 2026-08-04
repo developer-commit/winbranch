@@ -176,55 +176,6 @@ pub struct NatRedirectRule {
     pub guest_port: u16,
 }
 
-/// Hypervisor-neutral description of one VM network adapter. Slots are
-/// zero-based so slot 0 is the existing WinBranch control-plane NIC.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct NetworkAdapterState {
-    pub machine: MachineSummary,
-    pub slot: u32,
-    pub enabled: bool,
-    pub attachment_type: String,
-    pub adapter_type: String,
-    pub mac_address: String,
-    pub cable_connected: bool,
-    pub host_only_network: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct HostOnlyNetworkState {
-    pub id: String,
-    pub name: String,
-    pub network_name: String,
-    pub interface_status: String,
-    pub dhcp_enabled: bool,
-    pub network_mask: String,
-    pub host_ip: String,
-    pub dhcp_server_ip: String,
-    pub lower_ip: String,
-    pub upper_ip: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct HostOnlyNetworkSpec {
-    pub name: String,
-    #[serde(default)]
-    pub expected_interface_id: Option<String>,
-    pub host_ip: String,
-    pub dhcp_server_ip: String,
-    pub network_mask: String,
-    pub lower_ip: String,
-    pub upper_ip: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct HostOnlyAttachmentReport {
-    pub network: HostOnlyNetworkState,
-    pub primary_before: NetworkAdapterState,
-    pub primary_after: NetworkAdapterState,
-    pub secondary: NetworkAdapterState,
-    pub primary_unchanged: bool,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MachineStateInfo {
     pub machine: MachineSummary,
@@ -312,6 +263,130 @@ pub struct SnapshotResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StorageMedium {
+    pub id: String,
+    pub location: String,
+    pub format: String,
+    pub medium_type: i32,
+    pub device_type: i32,
+    pub logical_size: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StorageAttachment {
+    pub controller: String,
+    pub port: i32,
+    pub device: i32,
+    pub device_type: i32,
+    /// Ordered from the attached leaf to its root medium.
+    pub medium_chain: Vec<StorageMedium>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BranchSnapshotNode {
+    pub snapshot_id: String,
+    pub name: String,
+    pub description: String,
+    pub timestamp_ms: i64,
+    pub online: bool,
+    pub parent_snapshot_id: Option<String>,
+    pub child_snapshot_ids: Vec<String>,
+    pub attachments: Vec<StorageAttachment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SnapshotTreeReport {
+    pub machine: MachineSummary,
+    pub machine_state: MachineStateInfo,
+    pub session_state_code: i32,
+    pub current_snapshot_id: Option<String>,
+    pub current_state_modified: bool,
+    pub nodes: Vec<BranchSnapshotNode>,
+    pub working_attachments: Vec<StorageAttachment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TakeBranchSnapshotSpec {
+    pub machine_id: String,
+    pub name: String,
+    pub description_marker: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BranchSnapshotResult {
+    pub snapshot_id: String,
+    pub progress: ProgressReport,
+    pub before: SnapshotTreeReport,
+    pub after: SnapshotTreeReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RestoreBranchSnapshotSpec {
+    pub machine_id: String,
+    pub snapshot_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SnapshotRestoreResult {
+    pub snapshot_id: String,
+    pub progress: ProgressReport,
+    pub before: SnapshotTreeReport,
+    pub after: SnapshotTreeReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteBranchSnapshotSpec {
+    pub machine_id: String,
+    pub snapshot_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SnapshotDeleteResult {
+    pub snapshot_id: String,
+    pub progress: ProgressReport,
+    pub before: SnapshotTreeReport,
+    pub after: SnapshotTreeReport,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum BranchCloneMode {
+    Linked,
+    Full,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CloneBranchSnapshotSpec {
+    pub source_machine_id: String,
+    pub snapshot_id: String,
+    pub expected_source_ownership_key: String,
+    pub expected_source_ownership_value: String,
+    pub target_name: String,
+    pub target_settings_file: String,
+    pub target_group: String,
+    pub target_ownership_key: String,
+    pub target_ownership_value: String,
+    pub mode: BranchCloneMode,
+    pub max_chain_depth: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BranchCloneResult {
+    pub machine: MachineSummary,
+    pub source_machine_id: String,
+    pub source_snapshot_id: String,
+    pub mode: BranchCloneMode,
+    pub source_mac_address: String,
+    pub target_mac_address: String,
+    pub source_attachments: Vec<StorageAttachment>,
+    pub target_attachments: Vec<StorageAttachment>,
+    pub progress: ProgressReport,
+    pub source_before: SnapshotTreeReport,
+    pub source_after: SnapshotTreeReport,
+    pub target_after: SnapshotTreeReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BaseFinalizeReport {
     pub machine: MachineSummary,
     pub dvd_drives_unmounted: u32,
@@ -337,6 +412,35 @@ pub trait HypervisorBackend {
     fn guest_copy_to(&self, request: GuestFileCopyRequest<'_>) -> Result<ProgressReport>;
     fn guest_copy_from(&self, request: GuestFileCopyRequest<'_>) -> Result<ProgressReport>;
     fn take_offline_snapshot(&self, machine_id: &str, name: &str) -> Result<SnapshotResult>;
+    fn branch_snapshot_tree(&self, _machine_id: &str) -> Result<SnapshotTreeReport> {
+        bail!("BRANCH_SNAPSHOT_UNSUPPORTED: backend does not implement snapshot tree reads")
+    }
+    fn take_branch_snapshot(&self, _spec: &TakeBranchSnapshotSpec) -> Result<BranchSnapshotResult> {
+        bail!("BRANCH_SNAPSHOT_UNSUPPORTED: backend does not implement branch snapshot creation")
+    }
+    fn restore_branch_snapshot(
+        &self,
+        _spec: &RestoreBranchSnapshotSpec,
+    ) -> Result<SnapshotRestoreResult> {
+        bail!("BRANCH_SNAPSHOT_UNSUPPORTED: backend does not implement branch snapshot restore")
+    }
+    fn delete_branch_snapshot(
+        &self,
+        _spec: &DeleteBranchSnapshotSpec,
+    ) -> Result<SnapshotDeleteResult> {
+        bail!("BRANCH_SNAPSHOT_UNSUPPORTED: backend does not implement branch snapshot deletion")
+    }
+    /// Executes an already validated clone request. Clone planning, disk
+    /// headroom, target VM/path absence, source fingerprint and chain-budget
+    /// hashing are deliberately orchestrator responsibilities; backends must
+    /// revalidate ownership and the supplied maximum depth immediately before
+    /// the vendor side effect.
+    fn clone_branch_from_snapshot(
+        &self,
+        _spec: &CloneBranchSnapshotSpec,
+    ) -> Result<BranchCloneResult> {
+        bail!("BRANCH_SNAPSHOT_UNSUPPORTED: backend does not implement branch snapshot clone")
+    }
     fn create_linked_clone(&self, spec: &LinkedCloneSpec) -> Result<LinkedCloneResult>;
     fn serial_port_state(&self, machine_id: &str) -> Result<SerialPortState>;
     fn configure_serial_pipe(
@@ -352,16 +456,6 @@ pub trait HypervisorBackend {
         rule: &NatRedirectRule,
         enabled: bool,
     ) -> Result<Vec<NatRedirectRule>>;
-    fn network_adapter_state(&self, machine_id: &str, slot: u32) -> Result<NetworkAdapterState>;
-    fn host_only_networks(&self) -> Result<Vec<HostOnlyNetworkState>>;
-    fn remove_host_only_network(&self, interface_id: &str) -> Result<ProgressReport>;
-    fn ensure_host_only_network(&self, spec: &HostOnlyNetworkSpec) -> Result<HostOnlyNetworkState>;
-    fn configure_host_only_adapter(
-        &self,
-        machine_id: &str,
-        slot: u32,
-        network: &HostOnlyNetworkSpec,
-    ) -> Result<HostOnlyAttachmentReport>;
     fn finalize_base_machine(&self, machine_id: &str) -> Result<BaseFinalizeReport>;
     fn delete_owned_machine(&self, spec: &OwnedMachineDeleteSpec) -> Result<ProgressReport>;
     fn force_power_off_owned_machine(

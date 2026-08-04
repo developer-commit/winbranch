@@ -14,9 +14,10 @@ use sha2::{Digest, Sha256};
 #[cfg(windows)]
 use std::os::windows::{fs::MetadataExt, process::CommandExt};
 use std::{
+    cell::RefCell,
     fs,
     io::{self, BufRead, BufReader, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
@@ -29,18 +30,11 @@ use winbranch_domain::{
 use winbranch_hypervisor::{
     BaseFinalizeReport, BaseMachineResources, BaseMachineSpec, GuestAdditionsInfo,
     GuestFileCopyRequest, GuestProcessReport, GuestProcessRequest, HostEnvironment,
-    HostOnlyAttachmentReport, HostOnlyNetworkSpec, HostOnlyNetworkState, HypervisorBackend,
-    IsoInspection, LinkedCloneResult, LinkedCloneSpec, MachineStateInfo, NatRedirectRule,
-    NetworkAdapterState, OwnedMachineDeleteSpec, ProgressReport, SerialPortState, SnapshotResult,
+    HypervisorBackend, IsoInspection, LinkedCloneResult, LinkedCloneSpec, MachineStateInfo,
+    NatRedirectRule, OwnedMachineDeleteSpec, ProgressReport, SerialPortState, SnapshotResult,
     UnattendedInstallRequest, discover_isos,
 };
-use winbranch_state::{
-    BranchKdnetRelayRecord, HostNetworkResourceRecord, IsoFingerprint, IsoResource,
-    KdnetRelayRuntimeUpdate, NewBranchKdnetRelay, NewHostNetworkResource, NewNativeBase,
-    NewNativeBranch, StateStore,
-};
-
-use crate::{KdnetRelayConfig, KdnetRelayStats, run_kdnet_relay};
+use winbranch_state::{IsoFingerprint, IsoResource, NewNativeBase, NewNativeBranch, StateStore};
 
 const GUEST_CREDENTIAL_KIND: &str = "guest-admin";
 const AGENT_TCP_CREDENTIAL_KIND: &str = "agent-tcp";
@@ -85,6 +79,7 @@ pub struct BaseProvisionReport {
     pub machine_state: MachineStateInfo,
     pub credential: CredentialReport,
     pub unattended_detection: Value,
+    pub memory_policy: HostMemoryPolicyReport,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -102,6 +97,7 @@ pub struct BaseResumeReport {
     pub os_identity: Value,
     pub finalization: Option<BaseFinalizeReport>,
     pub snapshot: Option<SnapshotResult>,
+    pub memory_policy: HostMemoryPolicyReport,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -114,6 +110,10 @@ pub struct BaseCreateReport {
 pub struct BranchCreateReport {
     pub project: String,
     pub branch_id: String,
+    pub invocation: String,
+    pub execution_mode: String,
+    pub compatibility_warning: Option<String>,
+    pub recovery_command: String,
     pub requested_kb: Option<String>,
     pub state: NativeBranchState,
     pub clone: Option<LinkedCloneResult>,
@@ -124,6 +124,30 @@ pub struct BranchCreateReport {
     pub agent_identity: Value,
     pub kb_pending: bool,
     pub kb_state: Value,
+    pub memory_policy: HostMemoryPolicyReport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BranchInvocation {
+    Create,
+    Resume,
+}
+
+impl BranchInvocation {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Create => "branch.create",
+            Self::Resume => "branch.resume",
+        }
+    }
+
+    fn execution_mode(self, was_registered: bool) -> &'static str {
+        match (self, was_registered) {
+            (Self::Create, false) => "CREATE_NEW",
+            (Self::Create, true) => "VERIFY_EXISTING_COMPATIBILITY",
+            (Self::Resume, _) => "RESUME",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -148,6 +172,43 @@ pub struct BranchStartReport {
     pub machine_state: MachineStateInfo,
     pub guest_additions: GuestAdditionsInfo,
     pub agent_health: Value,
+    pub memory_policy: HostMemoryPolicyReport,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct HostMemoryPolicyReport {
+    pub guest_memory_mb: u64,
+    pub reserve_mb: u64,
+    pub minimum_available_before_start_mb: u64,
+    pub source: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowsIdentityProfile {
+    pub family: Option<String>,
+    pub release: Option<String>,
+    pub build: Option<u32>,
+    pub ubr: Option<u64>,
+    pub full_build: Option<String>,
+    pub architecture: Option<String>,
+    pub edition: Option<String>,
+    pub installation_type: Option<String>,
+    pub caption: Option<String>,
+    pub consistency: String,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BranchIdentityReport {
+    pub project: String,
+    pub branch_id: String,
+    pub vm_uuid: String,
+    pub live: bool,
+    pub source: String,
+    pub machine_state: MachineStateInfo,
+    pub windows: WindowsIdentityProfile,
+    pub identity: Value,
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -240,10 +301,12 @@ pub struct DestroyReport {
     pub vm_uuid: String,
     pub reclaimed_bytes: u64,
     pub delete_progress: Option<ProgressReport>,
-    pub host_network_delete_progress: Option<ProgressReport>,
     pub cleanup_complete: bool,
     pub next_step: Option<String>,
     pub resource_directory: PathBuf,
+    pub branch_instance_id: Option<String>,
+    pub preserved_snapshot_records: u64,
+    pub released_clone_edges: Vec<String>,
 }
 
 enum KbCandidateSelection {
@@ -251,6 +314,7 @@ enum KbCandidateSelection {
     NeedsUserAction {
         reason: String,
         candidates: Vec<Value>,
+        diagnostics: Value,
     },
 }
 
@@ -291,6 +355,15 @@ pub struct ArtifactCollectReport {
     pub manifest_path: PathBuf,
 }
 
+#[derive(Debug, Clone)]
+struct ArtifactWriteScope {
+    branch_instance_id: String,
+    snapshot_uuid: Option<String>,
+    materialization_id: String,
+    provenance_namespace: String,
+    root: PathBuf,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DebugControlReport {
     pub project: String,
@@ -303,6 +376,7 @@ pub struct DebugControlReport {
     pub machine_state: MachineStateInfo,
     pub host_debugger_state: String,
     pub windbg_pid: Option<u32>,
+    pub memory_policy: HostMemoryPolicyReport,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -356,6 +430,7 @@ pub struct AgentTcpTransportReport {
     pub client_certificate_sha256: String,
     pub agent_status: Value,
     pub warning: &'static str,
+    pub memory_policy: HostMemoryPolicyReport,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -373,92 +448,6 @@ pub struct AgentDiagnosticsReport {
     pub branch_id: String,
     pub vm_uuid: String,
     pub data: Value,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct KdnetPrepareReport {
-    pub project: String,
-    pub branch_id: String,
-    pub vm_uuid: String,
-    pub attachment: HostOnlyAttachmentReport,
-    pub target_fixed_endpoint: String,
-    pub debugger_endpoint: String,
-    pub uplink_ip: String,
-    pub forwarding_model: &'static str,
-    pub kdnet_guest_configuration_performed: bool,
-    pub guest_script: KdnetGuestScriptFile,
-    pub suggested_branch_command: String,
-    pub external_debugger_command_template: String,
-    pub host_debugger_started: bool,
-    pub security_warning: &'static str,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct KdnetGuestScriptFile {
-    pub path: PathBuf,
-    pub size_bytes: u64,
-    pub sha256: String,
-    pub reused: bool,
-    pub overwritten: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct KdnetGuestScriptReport {
-    pub project: String,
-    pub branch_id: String,
-    pub guest_script: KdnetGuestScriptFile,
-    pub suggested_branch_command: String,
-    pub guest_configuration_performed: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct KdnetGuestScriptOptions {
-    pub output: Option<PathBuf>,
-    pub overwrite: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct HostNetworkProvisionReport {
-    pub project: String,
-    pub branch_id: String,
-    pub vm_uuid: String,
-    pub reused: bool,
-    pub network: HostOnlyNetworkState,
-    pub ownership: HostNetworkResourceRecord,
-    pub next_step: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct KdnetStatusReport {
-    pub stored: BranchKdnetRelayRecord,
-    pub primary_nic: NetworkAdapterState,
-    pub secondary_nic: NetworkAdapterState,
-    pub primary_unchanged: bool,
-    pub secondary_unchanged: bool,
-    pub host_interface_present: bool,
-    pub host_network_unchanged: bool,
-    pub relay_socket_owned: bool,
-    pub host_debugger_started: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct KdnetRelayRunReport {
-    pub project: String,
-    pub branch_id: String,
-    pub stats: KdnetRelayStats,
-    pub host_debugger_started: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct KdnetConnectionReport {
-    pub project: String,
-    pub branch_id: String,
-    pub transport: &'static str,
-    pub debugger_port: u16,
-    pub manual_host_command: String,
-    pub host_debugger_started: bool,
-    pub key_persisted_by_winbranch: bool,
-    pub warning: &'static str,
 }
 
 #[derive(Debug, Deserialize)]
@@ -526,6 +515,7 @@ pub struct NativeOrchestrator {
     workspace: PathBuf,
     backend_factory: fn() -> Result<Box<dyn HypervisorBackend>>,
     host_memory_reserve_mb: Option<u64>,
+    active_operation_id: RefCell<Option<String>>,
 }
 
 impl NativeOrchestrator {
@@ -539,6 +529,7 @@ impl NativeOrchestrator {
             workspace: workspace.into(),
             backend_factory,
             host_memory_reserve_mb: None,
+            active_operation_id: RefCell::new(None),
         }
     }
 
@@ -555,7 +546,41 @@ impl NativeOrchestrator {
         &mut self.store
     }
 
+    pub(crate) fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    pub fn set_active_operation(&self, operation_id: Option<String>) {
+        *self.active_operation_id.borrow_mut() = operation_id;
+    }
+
+    pub(crate) fn active_operation_id(&self) -> Result<String> {
+        self.active_operation_id
+            .borrow()
+            .clone()
+            .ok_or_else(|| anyhow!("snapshot mutation requires a tracked operation"))
+    }
+
+    pub(crate) fn connect_backend(&self) -> Result<Box<dyn HypervisorBackend>> {
+        (self.backend_factory)()
+    }
+
+    fn operation_checkpoint(&self, checkpoint: &str) -> Result<()> {
+        let Some(operation_id) = self.active_operation_id.borrow().clone() else {
+            return Ok(());
+        };
+        self.store
+            .heartbeat_operation(&operation_id, Some(checkpoint))?;
+        if self.store.operation_cancel_requested(&operation_id)? {
+            bail!(
+                "OPERATION_CANCELLED: operation {operation_id} stopped at safe checkpoint {checkpoint}"
+            );
+        }
+        Ok(())
+    }
+
     pub fn scan_isos(&self) -> Result<IsoScanReport> {
+        self.operation_checkpoint("iso_scan_started")?;
         let backend = (self.backend_factory)()?;
         let environment = backend.host_environment();
         if environment.architecture != "x86_64" {
@@ -565,6 +590,7 @@ impl NativeOrchestrator {
         let mut resources = Vec::new();
         let mut failures = Vec::new();
         for path in &paths {
+            self.operation_checkpoint("iso_inspection")?;
             match backend.inspect_iso(path) {
                 Ok(inspection) => resources.push(self.persist_iso(&inspection)?),
                 Err(error) => failures.push(json!({
@@ -583,6 +609,7 @@ impl NativeOrchestrator {
     }
 
     pub fn register_iso(&self, source: &Path) -> Result<IsoResource> {
+        self.operation_checkpoint("iso_registration_started")?;
         let path = if source.is_absolute() {
             source.to_path_buf()
         } else {
@@ -613,6 +640,7 @@ impl NativeOrchestrator {
         username: Option<&str>,
         password: &str,
     ) -> Result<CredentialReport> {
+        self.operation_checkpoint("credential_write_started")?;
         validate_identifier("credential", credential_id)?;
         validate_strong_password(password)?;
         self.store.save_plaintext_credential(
@@ -765,6 +793,7 @@ impl NativeOrchestrator {
     }
 
     pub fn set_cursor(&self, project: &str, branch: &str) -> Result<Value> {
+        self.operation_checkpoint("cursor_update_started")?;
         validate_identifier("project", project)?;
         validate_identifier("branch", branch)?;
         if self.store.native_branch(project, branch)?.is_none() {
@@ -785,6 +814,18 @@ impl NativeOrchestrator {
         let bases = self.store.native_bases(project)?;
         let mut base_status = Vec::with_capacity(bases.len());
         for base in bases {
+            let base_spec: BaseSpec = serde_json::from_value(base.spec.clone())
+                .context("stored base specification is invalid")?;
+            let memory_policy = self.resolved_host_memory_policy(
+                u64::from(base_spec.vm.memory_mb),
+                base_spec.resources.min_host_free_after_start_mb,
+            );
+            let lifecycle = json!({
+                "state": base.state,
+                "last_verified_step": base.last_verified_step,
+                "last_error": base.last_error,
+                "retryable": base.retryable,
+            });
             let live = match base.vm_uuid.as_deref() {
                 Some(vm_uuid) if machines.iter().any(|machine| machine.id == vm_uuid) => {
                     Some(backend.machine_state(vm_uuid)?)
@@ -803,7 +844,13 @@ impl NativeOrchestrator {
                     drift.push("sealed base is not cold PoweredOff");
                 }
             }
-            base_status.push(json!({"record":base,"live":live,"drift":drift}));
+            base_status.push(json!({
+                "record": base,
+                "lifecycle": lifecycle,
+                "memory_policy": memory_policy,
+                "live": live,
+                "drift": drift,
+            }));
         }
 
         let branches = match requested_branch {
@@ -816,6 +863,31 @@ impl NativeOrchestrator {
         };
         let mut branch_status = Vec::with_capacity(branches.len());
         for branch in branches {
+            let legacy_transient_state = matches!(
+                branch.state,
+                NativeBranchState::Collecting | NativeBranchState::ConfiguringDebug
+            );
+            let lifecycle = json!({
+                "state": branch.state,
+                "last_verified_step": branch.last_verified_step,
+                "last_error": branch.last_error,
+                "retryable": branch.retryable,
+                "legacy_transient_state": legacy_transient_state,
+                "warning": legacy_transient_state.then_some(
+                    "This record was written by a legacy build that stored an operation as lifecycle. WinBranch will not guess the prior lifecycle; preserve the database and resolve it with the forthcoming operation recovery migration."
+                ),
+            });
+            let capabilities = json!({
+                "guest_debug": {
+                    "enabled": branch.guest_debug_enabled,
+                    "pipe": branch.debug_pipe,
+                },
+                "host_debugger": {
+                    "state": branch.host_debugger_state,
+                    "pid": branch.windbg_pid,
+                },
+            });
+            let memory_policy = self.memory_policy_for_branch(project, &branch)?;
             let live = match branch.vm_uuid.as_deref() {
                 Some(vm_uuid) if machines.iter().any(|machine| machine.id == vm_uuid) => {
                     Some(backend.machine_state(vm_uuid)?)
@@ -831,14 +903,197 @@ impl NativeOrchestrator {
             {
                 drift.push("registered VM name differs from stored branch name");
             }
-            branch_status.push(json!({"record":branch,"live":live,"drift":drift}));
+            branch_status.push(json!({
+                "record": branch,
+                "lifecycle": lifecycle,
+                "capabilities": capabilities,
+                "memory_policy": memory_policy,
+                "live": live,
+                "drift": drift,
+            }));
         }
+        let recent_operations = self.store.recent_operations(project, 20)?;
+        let resource_locks = self.store.active_resource_locks(project)?;
         Ok(json!({
             "project": project,
             "current_branch": self.store.cursor(project)?,
             "bases": base_status,
             "branches": branch_status,
+            "operations": recent_operations,
+            "resource_locks": resource_locks,
         }))
+    }
+
+    pub fn kb_candidates(&self, project: &str, requested_branch: Option<&str>) -> Result<Value> {
+        let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        let branch = self.native_branch_with_project_hint(project, &branch_id)?;
+        let requested_kb = branch
+            .kb_number
+            .as_deref()
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} has no requested KB"))?;
+        let kb_state = branch.kb_state.as_ref().ok_or_else(|| {
+            anyhow!("branch {project}/{branch_id} has no persisted KB candidate state")
+        })?;
+        let candidates = json_values(kb_state.get("candidates").unwrap_or(&Value::Null));
+        let status = kb_state
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("UNKNOWN");
+        Ok(json!({
+            "project": project,
+            "branch_id": branch_id,
+            "requested_kb": requested_kb,
+            "lifecycle": branch.state,
+            "status": status,
+            "approval_fingerprint": kb_state.get("approval_fingerprint"),
+            "candidates": candidates,
+            "diagnostics": kb_state.get("diagnostics"),
+            "decision": kb_state.get("decision"),
+            "next_actions": kb_candidate_next_actions(project, &branch_id, status),
+        }))
+    }
+
+    pub fn kb_select(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        requested_guid: &str,
+    ) -> Result<Value> {
+        self.operation_checkpoint("kb_candidate_select")?;
+        let (branch_id, branch, mut kb_state, fingerprint, candidates) =
+            self.kb_decision_context(project, requested_branch)?;
+        self.ensure_branch_materialization_verified(project, &branch_id)?;
+        let candidate = find_kb_candidate(&candidates, requested_guid).ok_or_else(|| {
+            anyhow!(
+                "KB_CANDIDATE_NOT_FOUND: GUID {requested_guid:?} is not in the persisted candidate set"
+            )
+        })?;
+        let guid = kb_candidate_guid(&candidate)
+            .expect("candidate lookup only returns entries with a valid GUID")
+            .to_ascii_lowercase();
+        kb_state["status"] = json!("USER_SELECTED");
+        kb_state["decision"] = json!({
+            "fingerprint": fingerprint,
+            "selected_guid": guid,
+            "rejections": [],
+            "decided_at": Utc::now(),
+        });
+        self.store
+            .set_native_branch_kb_state(project, &branch_id, &kb_state)?;
+        Ok(json!({
+            "project": project,
+            "branch_id": branch_id,
+            "requested_kb": branch.kb_number,
+            "lifecycle": branch.state,
+            "status": "USER_SELECTED",
+            "approval_fingerprint": fingerprint,
+            "selected_candidate": candidate,
+            "safe_state": "NO_PACKAGE_DOWNLOADED_OR_INSTALLED",
+            "next_actions": [format!("winbranch branch resume {branch_id} --project {project}")],
+        }))
+    }
+
+    pub fn kb_reject(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        requested_guid: &str,
+        reason: &str,
+    ) -> Result<Value> {
+        self.operation_checkpoint("kb_candidate_reject")?;
+        let reason = reason.trim();
+        if reason.is_empty() {
+            bail!("KB candidate rejection requires a non-empty reason");
+        }
+        let (branch_id, branch, mut kb_state, fingerprint, candidates) =
+            self.kb_decision_context(project, requested_branch)?;
+        self.ensure_branch_materialization_verified(project, &branch_id)?;
+        let candidate = find_kb_candidate(&candidates, requested_guid).ok_or_else(|| {
+            anyhow!(
+                "KB_CANDIDATE_NOT_FOUND: GUID {requested_guid:?} is not in the persisted candidate set"
+            )
+        })?;
+        let guid = kb_candidate_guid(&candidate)
+            .expect("candidate lookup only returns entries with a valid GUID")
+            .to_ascii_lowercase();
+        let mut rejections = valid_kb_rejections(&kb_state, &fingerprint);
+        rejections.retain(|rejection| {
+            !rejection
+                .get("guid")
+                .and_then(Value::as_str)
+                .is_some_and(|value| value.eq_ignore_ascii_case(&guid))
+        });
+        rejections.push(json!({
+            "guid": guid,
+            "reason": reason,
+            "rejected_at": Utc::now(),
+        }));
+        kb_state["status"] = json!("NEEDS_USER_ACTION");
+        kb_state["decision"] = json!({
+            "fingerprint": fingerprint,
+            "selected_guid": Value::Null,
+            "rejections": rejections,
+            "decided_at": Utc::now(),
+        });
+        self.store
+            .set_native_branch_kb_state(project, &branch_id, &kb_state)?;
+        Ok(json!({
+            "project": project,
+            "branch_id": branch_id,
+            "requested_kb": branch.kb_number,
+            "lifecycle": branch.state,
+            "status": "NEEDS_USER_ACTION",
+            "approval_fingerprint": fingerprint,
+            "rejected_candidate": candidate,
+            "rejections": rejections,
+            "safe_state": "NO_PACKAGE_DOWNLOADED_OR_INSTALLED",
+            "next_actions": [
+                format!("winbranch kb candidates --branch {branch_id} --project {project}"),
+                format!("winbranch branch resume {branch_id} --project {project}"),
+            ],
+        }))
+    }
+
+    fn kb_decision_context(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+    ) -> Result<(
+        String,
+        winbranch_state::NativeBranchRecord,
+        Value,
+        String,
+        Vec<Value>,
+    )> {
+        let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        let branch = self.native_branch_with_project_hint(project, &branch_id)?;
+        if branch.state != NativeBranchState::NeedsUserAction {
+            bail!(
+                "KB_DECISION_NOT_ALLOWED: branch {project}/{branch_id} lifecycle is {}, not NEEDS_USER_ACTION",
+                branch.state
+            );
+        }
+        if branch.kb_number.is_none() {
+            bail!("branch {project}/{branch_id} has no requested KB");
+        }
+        let kb_state = branch.kb_state.clone().ok_or_else(|| {
+            anyhow!("branch {project}/{branch_id} has no persisted KB candidate state")
+        })?;
+        let fingerprint = kb_state
+            .get("approval_fingerprint")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                anyhow!(
+                    "KB_APPROVAL_CONTEXT_MISSING: rerun branch resume to persist a candidate fingerprint"
+                )
+            })?
+            .to_owned();
+        let candidates = json_values(kb_state.get("candidates").unwrap_or(&Value::Null));
+        if candidates.is_empty() {
+            bail!("KB candidate set is empty; there is no catalog GUID to approve or reject");
+        }
+        Ok((branch_id, branch, kb_state, fingerprint, candidates))
     }
 
     pub fn create_branch(
@@ -848,6 +1103,24 @@ impl NativeOrchestrator {
         requested_kb: Option<&str>,
         requested_name: Option<&str>,
     ) -> Result<BranchCreateReport> {
+        self.create_branch_for_invocation(
+            project,
+            base_id,
+            requested_kb,
+            requested_name,
+            BranchInvocation::Create,
+        )
+    }
+
+    fn create_branch_for_invocation(
+        &self,
+        project: &str,
+        base_id: &str,
+        requested_kb: Option<&str>,
+        requested_name: Option<&str>,
+        invocation: BranchInvocation,
+    ) -> Result<BranchCreateReport> {
+        self.operation_checkpoint("branch_preflight")?;
         validate_identifier("project", project)?;
         validate_identifier("base", base_id)?;
         let kb = requested_kb.map(str::to_ascii_uppercase);
@@ -899,6 +1172,7 @@ impl NativeOrchestrator {
             "kb": kb,
         });
         let recipe_hash = content_hash(&recipe)?;
+        let was_registered = self.store.native_branch(project, &branch_id)?.is_some();
         let existing = self.store.ensure_native_branch(NewNativeBranch {
             project_id: project,
             branch_id: &branch_id,
@@ -921,6 +1195,13 @@ impl NativeOrchestrator {
             )?;
             bail!("DRIFTED: branch recipe differs; implicit recreation is forbidden");
         }
+        ensure_branch_invocation_allowed(
+            invocation,
+            was_registered,
+            existing.state,
+            project,
+            &branch_id,
+        )?;
 
         let result = self.create_branch_inner(
             project,
@@ -933,6 +1214,8 @@ impl NativeOrchestrator {
             &snapshot_uuid,
             &root_medium_uuid,
             &existing,
+            invocation,
+            was_registered,
         );
         if let Err(error) = &result {
             let _ = self.store.update_native_branch_state(
@@ -947,12 +1230,29 @@ impl NativeOrchestrator {
         result
     }
 
+    pub fn resume_branch(&self, project: &str, branch_id: &str) -> Result<BranchCreateReport> {
+        self.operation_checkpoint("branch_resume_preflight")?;
+        self.ensure_branch_materialization_verified(project, branch_id)?;
+        let branch = self
+            .store
+            .native_branch(project, branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} does not exist"))?;
+        self.create_branch_for_invocation(
+            project,
+            &branch.base_id,
+            branch.kb_number.as_deref(),
+            Some(branch_id),
+            BranchInvocation::Resume,
+        )
+    }
+
     pub fn stop_branch(
         &self,
         project: &str,
         requested_branch: Option<&str>,
         force: bool,
     ) -> Result<BranchStopReport> {
+        self.operation_checkpoint("branch_stop_preflight")?;
         let branch_id = self.resolve_branch_id(project, requested_branch)?;
         let branch = self.native_branch_with_project_hint(project, &branch_id)?;
         let vm_uuid = branch
@@ -986,6 +1286,7 @@ impl NativeOrchestrator {
                 allowed_groups: vec![
                     "/WinBranch/Branches".to_owned(),
                     "/WinBranch/Templates".to_owned(),
+                    "/WinBranch/Tests".to_owned(),
                 ],
                 ownership_key: "WinBranch/Ownership".to_owned(),
                 expected_ownership_value: format!(
@@ -1072,7 +1373,23 @@ impl NativeOrchestrator {
         project: &str,
         requested_branch: Option<&str>,
     ) -> Result<BranchStartReport> {
+        // Cancellation must be observed before opening a backend connection.
+        // The shared-backend helper checkpoints again so nested snapshot
+        // verification retains the same preflight boundary.
+        self.operation_checkpoint("branch_start_preflight")?;
+        let backend = (self.backend_factory)()?;
+        self.start_branch_with_backend(backend.as_ref(), project, requested_branch)
+    }
+
+    pub(crate) fn start_branch_with_backend(
+        &self,
+        backend: &dyn HypervisorBackend,
+        project: &str,
+        requested_branch: Option<&str>,
+    ) -> Result<BranchStartReport> {
+        self.operation_checkpoint("branch_start_preflight")?;
         let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        self.ensure_branch_materialization_verified(project, &branch_id)?;
         let branch = self.native_branch_with_project_hint(project, &branch_id)?;
         if branch.state == NativeBranchState::Drifted {
             bail!("DRIFTED: refusing to start branch {branch_id}");
@@ -1087,7 +1404,6 @@ impl NativeOrchestrator {
             .ok_or_else(|| anyhow!("branch base {project}/{} does not exist", branch.base_id))?;
         let base_spec: BaseSpec =
             serde_json::from_value(base.spec).context("stored base specification is invalid")?;
-        let backend = (self.backend_factory)()?;
         let initial_state = backend.machine_state(&vm_uuid)?;
         if initial_state.machine.name != branch.clone_name {
             bail!("DRIFTED: stored branch VM name differs from VirtualBox");
@@ -1095,14 +1411,21 @@ impl NativeOrchestrator {
         if initial_state.saved {
             bail!("branch VM is in Saved state; implicit discard is forbidden");
         }
+        let memory_policy = self.resolved_host_memory_policy(
+            u64::from(base_spec.vm.memory_mb),
+            base_spec.resources.min_host_free_after_start_mb,
+        );
         let (already_running, start_progress) = if initial_state.powered_off {
             self.ensure_branch_start_capacity(
-                backend.as_ref(),
+                backend,
                 project,
                 &branch_id,
                 base_spec.resources.max_running_branches,
             )?;
-            self.enforce_host_memory_policy(u64::from(base_spec.vm.memory_mb))?;
+            self.enforce_host_memory_policy(
+                u64::from(base_spec.vm.memory_mb),
+                base_spec.resources.min_host_free_after_start_mb,
+            )?;
             (false, Some(backend.start_machine(&vm_uuid)?))
         } else if initial_state.running {
             (true, None)
@@ -1110,7 +1433,7 @@ impl NativeOrchestrator {
             bail!("branch VM is neither PoweredOff nor Running");
         };
         let guest_additions = wait_for_guest_additions(
-            backend.as_ref(),
+            backend,
             &vm_uuid,
             Duration::from_secs(base_spec.timeouts.guest_control_seconds),
         )?;
@@ -1129,7 +1452,7 @@ impl NativeOrchestrator {
         };
         let agent_health = self
             .agent_service_call(
-                backend.as_ref(),
+                backend,
                 &authentication,
                 "health",
                 Value::Null,
@@ -1150,7 +1473,192 @@ impl NativeOrchestrator {
             machine_state,
             guest_additions,
             agent_health,
+            memory_policy,
         })
+    }
+
+    /// Reports the branch guest Windows identity without changing VM power
+    /// state. Running branches are queried through the LocalSystem agent;
+    /// stopped branches return the newest persisted identity with an explicit
+    /// stale-data warning.
+    pub fn branch_identity(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+    ) -> Result<BranchIdentityReport> {
+        let backend = (self.backend_factory)()?;
+        self.branch_identity_with_backend(backend.as_ref(), project, requested_branch)
+    }
+
+    pub(crate) fn branch_identity_with_backend(
+        &self,
+        backend: &dyn HypervisorBackend,
+        project: &str,
+        requested_branch: Option<&str>,
+    ) -> Result<BranchIdentityReport> {
+        self.operation_checkpoint("branch_identity_preflight")?;
+        let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        self.ensure_branch_materialization_verified(project, &branch_id)?;
+        let branch = self.native_branch_with_project_hint(project, &branch_id)?;
+        let vm_uuid = branch
+            .vm_uuid
+            .clone()
+            .ok_or_else(|| anyhow!("branch VM UUID is missing"))?;
+        let base = self
+            .store
+            .native_base(project, &branch.base_id)?
+            .ok_or_else(|| anyhow!("branch base {project}/{} does not exist", branch.base_id))?;
+        let machine_state = backend.machine_state(&vm_uuid)?;
+        if machine_state.machine.name != branch.clone_name {
+            bail!("DRIFTED: stored branch VM name differs from VirtualBox");
+        }
+
+        let (identity, live, source, warning) = if machine_state.running {
+            let base_spec: BaseSpec = serde_json::from_value(base.spec.clone())
+                .context("stored base specification is invalid")?;
+            wait_for_guest_additions(
+                backend,
+                &vm_uuid,
+                Duration::from_secs(base_spec.timeouts.guest_control_seconds),
+            )?;
+            let credential = self.ensure_credential(
+                &base_spec.windows.credential_id,
+                &base_spec.windows.username,
+            )?;
+            let password = self.credential_password(&base_spec.windows.credential_id)?;
+            let authentication = GuestAuthentication {
+                machine_id: &vm_uuid,
+                user: credential
+                    .username
+                    .as_deref()
+                    .unwrap_or(&base_spec.windows.username),
+                password: &password,
+            };
+            let identity = self
+                .agent_service_call(
+                    backend,
+                    &authentication,
+                    "identity",
+                    Value::Null,
+                    Duration::from_secs(120),
+                )?
+                .data;
+            drop(password);
+            self.store
+                .set_native_branch_agent_identity(project, &branch_id, &identity)?;
+            (identity, true, "live_agent".to_owned(), None)
+        } else {
+            let (identity, source) = if let Some(identity) = branch.agent_identity {
+                (identity, "stored_branch")
+            } else if let Some(identity) = base.os_identity {
+                (identity, "stored_sealed_base")
+            } else {
+                bail!(
+                    "branch {project}/{branch_id} is not Running and has no persisted Windows identity"
+                );
+            };
+            (
+                identity,
+                false,
+                source.to_owned(),
+                Some(
+                    "The branch guest is not Running. This is persisted identity metadata, not a live guest query. Start the branch and rerun `branch identity` for current values."
+                        .to_owned(),
+                ),
+            )
+        };
+        let windows = windows_identity_profile(&identity);
+        Ok(BranchIdentityReport {
+            project: project.to_owned(),
+            branch_id,
+            vm_uuid,
+            live,
+            source,
+            machine_state,
+            windows,
+            identity,
+            warning,
+        })
+    }
+
+    pub(crate) fn verify_detached_backup_guest(
+        &self,
+        backend: &dyn HypervisorBackend,
+        project: &str,
+        base_id: &str,
+        machine_id: &str,
+    ) -> Result<Value> {
+        self.operation_checkpoint("snapshot_backup_restore_drill_preflight")?;
+        let base = self
+            .store
+            .native_base(project, base_id)?
+            .ok_or_else(|| anyhow!("backup source base {project}/{base_id} does not exist"))?;
+        let base_spec: BaseSpec =
+            serde_json::from_value(base.spec).context("stored base specification is invalid")?;
+        let before = backend.machine_state(machine_id)?;
+        if !before.powered_off || before.saved {
+            bail!("BACKUP_NOT_COLD: restore drill requires PoweredOff/non-Saved backup VM");
+        }
+        let serial_before = backend.serial_port_state(machine_id)?;
+        let redirects_before = backend.nat_redirects(machine_id)?;
+        if serial_before.enabled || !redirects_before.is_empty() {
+            bail!("BACKUP_NOT_ISOLATED: UART or NAT redirect is enabled on backup VM");
+        }
+        self.ensure_branch_start_capacity(
+            backend,
+            project,
+            "__snapshot_backup_restore_drill__",
+            base_spec.resources.max_running_branches,
+        )?;
+        let memory_policy = self.enforce_host_memory_policy(
+            u64::from(base_spec.vm.memory_mb),
+            base_spec.resources.min_host_free_after_start_mb,
+        )?;
+        let start_progress = backend.start_machine(machine_id)?;
+        let guest_additions = wait_for_guest_additions(
+            backend,
+            machine_id,
+            Duration::from_secs(base_spec.timeouts.guest_control_seconds),
+        )?;
+        let credential = self.ensure_credential(
+            &base_spec.windows.credential_id,
+            &base_spec.windows.username,
+        )?;
+        let password = self.credential_password(&base_spec.windows.credential_id)?;
+        let authentication = GuestAuthentication {
+            machine_id,
+            user: credential
+                .username
+                .as_deref()
+                .unwrap_or(&base_spec.windows.username),
+            password: &password,
+        };
+        let identity = self
+            .agent_service_call(
+                backend,
+                &authentication,
+                "identity",
+                Value::Null,
+                Duration::from_secs(120),
+            )?
+            .data;
+        drop(password);
+        backend.request_guest_shutdown(machine_id)?;
+        let returned_state = wait_for_powered_off(backend, machine_id, Duration::from_secs(300))?;
+        if returned_state.saved {
+            bail!("backup restore drill returned to Saved state");
+        }
+        Ok(json!({
+            "machine_id":machine_id,
+            "start_progress":start_progress,
+            "guest_additions":guest_additions,
+            "identity":identity,
+            "windows":windows_identity_profile(&identity),
+            "serial_before":serial_before,
+            "nat_redirects_before":redirects_before,
+            "returned_state":returned_state,
+            "memory_policy":memory_policy,
+        }))
     }
 
     pub fn screenshot_branch(
@@ -1159,7 +1667,9 @@ impl NativeOrchestrator {
         requested_branch: Option<&str>,
         requested_output: Option<&Path>,
     ) -> Result<BranchScreenshotReport> {
+        self.operation_checkpoint("branch_screenshot_preflight")?;
         let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        self.ensure_branch_materialization_verified(project, &branch_id)?;
         let branch = self
             .store
             .native_branch(project, &branch_id)?
@@ -1176,55 +1686,68 @@ impl NativeOrchestrator {
         if !machine_state.running {
             bail!("branch screenshot requires a Running VM");
         }
+        let artifact_scope = self.artifact_write_scope(project, &branch_id)?;
         let captured_at = Utc::now();
-        let output = requested_output.map_or_else(
-            || {
-                self.workspace
-                    .join("artifacts")
-                    .join(&branch_id)
-                    .join("screenshots")
-                    .join(format!(
-                        "{}-primary.png",
-                        captured_at.format("%Y%m%dT%H%M%S%.3fZ")
-                    ))
-            },
-            |path| {
-                if path.is_absolute() {
-                    path.to_path_buf()
-                } else {
-                    self.workspace.join(path)
-                }
-            },
-        );
-        if !output
+        let requested_output = requested_output.map(|path| {
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                self.workspace.join(path)
+            }
+        });
+        let file_name = requested_output
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .and_then(|value| value.to_str())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("{}-primary.png", captured_at.format("%Y%m%dT%H%M%S%.3fZ")));
+        let artifact_output = artifact_scope.root.join("screenshots").join(&file_name);
+        let response_output = requested_output.as_ref().unwrap_or(&artifact_output);
+        if !response_output
             .extension()
             .and_then(|value| value.to_str())
             .is_some_and(|value| value.eq_ignore_ascii_case("png"))
         {
             bail!("branch screenshot output must use a .png extension");
         }
-        if output.exists() {
+        if response_output.exists() {
             bail!(
                 "refusing to overwrite existing screenshot {}",
-                output.display()
+                response_output.display()
             );
         }
-        let parent = output
-            .parent()
-            .ok_or_else(|| anyhow!("screenshot output has no parent directory"))?;
-        fs::create_dir_all(parent)?;
         let capture = backend.capture_primary_screen_png(&vm_uuid)?;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&output)
-            .with_context(|| format!("failed to create screenshot {}", output.display()))?;
-        file.write_all(&capture.png)?;
-        file.flush()?;
-        drop(file);
-        let size_bytes = fs::metadata(&output)?.len();
-        let sha256 = sha256_file(&output)?;
-        let path = fs::canonicalize(&output)?;
+        let write_new = |path: &Path| -> Result<()> {
+            let parent = path
+                .parent()
+                .ok_or_else(|| anyhow!("screenshot output has no parent directory"))?;
+            fs::create_dir_all(parent)?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .with_context(|| format!("failed to create screenshot {}", path.display()))?;
+            file.write_all(&capture.png)?;
+            file.flush()?;
+            Ok(())
+        };
+        write_new(&artifact_output)?;
+        if response_output != &artifact_output {
+            write_new(response_output)?;
+        }
+        let size_bytes = fs::metadata(&artifact_output)?.len();
+        let sha256 = sha256_file(&artifact_output)?;
+        self.record_scoped_artifact(
+            project,
+            &branch_id,
+            &branch,
+            &artifact_scope,
+            &format!("screenshots/{file_name}"),
+            &sha256,
+            size_bytes,
+        )?;
+        self.write_artifact_manifest(project, &branch_id, &branch, &artifact_scope)?;
+        let path = fs::canonicalize(response_output)?;
         Ok(BranchScreenshotReport {
             project: project.to_owned(),
             branch_id,
@@ -1250,7 +1773,9 @@ impl NativeOrchestrator {
         script: &Path,
         timeout: Duration,
     ) -> Result<BranchPowershellReport> {
+        self.operation_checkpoint("branch_powershell_preflight")?;
         let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        self.ensure_branch_materialization_verified(project, &branch_id)?;
         let branch = self
             .store
             .native_branch(project, &branch_id)?
@@ -1331,6 +1856,7 @@ impl NativeOrchestrator {
             backend.as_ref(),
             &authentication,
             &base_spec,
+            base.spec_source_path.as_deref(),
             Duration::from_secs(300),
         )?;
         self.ensure_current_agent_service(
@@ -1439,7 +1965,9 @@ impl NativeOrchestrator {
         create_directories: bool,
         overwrite: bool,
     ) -> Result<BranchFileTransferReport> {
+        self.operation_checkpoint("file_put_preflight")?;
         let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        self.ensure_branch_materialization_verified(project, &branch_id)?;
         let guest_relative_path = normalize_exchange_relative(guest_relative_path)?;
         let plan = build_host_source_plan(&self.workspace, host_source)?;
         let branch = self
@@ -1483,6 +2011,7 @@ impl NativeOrchestrator {
             backend.as_ref(),
             &authentication,
             &base_spec,
+            base.spec_source_path.as_deref(),
             Duration::from_secs(300),
         )?;
         self.ensure_current_agent_service(
@@ -1673,7 +2202,9 @@ impl NativeOrchestrator {
         create_directories: bool,
         overwrite: bool,
     ) -> Result<BranchFileTransferReport> {
+        self.operation_checkpoint("file_get_preflight")?;
         let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        self.ensure_branch_materialization_verified(project, &branch_id)?;
         let guest_relative_path = normalize_exchange_relative(guest_relative_path)?;
         let branch = self
             .store
@@ -1716,6 +2247,7 @@ impl NativeOrchestrator {
             backend.as_ref(),
             &authentication,
             &base_spec,
+            base.spec_source_path.as_deref(),
             Duration::from_secs(300),
         )?;
         self.ensure_current_agent_service(
@@ -1928,6 +2460,7 @@ impl NativeOrchestrator {
         branch_id: &str,
         confirm: bool,
     ) -> Result<DestroyReport> {
+        self.operation_checkpoint("branch_destroy_preflight")?;
         if !confirm {
             bail!("branch destroy requires --confirm");
         }
@@ -1941,6 +2474,21 @@ impl NativeOrchestrator {
             .vm_uuid
             .clone()
             .ok_or_else(|| anyhow!("branch VM UUID is missing"))?;
+        let instance = self
+            .store
+            .active_branch_instance(project, branch_id)?
+            .ok_or_else(|| {
+                anyhow!("branch {project}/{branch_id} has no active durable instance")
+            })?;
+        let destroy_audit = self
+            .store
+            .branch_destroy_audit(&instance.branch_instance_id)?;
+        if !destroy_audit.active_source_clone_edges.is_empty() {
+            bail!(
+                "SNAPSHOT_PROTECTED: branch destroy is blocked by active linked-clone dependencies {:?}",
+                destroy_audit.active_source_clone_edges
+            );
+        }
         if vm_uuid.eq_ignore_ascii_case("e0b26239-4e20-4e3d-bff0-e44798844d54") {
             bail!("refusing to delete the unrelated Kali VM");
         }
@@ -1981,58 +2529,6 @@ impl NativeOrchestrator {
         } else {
             0
         };
-        let owned_host_network = if let Some(network) =
-            self.store.host_network_resource(project, branch_id)?
-        {
-            let live = backend
-                .host_only_networks()?
-                .into_iter()
-                .find(|candidate| candidate.id == network.host_interface_id);
-            if let Some(live) = live {
-                if live.name != network.host_interface_name
-                    || live.network_name != network.host_network_name
-                    || live.host_ip != network.host_only_ip
-                    || live.network_mask != network.network_mask
-                {
-                    bail!(
-                        "DRIFTED: project-owned KDNET host-only interface differs from its SQLite ownership record"
-                    );
-                }
-                let dhcp_matches = live.dhcp_server_ip == network.dhcp_server_ip
-                    && live.lower_ip == network.dhcp_lower_ip
-                    && live.upper_ip == network.dhcp_upper_ip;
-                let dhcp_was_already_removed = !live.dhcp_enabled
-                    && live.dhcp_server_ip.is_empty()
-                    && live.lower_ip.is_empty()
-                    && live.upper_ip.is_empty();
-                if !dhcp_matches && !dhcp_was_already_removed {
-                    bail!(
-                        "DRIFTED: project-owned KDNET DHCP configuration differs from its SQLite ownership record"
-                    );
-                }
-                for machine in backend.list_machines()? {
-                    if machine.id == vm_uuid {
-                        continue;
-                    }
-                    for slot in 0..8 {
-                        let adapter = backend.network_adapter_state(&machine.id, slot)?;
-                        if adapter.enabled && adapter.host_only_network == live.name {
-                            bail!(
-                                "refusing to remove project host-only interface {:?}; unrelated VM {} NIC{} uses it",
-                                live.name,
-                                machine.id,
-                                slot + 1
-                            );
-                        }
-                    }
-                }
-                Some(live)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
         let delete_progress = if machine_registered {
             Some(backend.delete_owned_machine(&OwnedMachineDeleteSpec {
                 machine_id: vm_uuid.clone(),
@@ -2040,6 +2536,7 @@ impl NativeOrchestrator {
                 allowed_groups: vec![
                     "/WinBranch/Branches".to_owned(),
                     "/WinBranch/Templates".to_owned(),
+                    "/WinBranch/Tests".to_owned(),
                 ],
                 ownership_key: "WinBranch/Ownership".to_owned(),
                 expected_ownership_value: format!(
@@ -2050,30 +2547,12 @@ impl NativeOrchestrator {
         } else {
             None
         };
-        if owned_host_network.is_some() {
-            if validated_directory.exists() {
-                fs::remove_dir_all(&validated_directory)?;
-            }
-            self.store.delete_native_branch_record(project, branch_id)?;
-            return Ok(DestroyReport {
-                project: project.to_owned(),
-                resource_kind: "branch".to_owned(),
-                resource_id: branch_id.to_owned(),
-                vm_uuid,
-                reclaimed_bytes,
-                delete_progress,
-                host_network_delete_progress: None,
-                cleanup_complete: false,
-                next_step: Some(format!(
-                    "Run from an Administrator PowerShell only after this command exits: winbranch host-network cleanup --project {project} --branch {branch_id} --confirm"
-                )),
-                resource_directory: validated_directory,
-            });
-        }
         if validated_directory.exists() {
             fs::remove_dir_all(&validated_directory)?;
         }
-        self.store.delete_native_branch_record(project, branch_id)?;
+        let operation_id = self.active_operation_id()?;
+        self.store
+            .destroy_native_branch_record(project, branch_id, &operation_id)?;
         Ok(DestroyReport {
             project: project.to_owned(),
             resource_kind: "branch".to_owned(),
@@ -2081,127 +2560,12 @@ impl NativeOrchestrator {
             vm_uuid,
             reclaimed_bytes,
             delete_progress,
-            host_network_delete_progress: None,
             cleanup_complete: true,
             next_step: None,
             resource_directory: validated_directory,
-        })
-    }
-
-    pub fn cleanup_branch_host_network(
-        &self,
-        project: &str,
-        branch_id: &str,
-        confirm: bool,
-    ) -> Result<DestroyReport> {
-        if !confirm {
-            bail!("host-network cleanup requires --confirm");
-        }
-        validate_identifier("project", project)?;
-        validate_identifier("branch", branch_id)?;
-        let network = self
-            .store
-            .host_network_resource(project, branch_id)?
-            .ok_or_else(|| anyhow!("branch has no pending project-owned host-only network"))?;
-        let vm_uuid = network.vm_uuid.clone();
-        if vm_uuid.eq_ignore_ascii_case("e0b26239-4e20-4e3d-bff0-e44798844d54") {
-            bail!("refusing to clean resources associated with the unrelated Kali VM");
-        }
-        let backend = (self.backend_factory)()?;
-        if backend
-            .list_machines()?
-            .iter()
-            .any(|machine| machine.id == vm_uuid)
-        {
-            bail!(
-                "PRIVILEGE_ORDER_VIOLATION: branch VM is still registered; exit this Administrator terminal and run branch destroy from a normal non-administrator PowerShell first"
-            );
-        }
-        let live = backend
-            .host_only_networks()?
-            .into_iter()
-            .find(|candidate| candidate.id == network.host_interface_id);
-        let host_network_delete_progress = if let Some(live) = live {
-            if live.name != network.host_interface_name
-                || live.network_name != network.host_network_name
-                || live.host_ip != network.host_only_ip
-                || live.network_mask != network.network_mask
-            {
-                bail!(
-                    "DRIFTED: project-owned KDNET host-only interface differs from its SQLite ownership record"
-                );
-            }
-            let dhcp_matches = live.dhcp_server_ip == network.dhcp_server_ip
-                && live.lower_ip == network.dhcp_lower_ip
-                && live.upper_ip == network.dhcp_upper_ip;
-            let dhcp_was_already_removed = !live.dhcp_enabled
-                && live.dhcp_server_ip.is_empty()
-                && live.lower_ip.is_empty()
-                && live.upper_ip.is_empty();
-            if !dhcp_matches && !dhcp_was_already_removed {
-                bail!(
-                    "DRIFTED: project-owned KDNET DHCP configuration differs from its SQLite ownership record"
-                );
-            }
-            for machine in backend.list_machines()? {
-                for slot in 0..8 {
-                    let adapter = backend.network_adapter_state(&machine.id, slot)?;
-                    if adapter.enabled && adapter.host_only_network == live.name {
-                        bail!(
-                            "refusing to remove project host-only interface {:?}; VM {} NIC{} uses it",
-                            live.name,
-                            machine.id,
-                            slot + 1
-                        );
-                    }
-                }
-            }
-            Some(backend.remove_host_only_network(&live.id)?)
-        } else {
-            None
-        };
-        let resource_directory = self
-            .workspace
-            .join("state")
-            .join("vms")
-            .join(project)
-            .join("branches")
-            .join(branch_id);
-        let resource_root = self
-            .workspace
-            .join("state")
-            .join("vms")
-            .join(project)
-            .join("branches");
-        let validated_directory = validate_owned_resource_directory_allow_missing(
-            &resource_root,
-            &resource_directory,
-            branch_id,
-        )?;
-        let reclaimed_bytes = if validated_directory.exists() {
-            directory_size(&validated_directory)?
-        } else {
-            0
-        };
-        if validated_directory.exists() {
-            fs::remove_dir_all(&validated_directory)?;
-        }
-        self.store
-            .delete_host_network_resource(project, branch_id)?;
-        if self.store.native_branch(project, branch_id)?.is_some() {
-            self.store.delete_native_branch_record(project, branch_id)?;
-        }
-        Ok(DestroyReport {
-            project: project.to_owned(),
-            resource_kind: "branch+host-network".to_owned(),
-            resource_id: branch_id.to_owned(),
-            vm_uuid,
-            reclaimed_bytes,
-            delete_progress: None,
-            host_network_delete_progress,
-            cleanup_complete: true,
-            next_step: None,
-            resource_directory: validated_directory,
+            branch_instance_id: Some(instance.branch_instance_id),
+            preserved_snapshot_records: destroy_audit.managed_snapshot_count,
+            released_clone_edges: destroy_audit.active_target_clone_edges,
         })
     }
 
@@ -2212,10 +2576,12 @@ impl NativeOrchestrator {
         host_port: u16,
         guest_port: u16,
     ) -> Result<AgentTcpTransportReport> {
+        self.operation_checkpoint("agent_tcp_enable_preflight")?;
         if host_port < 1024 || guest_port < 49_152 {
             bail!("agent TCP requires an unprivileged host port and a dynamic guest port");
         }
         let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        self.ensure_branch_materialization_verified(project, &branch_id)?;
         let branch = self
             .store
             .native_branch(project, &branch_id)?
@@ -2255,6 +2621,7 @@ impl NativeOrchestrator {
             backend.as_ref(),
             &authentication,
             &base_spec,
+            base.spec_source_path.as_deref(),
             Duration::from_secs(300),
         )?;
         self.ensure_current_agent_service(
@@ -2371,7 +2738,10 @@ impl NativeOrchestrator {
             guest_port,
         };
         backend.configure_nat_redirect(&vm_uuid, &rule, true)?;
-        self.enforce_host_memory_policy(u64::from(base_spec.vm.memory_mb))?;
+        self.enforce_host_memory_policy(
+            u64::from(base_spec.vm.memory_mb),
+            base_spec.resources.min_host_free_after_start_mb,
+        )?;
         backend.start_machine(&vm_uuid)?;
         wait_for_guest_additions(
             backend.as_ref(),
@@ -2404,6 +2774,10 @@ impl NativeOrchestrator {
         )?;
         drop(password);
         drop(token);
+        let memory_policy = self.resolved_host_memory_policy(
+            u64::from(base_spec.vm.memory_mb),
+            base_spec.resources.min_host_free_after_start_mb,
+        );
         Ok(AgentTcpTransportReport {
             project: project.to_owned(),
             branch_id,
@@ -2420,6 +2794,7 @@ impl NativeOrchestrator {
             client_certificate_sha256: tls_material.client_certificate_sha256,
             agent_status: json!({"configuration": configured.data, "health": health.data}),
             warning: "The endpoint is bound to host loopback and protected by branch-owned mutual TLS plus a token. Do not rebind the NAT rule or guest firewall to a LAN address.",
+            memory_policy,
         })
     }
 
@@ -2460,6 +2835,7 @@ impl NativeOrchestrator {
         } else {
             json!({"reachable": false, "enabled": false})
         };
+        let memory_policy = self.memory_policy_for_branch(project, &branch)?;
         Ok(AgentTcpTransportReport {
             project: project.to_owned(),
             branch_id,
@@ -2476,6 +2852,7 @@ impl NativeOrchestrator {
             client_certificate_sha256: transport.client_certificate_sha256,
             agent_status,
             warning: "The endpoint is host-loopback only and mutual-TLS authenticated. The project-owned NAT/firewall rules and certificate fingerprints must continue to match SQLite state.",
+            memory_policy,
         })
     }
 
@@ -2484,7 +2861,9 @@ impl NativeOrchestrator {
         project: &str,
         requested_branch: Option<&str>,
     ) -> Result<AgentTcpTransportReport> {
+        self.operation_checkpoint("agent_tcp_disable_preflight")?;
         let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        self.ensure_branch_materialization_verified(project, &branch_id)?;
         let branch = self
             .store
             .native_branch(project, &branch_id)?
@@ -2572,7 +2951,10 @@ impl NativeOrchestrator {
             &transport.ca_certificate_sha256,
             &transport.client_certificate_sha256,
         )?;
-        self.enforce_host_memory_policy(u64::from(base_spec.vm.memory_mb))?;
+        self.enforce_host_memory_policy(
+            u64::from(base_spec.vm.memory_mb),
+            base_spec.resources.min_host_free_after_start_mb,
+        )?;
         backend.start_machine(&vm_uuid)?;
         wait_for_guest_additions(
             backend.as_ref(),
@@ -2581,6 +2963,10 @@ impl NativeOrchestrator {
         )?;
         drop(password);
         drop(token);
+        let memory_policy = self.resolved_host_memory_policy(
+            u64::from(base_spec.vm.memory_mb),
+            base_spec.resources.min_host_free_after_start_mb,
+        );
         Ok(AgentTcpTransportReport {
             project: project.to_owned(),
             branch_id,
@@ -2597,6 +2983,7 @@ impl NativeOrchestrator {
             client_certificate_sha256: transport.client_certificate_sha256,
             agent_status: disabled.data,
             warning: "The project-owned guest firewall, guest TLS server keys, and VirtualBox NAT rule were removed through a normal shutdown. Host mTLS material and the SQLite plaintext token remain for idempotent re-enable.",
+            memory_policy,
         })
     }
 
@@ -2669,6 +3056,7 @@ impl NativeOrchestrator {
         requested_branch: Option<&str>,
         request_id: &str,
     ) -> Result<AgentTcpControlReport> {
+        self.operation_checkpoint("agent_tcp_cancel_preflight")?;
         validate_tcp_request_id(request_id)?;
         self.agent_tcp_control(
             project,
@@ -2732,6 +3120,7 @@ impl NativeOrchestrator {
         base_id: &str,
         confirm: bool,
     ) -> Result<DestroyReport> {
+        self.operation_checkpoint("base_destroy_preflight")?;
         if !confirm {
             bail!("base destroy requires --confirm");
         }
@@ -2786,10 +3175,12 @@ impl NativeOrchestrator {
             vm_uuid,
             reclaimed_bytes,
             delete_progress: Some(delete_progress),
-            host_network_delete_progress: None,
             cleanup_complete: true,
             next_step: None,
             resource_directory: validated_directory,
+            branch_instance_id: None,
+            preserved_snapshot_records: 0,
+            released_clone_edges: Vec::new(),
         })
     }
 
@@ -2806,6 +3197,8 @@ impl NativeOrchestrator {
         snapshot_uuid: &str,
         root_medium_uuid: &str,
         existing: &winbranch_state::NativeBranchRecord,
+        invocation: BranchInvocation,
+        was_registered: bool,
     ) -> Result<BranchCreateReport> {
         let backend = (self.backend_factory)()?;
         let source_state = backend.machine_state(vm_uuid)?;
@@ -2837,6 +3230,7 @@ impl NativeOrchestrator {
                 (machine, None, true)
             }
             None => {
+                self.operation_checkpoint("branch_clone_start")?;
                 self.store.update_native_branch_state(
                     project,
                     branch_id,
@@ -2880,6 +3274,7 @@ impl NativeOrchestrator {
                     &created.differencing_medium_id,
                     &created.clone_mac_address,
                 )?;
+                self.operation_checkpoint("branch_clone_created")?;
                 (created.machine.clone(), Some(created), false)
             }
         };
@@ -2895,7 +3290,10 @@ impl NativeOrchestrator {
                 branch_id,
                 base_spec.resources.max_running_branches,
             )?;
-            self.enforce_host_memory_policy(u64::from(base_spec.vm.memory_mb))?;
+            self.enforce_host_memory_policy(
+                u64::from(base_spec.vm.memory_mb),
+                base_spec.resources.min_host_free_after_start_mb,
+            )?;
             self.store.update_native_branch_state(
                 project,
                 branch_id,
@@ -2904,6 +3302,7 @@ impl NativeOrchestrator {
                 None,
                 true,
             )?;
+            self.operation_checkpoint("branch_boot_start")?;
             backend.start_machine(&clone.id)?;
         } else if !state.running {
             bail!("branch clone is neither PoweredOff nor Running");
@@ -2921,6 +3320,7 @@ impl NativeOrchestrator {
             None,
             true,
         )?;
+        self.operation_checkpoint("branch_guest_control_ready")?;
         let credential = self.ensure_credential(
             &base_spec.windows.credential_id,
             &base_spec.windows.username,
@@ -2938,6 +3338,7 @@ impl NativeOrchestrator {
             backend.as_ref(),
             &authentication,
             base_spec,
+            base.spec_source_path.as_deref(),
             Duration::from_secs(300),
         )?;
         let mut identity = self.agent_call_once(
@@ -2995,6 +3396,7 @@ impl NativeOrchestrator {
             None,
             true,
         )?;
+        self.operation_checkpoint("branch_agent_ready")?;
         let persistence_already_verified = existing
             .kb_state
             .as_ref()
@@ -3161,6 +3563,7 @@ impl NativeOrchestrator {
                 None,
                 true,
             )?;
+            self.operation_checkpoint("kb_existing_state_check")?;
             let before_verify = self.agent_service_call(
                 backend.as_ref(),
                 &authentication,
@@ -3178,6 +3581,7 @@ impl NativeOrchestrator {
                 });
                 final_step = "installed_kb_reused_and_verified";
             } else {
+                self.operation_checkpoint("kb_candidate_search")?;
                 let search = self.agent_service_call(
                     backend.as_ref(),
                     &authentication,
@@ -3204,8 +3608,69 @@ impl NativeOrchestrator {
                 if let Some(health) = prerequisite_health {
                     agent_health = health;
                 }
-                match select_kb_candidate(kb, &identity.data, &search_candidates, false) {
-                    KbCandidateSelection::NeedsUserAction { reason, candidates } => {
+                identity = self.agent_service_call(
+                    backend.as_ref(),
+                    &authentication,
+                    "identity",
+                    Value::Null,
+                    Duration::from_secs(300),
+                )?;
+                self.operation_checkpoint("kb_prerequisite_completed")?;
+                let approval_fingerprint =
+                    kb_approval_fingerprint(kb, recipe_hash, &identity.data, &search_candidates)?;
+                let previous_kb_state = existing.kb_state.as_ref().unwrap_or(&Value::Null);
+                let previous_decision = valid_kb_decision(previous_kb_state, &approval_fingerprint)
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let user_selected = previous_decision
+                    .get("selected_guid")
+                    .and_then(Value::as_str)
+                    .map(|guid| {
+                        find_kb_candidate(&search_candidates, guid).ok_or_else(|| {
+                            anyhow!(
+                                "KB_APPROVAL_INVALID: selected GUID {guid:?} is absent from the freshly verified catalog candidate set"
+                            )
+                        })
+                    })
+                    .transpose()?;
+                let rejections = valid_kb_rejections(previous_kb_state, &approval_fingerprint);
+                let rejected_guids = rejections
+                    .iter()
+                    .filter_map(|rejection| rejection.get("guid").and_then(Value::as_str))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                let candidates_after_rejection = search_candidates
+                    .iter()
+                    .filter(|candidate| {
+                        kb_candidate_guid(candidate).is_none_or(|guid| {
+                            !rejected_guids
+                                .iter()
+                                .any(|rejected| rejected.eq_ignore_ascii_case(guid))
+                        })
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let selection_source = if user_selected.is_some() {
+                    "user_approval"
+                } else if rejections.is_empty() {
+                    "deterministic_filter"
+                } else {
+                    "deterministic_after_user_rejection"
+                };
+                let candidate_selection = user_selected.map_or_else(
+                    || select_kb_candidate(kb, &identity.data, &candidates_after_rejection, false),
+                    KbCandidateSelection::Selected,
+                );
+                match candidate_selection {
+                    KbCandidateSelection::NeedsUserAction {
+                        reason,
+                        candidates: _,
+                        mut diagnostics,
+                    } => {
+                        diagnostics["approval_fingerprint"] = json!(approval_fingerprint);
+                        diagnostics["rejections"] = json!(rejections);
+                        diagnostics["original_catalog_candidate_count"] =
+                            json!(search_candidates.len());
                         final_state = NativeBranchState::NeedsUserAction;
                         final_step = "kb_candidate_selection_needs_user_action";
                         final_kb_state = json!({
@@ -3214,7 +3679,10 @@ impl NativeOrchestrator {
                             "reason": reason,
                             "module_version": MSCATALOGLTS_VERSION,
                             "prerequisite": prerequisite_state,
-                            "candidates": candidates,
+                            "approval_fingerprint": approval_fingerprint,
+                            "candidates": search_candidates,
+                            "diagnostics": diagnostics,
+                            "decision": previous_decision,
                             "reboot_persistence_verified": true,
                         });
                     }
@@ -3229,6 +3697,9 @@ impl NativeOrchestrator {
                             "status": "SELECTED",
                             "module_version": MSCATALOGLTS_VERSION,
                             "prerequisite": prerequisite_state,
+                            "approval_fingerprint": approval_fingerprint,
+                            "decision": previous_decision,
+                            "selection_source": selection_source,
                             "candidate": candidate,
                             "reboot_persistence_verified": true,
                         });
@@ -3237,6 +3708,7 @@ impl NativeOrchestrator {
                             branch_id,
                             &final_kb_state,
                         )?;
+                        self.operation_checkpoint("kb_download_start")?;
                         let guest_destination =
                             format!(r"C:\ProgramData\WinBranch\updates\{branch_id}\{kb}");
                         let expected_size_bytes = candidate_size_bytes(&candidate)?;
@@ -3253,6 +3725,7 @@ impl NativeOrchestrator {
                             }),
                             Duration::from_secs(7200),
                         )?;
+                        self.operation_checkpoint("kb_download_completed")?;
                         let files = json_values(download.data.get("files").unwrap_or(&Value::Null));
                         if files.len() != 1 {
                             final_state = NativeBranchState::NeedsUserAction;
@@ -3285,6 +3758,7 @@ impl NativeOrchestrator {
                             {
                                 bail!("downloaded MSU SHA-256 is malformed");
                             }
+                            self.operation_checkpoint("kb_install_start")?;
                             let install = self.agent_service_call(
                                 backend.as_ref(),
                                 &authentication,
@@ -3292,6 +3766,7 @@ impl NativeOrchestrator {
                                 json!({"package_path": package_path}),
                                 Duration::from_secs(7200),
                             )?;
+                            self.operation_checkpoint("kb_install_completed")?;
                             final_kb_state = json!({
                                 "requested_kb": kb,
                                 "status": "INSTALLED_PENDING_VERIFICATION",
@@ -3318,6 +3793,7 @@ impl NativeOrchestrator {
                                     None,
                                     true,
                                 )?;
+                                self.operation_checkpoint("kb_reboot_start")?;
                                 let service_timestamp_before = additions.vbox_service_timestamp_ms;
                                 let reboot = self.agent_service_call(
                                     backend.as_ref(),
@@ -3335,6 +3811,7 @@ impl NativeOrchestrator {
                                     service_timestamp_before,
                                     Duration::from_secs(base_spec.timeouts.guest_control_seconds),
                                 )?;
+                                self.operation_checkpoint("kb_reboot_completed")?;
                                 agent_health = validate_agent_binary_hash(
                                     self.agent_service_call(
                                         backend.as_ref(),
@@ -3362,6 +3839,7 @@ impl NativeOrchestrator {
                                 None,
                                 true,
                             )?;
+                            self.operation_checkpoint("kb_verification_start")?;
                             let verification = self.agent_service_call(
                                 backend.as_ref(),
                                 &authentication,
@@ -3414,11 +3892,22 @@ impl NativeOrchestrator {
             None,
             true,
         )?;
+        self.operation_checkpoint("branch_complete")?;
         self.store.set_cursor(project, branch_id)?;
         let machine_state = backend.machine_state(&clone.id)?;
+        let recovery_command = format!("winbranch branch resume {branch_id} --project {project}");
         Ok(BranchCreateReport {
             project: project.to_owned(),
             branch_id: branch_id.to_owned(),
+            invocation: invocation.command().to_owned(),
+            execution_mode: invocation.execution_mode(was_registered).to_owned(),
+            compatibility_warning: (invocation == BranchInvocation::Create && was_registered)
+                .then(|| {
+                    format!(
+                        "branch create verified an existing READY branch through the compatibility path; use `{recovery_command}` after interruption or a user-action gate"
+                    )
+                }),
+            recovery_command,
             requested_kb: kb.map(str::to_owned),
             state: final_state,
             clone: clone_result,
@@ -3429,6 +3918,10 @@ impl NativeOrchestrator {
             agent_identity: identity.data,
             kb_pending: final_state != NativeBranchState::Ready,
             kb_state: final_kb_state,
+            memory_policy: self.resolved_host_memory_policy(
+                u64::from(base_spec.vm.memory_mb),
+                base_spec.resources.min_host_free_after_start_mb,
+            ),
         })
     }
 
@@ -3477,8 +3970,12 @@ impl NativeOrchestrator {
         let candidates = json_values(search.data.get("candidates").unwrap_or(&Value::Null));
         let candidate = match select_kb_candidate(prerequisite_kb, identity, &candidates, true) {
             KbCandidateSelection::Selected(candidate) => candidate,
-            KbCandidateSelection::NeedsUserAction { reason, candidates } => bail!(
-                "NEEDS_USER_ACTION: prerequisite {prerequisite_kb} selection failed: {reason}; candidates={candidates:?}"
+            KbCandidateSelection::NeedsUserAction {
+                reason,
+                candidates,
+                diagnostics,
+            } => bail!(
+                "NEEDS_USER_ACTION: prerequisite {prerequisite_kb} selection failed: {reason}; candidates={candidates:?}; diagnostics={diagnostics}"
             ),
         };
         let guid = candidate
@@ -3621,7 +4118,9 @@ impl NativeOrchestrator {
         project: &str,
         requested_branch: Option<&str>,
     ) -> Result<DriverInventoryReport> {
+        self.operation_checkpoint("driver_inventory_preflight")?;
         let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        self.ensure_branch_materialization_verified(project, &branch_id)?;
         let branch = self
             .store
             .native_branch(project, &branch_id)?
@@ -3661,6 +4160,7 @@ impl NativeOrchestrator {
             backend.as_ref(),
             &authentication,
             &base_spec,
+            base.spec_source_path.as_deref(),
             Duration::from_secs(300),
         )?;
         self.ensure_current_agent_service(
@@ -3670,14 +4170,6 @@ impl NativeOrchestrator {
             &base_spec.guest_agent.service_name,
             &one_shot_agent,
             &expected_agent_hash,
-        )?;
-        self.store.update_native_branch_state(
-            project,
-            &branch_id,
-            NativeBranchState::Collecting,
-            Some("collecting_structured_driver_inventory"),
-            None,
-            true,
         )?;
         let response = self.agent_service_call(
             backend.as_ref(),
@@ -3692,41 +4184,33 @@ impl NativeOrchestrator {
             .get("system_drivers")
             .and_then(Value::as_array)
             .map_or_else(|| usize::from(!response.data.is_null()), Vec::len);
-        let artifact_root = self.workspace.join("artifacts").join(&branch_id);
+        let artifact_scope = self.artifact_write_scope(project, &branch_id)?;
+        let artifact_root = &artifact_scope.root;
         let inventory_path = artifact_root.join("drivers").join("inventory.json");
-        if let Some(parent) = inventory_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(
+        let artifact_write_id = format!("driver-inventory-{}", uuid::Uuid::new_v4().simple());
+        write_json_artifact_atomic(
             &inventory_path,
-            serde_json::to_vec_pretty(&json!({
+            &json!({
                 "generated_at": Utc::now(),
                 "source_branch_uuid": vm_uuid,
                 "recipe_hash": branch.recipe_hash,
                 "kb_state": branch.kb_state,
                 "drivers": response.data,
-            }))?,
+            }),
+            &artifact_write_id,
         )?;
         let sha256 = sha256_file(&inventory_path)?;
         let size_bytes = fs::metadata(&inventory_path)?.len();
-        self.store.upsert_artifact(winbranch_state::NewArtifact {
-            project_id: project,
-            branch_id: &branch_id,
-            relative_path: "drivers/inventory.json",
-            sha256: &sha256,
-            size_bytes,
-            source_branch_uuid: &vm_uuid,
-            recipe_hash: &branch.recipe_hash,
-        })?;
-        self.write_artifact_manifest(project, &branch_id, &branch)?;
-        self.store.update_native_branch_state(
+        self.record_scoped_artifact(
             project,
             &branch_id,
-            branch.state,
-            Some("structured_driver_inventory_hash_verified"),
-            None,
-            true,
+            &branch,
+            &artifact_scope,
+            "drivers/inventory.json",
+            &sha256,
+            size_bytes,
         )?;
+        self.write_artifact_manifest(project, &branch_id, &branch, &artifact_scope)?;
         Ok(DriverInventoryReport {
             project: project.to_owned(),
             branch_id,
@@ -3744,8 +4228,10 @@ impl NativeOrchestrator {
         requested_branch: Option<&str>,
         service_name: &str,
     ) -> Result<DriverCollectReport> {
+        self.operation_checkpoint("driver_collect_preflight")?;
         validate_identifier("driver service", service_name)?;
         let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        self.ensure_branch_materialization_verified(project, &branch_id)?;
         let branch = self
             .store
             .native_branch(project, &branch_id)?
@@ -3768,14 +4254,6 @@ impl NativeOrchestrator {
             &branch_id,
             base_spec.resources.max_running_branches,
         )?;
-        self.store.update_native_branch_state(
-            project,
-            &branch_id,
-            NativeBranchState::Collecting,
-            Some("collecting_active_driver_binary"),
-            None,
-            true,
-        )?;
         let credential = self.ensure_credential(
             &base_spec.windows.credential_id,
             &base_spec.windows.username,
@@ -3793,6 +4271,7 @@ impl NativeOrchestrator {
             backend.as_ref(),
             &authentication,
             &base_spec,
+            base.spec_source_path.as_deref(),
             Duration::from_secs(300),
         )?;
         self.ensure_current_agent_service(
@@ -3845,22 +4324,20 @@ impl NativeOrchestrator {
             .and_then(|value| value.to_str())
             .filter(|value| !value.is_empty())
             .ok_or_else(|| anyhow!("driver collection returned an invalid file name"))?;
-        let artifact_root = self.workspace.join("artifacts").join(&branch_id);
+        let artifact_scope = self.artifact_write_scope(project, &branch_id)?;
+        let artifact_root = &artifact_scope.root;
         let driver_root = artifact_root.join("drivers").join(service_name);
         fs::create_dir_all(&driver_root)?;
         let artifact_path = driver_root.join(file_name);
-        copy_from_guest(
+        let (sha256, size_bytes) = copy_verified_guest_artifact_atomic(
             backend.as_ref(),
             &authentication,
             guest_file,
-            &host_path_for_vbox(&artifact_path),
+            &artifact_path,
+            expected_sha256,
+            &request_id,
             Duration::from_secs(300),
         )?;
-        let sha256 = sha256_file(&artifact_path)?;
-        if !sha256.eq_ignore_ascii_case(expected_sha256) {
-            bail!("active driver hash mismatch: guest {expected_sha256}, host {sha256}");
-        }
-        let size_bytes = fs::metadata(&artifact_path)?.len();
         let package_root = driver_root.join("package");
         let exported_files = json_values(exported.data.get("files").unwrap_or(&Value::Null));
         if exported_files.is_empty() {
@@ -3882,42 +4359,35 @@ impl NativeOrchestrator {
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow!("driver export file omitted sha256"))?;
             let host_path = package_root.join(&safe_relative);
-            if let Some(parent) = host_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            copy_from_guest(
+            let (actual, package_size_bytes) = copy_verified_guest_artifact_atomic(
                 backend.as_ref(),
                 &authentication,
                 guest_path,
-                &host_path_for_vbox(&host_path),
+                &host_path,
+                expected,
+                &request_id,
                 Duration::from_secs(300),
             )?;
-            let actual = sha256_file(&host_path)?;
-            if !actual.eq_ignore_ascii_case(expected) {
-                bail!(
-                    "exported driver hash mismatch for {relative}: guest {expected}, host {actual}"
-                );
-            }
             let manifest_relative = format!(
                 "drivers/{service_name}/package/{}",
                 path_to_forward_slashes(&safe_relative)
             );
-            self.store.upsert_artifact(winbranch_state::NewArtifact {
-                project_id: project,
-                branch_id: &branch_id,
-                relative_path: &manifest_relative,
-                sha256: &actual,
-                size_bytes: fs::metadata(&host_path)?.len(),
-                source_branch_uuid: &vm_uuid,
-                recipe_hash: &branch.recipe_hash,
-            })?;
+            self.record_scoped_artifact(
+                project,
+                &branch_id,
+                &branch,
+                &artifact_scope,
+                &manifest_relative,
+                &actual,
+                package_size_bytes,
+            )?;
             package_files.push(host_path);
         }
         drop(password);
         let metadata_path = driver_root.join("metadata.json");
-        fs::write(
+        write_json_artifact_atomic(
             &metadata_path,
-            serde_json::to_vec_pretty(&json!({
+            &json!({
                 "generated_at": Utc::now(),
                 "source_branch_uuid": vm_uuid,
                 "recipe_hash": branch.recipe_hash,
@@ -3932,38 +4402,32 @@ impl NativeOrchestrator {
                 "inventory": selected_driver,
                 "active_guest": response.data,
                 "driver_store_export": exported.data,
-            }))?,
+            }),
+            &request_id,
         )?;
         let relative_binary = format!("drivers/{service_name}/{file_name}");
-        self.store.upsert_artifact(winbranch_state::NewArtifact {
-            project_id: project,
-            branch_id: &branch_id,
-            relative_path: &relative_binary,
-            sha256: &sha256,
-            size_bytes,
-            source_branch_uuid: &vm_uuid,
-            recipe_hash: &branch.recipe_hash,
-        })?;
-        let metadata_sha256 = sha256_file(&metadata_path)?;
-        let relative_metadata = format!("drivers/{service_name}/metadata.json");
-        self.store.upsert_artifact(winbranch_state::NewArtifact {
-            project_id: project,
-            branch_id: &branch_id,
-            relative_path: &relative_metadata,
-            sha256: &metadata_sha256,
-            size_bytes: fs::metadata(&metadata_path)?.len(),
-            source_branch_uuid: &vm_uuid,
-            recipe_hash: &branch.recipe_hash,
-        })?;
-        let manifest_path = self.write_artifact_manifest(project, &branch_id, &branch)?;
-        self.store.update_native_branch_state(
+        self.record_scoped_artifact(
             project,
             &branch_id,
-            branch.state,
-            Some("driver_store_and_active_binary_hash_verified"),
-            None,
-            true,
+            &branch,
+            &artifact_scope,
+            &relative_binary,
+            &sha256,
+            size_bytes,
         )?;
+        let metadata_sha256 = sha256_file(&metadata_path)?;
+        let relative_metadata = format!("drivers/{service_name}/metadata.json");
+        self.record_scoped_artifact(
+            project,
+            &branch_id,
+            &branch,
+            &artifact_scope,
+            &relative_metadata,
+            &metadata_sha256,
+            fs::metadata(&metadata_path)?.len(),
+        )?;
+        let manifest_path =
+            self.write_artifact_manifest(project, &branch_id, &branch, &artifact_scope)?;
         Ok(DriverCollectReport {
             project: project.to_owned(),
             branch_id,
@@ -3985,7 +4449,9 @@ impl NativeOrchestrator {
         project: &str,
         requested_branch: Option<&str>,
     ) -> Result<ArtifactCollectReport> {
+        self.operation_checkpoint("artifact_collect_preflight")?;
         let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        self.ensure_branch_materialization_verified(project, &branch_id)?;
         let branch = self
             .store
             .native_branch(project, &branch_id)?
@@ -4025,6 +4491,7 @@ impl NativeOrchestrator {
             backend.as_ref(),
             &authentication,
             &base_spec,
+            base.spec_source_path.as_deref(),
             Duration::from_secs(300),
         )?;
         self.ensure_current_agent_service(
@@ -4034,14 +4501,6 @@ impl NativeOrchestrator {
             &base_spec.guest_agent.service_name,
             &one_shot_agent,
             &expected_agent_hash,
-        )?;
-        self.store.update_native_branch_state(
-            project,
-            &branch_id,
-            NativeBranchState::Collecting,
-            Some("staging_system_artifacts"),
-            None,
-            true,
         )?;
         let request_id = format!("collect-{}", uuid::Uuid::new_v4().simple());
         let guest_directory = format!(r"C:\ProgramData\WinBranch\artifacts\{request_id}");
@@ -4063,7 +4522,8 @@ impl NativeOrchestrator {
         if staged_files.is_empty() {
             bail!("system artifact staging returned no files");
         }
-        let artifact_root = self.workspace.join("artifacts").join(&branch_id);
+        let artifact_scope = self.artifact_write_scope(project, &branch_id)?;
+        let artifact_root = &artifact_scope.root;
         let mut files = Vec::with_capacity(staged_files.len() + 1);
         for file in &staged_files {
             let relative = file
@@ -4084,80 +4544,52 @@ impl NativeOrchestrator {
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow!("staged artifact omitted sha256"))?;
             let host_path = artifact_root.join(&safe_relative);
-            if let Some(parent) = host_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            if host_path.is_file() {
-                fs::OpenOptions::new()
-                    .write(true)
-                    .truncate(true)
-                    .open(&host_path)
-                    .with_context(|| {
-                        format!(
-                            "failed to truncate stale project artifact {}",
-                            host_path.display()
-                        )
-                    })?;
-            }
-            copy_from_guest(
+            let (actual, size_bytes) = copy_verified_guest_artifact_atomic(
                 backend.as_ref(),
                 &authentication,
                 guest_path,
-                &host_path_for_vbox(&host_path),
+                &host_path,
+                expected,
+                &request_id,
                 Duration::from_secs(300),
             )?;
-            let actual = sha256_file(&host_path)?;
-            if !actual.eq_ignore_ascii_case(expected) {
-                bail!(
-                    "system artifact hash mismatch for {relative}: guest {expected}, host {actual}"
-                );
-            }
-            self.store.upsert_artifact(winbranch_state::NewArtifact {
-                project_id: project,
-                branch_id: &branch_id,
-                relative_path: &manifest_relative,
-                sha256: &actual,
-                size_bytes: fs::metadata(&host_path)?.len(),
-                source_branch_uuid: &vm_uuid,
-                recipe_hash: &branch.recipe_hash,
-            })?;
+            self.record_scoped_artifact(
+                project,
+                &branch_id,
+                &branch,
+                &artifact_scope,
+                &manifest_relative,
+                &actual,
+                size_bytes,
+            )?;
             files.push(host_path);
         }
         drop(password);
         let inventory_path = artifact_root.join("drivers").join("inventory.json");
-        if let Some(parent) = inventory_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(
+        write_json_artifact_atomic(
             &inventory_path,
-            serde_json::to_vec_pretty(&json!({
+            &json!({
                 "generated_at": Utc::now(),
                 "source_branch_uuid": vm_uuid,
                 "recipe_hash": branch.recipe_hash,
                 "kb_state": branch.kb_state,
                 "drivers": inventory.data,
-            }))?,
+            }),
+            &request_id,
         )?;
         let inventory_sha256 = sha256_file(&inventory_path)?;
-        self.store.upsert_artifact(winbranch_state::NewArtifact {
-            project_id: project,
-            branch_id: &branch_id,
-            relative_path: "drivers/inventory.json",
-            sha256: &inventory_sha256,
-            size_bytes: fs::metadata(&inventory_path)?.len(),
-            source_branch_uuid: &vm_uuid,
-            recipe_hash: &branch.recipe_hash,
-        })?;
-        files.push(inventory_path);
-        let manifest_path = self.write_artifact_manifest(project, &branch_id, &branch)?;
-        self.store.update_native_branch_state(
+        self.record_scoped_artifact(
             project,
             &branch_id,
-            state_after_collection(branch.state),
-            Some("system_artifact_hashes_verified"),
-            None,
-            true,
+            &branch,
+            &artifact_scope,
+            "drivers/inventory.json",
+            &inventory_sha256,
+            fs::metadata(&inventory_path)?.len(),
         )?;
+        files.push(inventory_path);
+        let manifest_path =
+            self.write_artifact_manifest(project, &branch_id, &branch, &artifact_scope)?;
         Ok(ArtifactCollectReport {
             project: project.to_owned(),
             branch_id,
@@ -4165,481 +4597,6 @@ impl NativeOrchestrator {
             collected_files: files.len(),
             files,
             manifest_path,
-        })
-    }
-
-    pub fn provision_branch_host_network(
-        &self,
-        project: &str,
-        branch_id: &str,
-    ) -> Result<HostNetworkProvisionReport> {
-        validate_identifier("project", project)?;
-        validate_identifier("branch", branch_id)?;
-        let branch = self
-            .store
-            .native_branch(project, branch_id)?
-            .ok_or_else(|| anyhow!("branch {project}/{branch_id} is not registered"))?;
-        if branch.state != NativeBranchState::Ready {
-            bail!(
-                "host-only network provisioning is allowed only after branch KB verification reaches READY; current state is {}",
-                branch.state
-            );
-        }
-        let vm_uuid = branch
-            .vm_uuid
-            .ok_or_else(|| anyhow!("branch {project}/{branch_id} has no VM UUID"))?;
-        let backend = (self.backend_factory)()?;
-        let existing_networks = backend.host_only_networks()?;
-        let existing_resource = self.store.host_network_resource(project, branch_id)?;
-        let reused = existing_resource.is_some();
-        let spec = if let Some(resource) = existing_resource.as_ref() {
-            HostOnlyNetworkSpec {
-                name: format!("winbranch-kdnet-{project}-{branch_id}"),
-                expected_interface_id: Some(resource.host_interface_id.clone()),
-                host_ip: resource.host_only_ip.clone(),
-                dhcp_server_ip: resource.dhcp_server_ip.clone(),
-                network_mask: resource.network_mask.clone(),
-                lower_ip: resource.dhcp_lower_ip.clone(),
-                upper_ip: resource.dhcp_upper_ip.clone(),
-            }
-        } else {
-            allocate_kdnet_host_only_spec(project, branch_id, &existing_networks)?
-        };
-        let network = backend.ensure_host_only_network(&spec)?;
-        let ownership = self
-            .store
-            .save_host_network_resource(NewHostNetworkResource {
-                project_id: project,
-                branch_id,
-                vm_uuid: &vm_uuid,
-                status: "PROVISIONED",
-                host_interface_id: &network.id,
-                host_interface_name: &network.name,
-                host_network_name: &network.network_name,
-                host_only_ip: &network.host_ip,
-                network_mask: &network.network_mask,
-                dhcp_server_ip: &network.dhcp_server_ip,
-                dhcp_lower_ip: &network.lower_ip,
-                dhcp_upper_ip: &network.upper_ip,
-            })?;
-        Ok(HostNetworkProvisionReport {
-            project: project.to_owned(),
-            branch_id: branch_id.to_owned(),
-            vm_uuid,
-            reused,
-            network,
-            ownership,
-            next_step: format!(
-                "Exit the Administrator terminal, stop the branch from a normal PowerShell, then run: winbranch debug kdnet prepare --project {project} --branch {branch_id} --debugger-ip <IP> --debugger-port 50000 --target-port 50001"
-            ),
-        })
-    }
-
-    pub fn prepare_kdnet_relay(
-        &self,
-        project: &str,
-        requested_branch: Option<&str>,
-        debugger_ip: &str,
-        debugger_port: u16,
-        target_port: u16,
-        script_options: KdnetGuestScriptOptions,
-    ) -> Result<KdnetPrepareReport> {
-        if !(49_152..=65_535).contains(&debugger_port) || !(49_152..=65_535).contains(&target_port)
-        {
-            bail!("KDNET ports must be in 49152..=65535 (Microsoft recommends 50000..=50039)");
-        }
-        let debugger_ip: Ipv4Addr = debugger_ip
-            .parse()
-            .context("debugger IP must be an explicit IPv4 address")?;
-        if debugger_ip.is_unspecified() || debugger_ip.is_multicast() || debugger_ip.is_broadcast()
-        {
-            bail!("debugger IP may not be wildcard, multicast, or broadcast");
-        }
-        let branch_id = self.resolve_branch_id(project, requested_branch)?;
-        let branch = self
-            .store
-            .native_branch(project, &branch_id)?
-            .ok_or_else(|| anyhow!("branch {project}/{branch_id} is not registered"))?;
-        if branch.state != NativeBranchState::Ready {
-            bail!(
-                "KDNET NIC2 preparation is allowed only after KB verification reaches READY; current state is {}",
-                branch.state
-            );
-        }
-        let vm_uuid = branch
-            .vm_uuid
-            .clone()
-            .ok_or_else(|| anyhow!("branch {project}/{branch_id} has no VM UUID"))?;
-        if let Some(existing) = self.store.branch_kdnet_relay(project, &branch_id)?
-            && (existing.debugger_ip != debugger_ip.to_string()
-                || existing.debugger_port != debugger_port
-                || existing.target_port != target_port)
-        {
-            bail!(
-                "DRIFTED: branch already owns a different KDNET fixed point; explicit removal is required before endpoint changes"
-            );
-        }
-
-        let backend = (self.backend_factory)()?;
-        let machine_state = backend.machine_state(&vm_uuid)?;
-        if !machine_state.powered_off || machine_state.saved {
-            bail!(
-                "KDNET NIC2 preparation requires a PoweredOff, non-Saved branch; run branch stop first"
-            );
-        }
-        let resource = self
-            .store
-            .host_network_resource(project, &branch_id)?
-            .ok_or_else(|| {
-                anyhow!(
-                    "ADMIN_NETWORK_SETUP_REQUIRED: Windows host-only device creation is separated from VM control. From an Administrator PowerShell run `winbranch host-network create --project {project} --branch {branch_id}`, exit it, then retry this command from a normal PowerShell"
-                )
-            })?;
-        if resource.vm_uuid != vm_uuid {
-            bail!("DRIFTED: host-network ownership VM UUID differs from the branch UUID");
-        }
-        let live = backend
-            .host_only_networks()?
-            .into_iter()
-            .find(|network| network.id == resource.host_interface_id)
-            .ok_or_else(|| {
-                anyhow!(
-                    "DRIFTED: project-owned host-only interface {} is missing",
-                    resource.host_interface_id
-                )
-            })?;
-        if live.host_ip != resource.host_only_ip
-            || live.network_mask != resource.network_mask
-            || !live.dhcp_enabled
-            || live.dhcp_server_ip != resource.dhcp_server_ip
-            || live.lower_ip != resource.dhcp_lower_ip
-            || live.upper_ip != resource.dhcp_upper_ip
-        {
-            bail!("DRIFTED: project-owned host-only network differs from SQLite ownership");
-        }
-        let spec = HostOnlyNetworkSpec {
-            name: format!("winbranch-kdnet-{project}-{branch_id}"),
-            expected_interface_id: Some(resource.host_interface_id),
-            host_ip: resource.host_only_ip,
-            dhcp_server_ip: resource.dhcp_server_ip,
-            network_mask: resource.network_mask,
-            lower_ip: resource.dhcp_lower_ip,
-            upper_ip: resource.dhcp_upper_ip,
-        };
-        if ipv4_in_range(debugger_ip, &spec.lower_ip, &spec.upper_ip)?
-            || debugger_ip.to_string() == spec.host_ip
-        {
-            bail!("debugger endpoint must not be inside the target host-only network");
-        }
-        let uplink_ip = route_local_ipv4(debugger_ip, debugger_port)?;
-        if uplink_ip.to_string() == spec.host_ip {
-            bail!("debugger route unexpectedly selected the target host-only interface");
-        }
-        if debugger_ip == uplink_ip && debugger_port == target_port {
-            bail!(
-                "KDNET_PORT_CONFLICT: the debugger endpoint is on this host, so its exclusive UDP listener and the target-facing relay socket must use different ports; keep --debugger-port {debugger_port} and choose a different --target-port (recommended 50001)"
-            );
-        }
-
-        let attachment = backend
-            .configure_host_only_adapter(&vm_uuid, 1, &spec)
-            .context(
-                "non-elevated VirtualBox host-only setup failed; verify the VBoxSDS service and VirtualBox networking driver instead of rerunning WinBranch as Administrator",
-            )?;
-        if !attachment.primary_unchanged {
-            bail!("DRIFTED: immutable NIC1 changed during KDNET NIC2 setup");
-        }
-        let primary = serde_json::to_value(&attachment.primary_after)?;
-        let secondary = serde_json::to_value(&attachment.secondary)?;
-        self.store.save_branch_kdnet_relay(NewBranchKdnetRelay {
-            project_id: project,
-            branch_id: &branch_id,
-            host_interface_id: &attachment.network.id,
-            host_interface_name: &attachment.network.name,
-            host_network_name: &attachment.network.network_name,
-            host_only_ip: &attachment.network.host_ip,
-            network_mask: &attachment.network.network_mask,
-            dhcp_server_ip: &attachment.network.dhcp_server_ip,
-            dhcp_lower_ip: &attachment.network.lower_ip,
-            dhcp_upper_ip: &attachment.network.upper_ip,
-            primary_nic: &primary,
-            secondary_nic: &secondary,
-            target_port,
-            debugger_ip: &debugger_ip.to_string(),
-            debugger_port,
-            uplink_ip: &uplink_ip.to_string(),
-        })?;
-        self.store
-            .save_host_network_resource(NewHostNetworkResource {
-                project_id: project,
-                branch_id: &branch_id,
-                vm_uuid: &vm_uuid,
-                status: "ATTACHED",
-                host_interface_id: &attachment.network.id,
-                host_interface_name: &attachment.network.name,
-                host_network_name: &attachment.network.network_name,
-                host_only_ip: &attachment.network.host_ip,
-                network_mask: &attachment.network.network_mask,
-                dhcp_server_ip: &attachment.network.dhcp_server_ip,
-                dhcp_lower_ip: &attachment.network.lower_ip,
-                dhcp_upper_ip: &attachment.network.upper_ip,
-            })?;
-
-        let guest_script = self.write_kdnet_guest_script_file(
-            project,
-            &branch_id,
-            &attachment.secondary.mac_address,
-            &attachment.network.host_ip,
-            target_port,
-            &script_options,
-        )?;
-        let script_argument = guest_script.path.clone();
-        Ok(KdnetPrepareReport {
-            project: project.to_owned(),
-            branch_id: branch_id.clone(),
-            vm_uuid,
-            target_fixed_endpoint: format!("{}:{target_port}", attachment.network.host_ip),
-            debugger_endpoint: format!("{debugger_ip}:{debugger_port}"),
-            uplink_ip: uplink_ip.to_string(),
-            attachment,
-            forwarding_model: "opaque bidirectional KDNET datagram rendezvous relay; no Windows portproxy/NAT rule",
-            kdnet_guest_configuration_performed: false,
-            guest_script,
-            suggested_branch_command: format!(
-                "winbranch branch powershell --script \"{}\" --branch {branch_id} --project {project}",
-                script_argument.display()
-            ),
-            external_debugger_command_template: format!(
-                "& \"C:\\Program Files (x86)\\Windows Kits\\10\\Debuggers\\x64\\kd.exe\" -k \"net:port={debugger_port},key=<KEY_PRINTED_BY_BCDEDIT>\""
-            ),
-            host_debugger_started: false,
-            security_warning: "The relay adds no encryption of its own and forwards KDNET datagrams opaquely to one pinned debugger IP. BCDEdit returns the generated key through branch PowerShell output; treat that output as a secret and prefer --key-file when rendering the manual debugger command.",
-        })
-    }
-
-    pub fn create_kdnet_guest_script(
-        &self,
-        project: &str,
-        requested_branch: Option<&str>,
-        script_options: KdnetGuestScriptOptions,
-    ) -> Result<KdnetGuestScriptReport> {
-        let branch_id = self.resolve_branch_id(project, requested_branch)?;
-        let stored = self
-            .store
-            .branch_kdnet_relay(project, &branch_id)?
-            .ok_or_else(|| {
-                anyhow!("KDNET fixed point is not prepared for {project}/{branch_id}")
-            })?;
-        let secondary: NetworkAdapterState = serde_json::from_value(stored.secondary_nic)
-            .context("stored KDNET NIC2 state is invalid")?;
-        let guest_script = self.write_kdnet_guest_script_file(
-            project,
-            &branch_id,
-            &secondary.mac_address,
-            &stored.host_only_ip,
-            stored.target_port,
-            &script_options,
-        )?;
-        Ok(KdnetGuestScriptReport {
-            project: project.to_owned(),
-            branch_id: branch_id.clone(),
-            suggested_branch_command: format!(
-                "winbranch branch powershell --script \"{}\" --branch {branch_id} --project {project}",
-                guest_script.path.display()
-            ),
-            guest_script,
-            guest_configuration_performed: false,
-        })
-    }
-
-    fn write_kdnet_guest_script_file(
-        &self,
-        project: &str,
-        branch_id: &str,
-        expected_mac: &str,
-        host_only_ip: &str,
-        target_port: u16,
-        options: &KdnetGuestScriptOptions,
-    ) -> Result<KdnetGuestScriptFile> {
-        let body = render_kdnet_guest_script(expected_mac, host_only_ip, target_port);
-        let output = resolve_kdnet_script_output(
-            &self.workspace,
-            project,
-            branch_id,
-            options.output.as_deref(),
-        )?;
-        write_verified_kdnet_script(&output, body.as_bytes(), options.overwrite)
-    }
-
-    pub fn kdnet_status(
-        &self,
-        project: &str,
-        requested_branch: Option<&str>,
-    ) -> Result<KdnetStatusReport> {
-        let branch_id = self.resolve_branch_id(project, requested_branch)?;
-        let stored = self
-            .store
-            .branch_kdnet_relay(project, &branch_id)?
-            .ok_or_else(|| {
-                anyhow!("KDNET fixed point is not prepared for {project}/{branch_id}")
-            })?;
-        let branch = self
-            .store
-            .native_branch(project, &branch_id)?
-            .ok_or_else(|| anyhow!("branch {project}/{branch_id} is not registered"))?;
-        let vm_uuid = branch
-            .vm_uuid
-            .ok_or_else(|| anyhow!("branch VM UUID is missing"))?;
-        let backend = (self.backend_factory)()?;
-        let primary_nic = backend.network_adapter_state(&vm_uuid, 0)?;
-        let secondary_nic = backend.network_adapter_state(&vm_uuid, 1)?;
-        let primary_unchanged = serde_json::to_value(&primary_nic)? == stored.primary_nic;
-        let secondary_unchanged = serde_json::to_value(&secondary_nic)? == stored.secondary_nic;
-        let host_networks = backend.host_only_networks()?;
-        let owned_host_network = host_networks
-            .iter()
-            .find(|network| network.id == stored.host_interface_id);
-        let host_interface_present = owned_host_network.is_some_and(|network| {
-            network.host_ip == stored.host_only_ip && network.network_mask == stored.network_mask
-        });
-        let host_network_unchanged = owned_host_network.is_some_and(|network| {
-            network.host_ip == stored.host_only_ip
-                && network.network_mask == stored.network_mask
-                && network.dhcp_enabled
-                && network.dhcp_server_ip == stored.dhcp_server_ip
-                && network.lower_ip == stored.dhcp_lower_ip
-                && network.upper_ip == stored.dhcp_upper_ip
-        });
-        let relay_socket_owned =
-            match UdpSocket::bind(format!("{}:{}", stored.host_only_ip, stored.target_port)) {
-                Ok(socket) => {
-                    drop(socket);
-                    false
-                }
-                Err(error) if error.kind() == io::ErrorKind::AddrInUse => true,
-                Err(_) => false,
-            };
-        Ok(KdnetStatusReport {
-            stored,
-            primary_nic,
-            secondary_nic,
-            primary_unchanged,
-            secondary_unchanged,
-            host_interface_present,
-            host_network_unchanged,
-            relay_socket_owned,
-            host_debugger_started: false,
-        })
-    }
-
-    pub fn kdnet_connection(
-        &self,
-        project: &str,
-        requested_branch: Option<&str>,
-        key: &str,
-    ) -> Result<KdnetConnectionReport> {
-        let branch_id = self.resolve_branch_id(project, requested_branch)?;
-        let stored = self
-            .store
-            .branch_kdnet_relay(project, &branch_id)?
-            .ok_or_else(|| {
-                anyhow!("KDNET fixed point is not prepared for {project}/{branch_id}")
-            })?;
-        validate_kdnet_key(key)?;
-        Ok(KdnetConnectionReport {
-            project: project.to_owned(),
-            branch_id,
-            transport: "kdnet_over_project_owned_udp_relay",
-            debugger_port: stored.debugger_port,
-            manual_host_command: format!(
-                "& \"C:\\Program Files (x86)\\Windows Kits\\10\\Debuggers\\x64\\kd.exe\" -k \"net:port={},key={}\"",
-                stored.debugger_port, key
-            ),
-            host_debugger_started: false,
-            key_persisted_by_winbranch: false,
-            warning: "Run this command manually from an Administrator debugger terminal only after the normal-user relay is listening. WinBranch never starts or connects the debugger, and it does not store the KDNET key.",
-        })
-    }
-
-    pub fn run_prepared_kdnet_relay(
-        &self,
-        project: &str,
-        requested_branch: Option<&str>,
-        max_runtime_seconds: Option<u64>,
-    ) -> Result<KdnetRelayRunReport> {
-        let status = self.kdnet_status(project, requested_branch)?;
-        if !status.primary_unchanged
-            || !status.secondary_unchanged
-            || !status.host_interface_present
-            || !status.host_network_unchanged
-        {
-            bail!(
-                "DRIFTED: KDNET host-only network, NIC2, or immutable NIC1 no longer matches SQLite"
-            );
-        }
-        if status.relay_socket_owned {
-            bail!("KDNET fixed-point socket is already owned; a second relay is forbidden");
-        }
-        let stored = status.stored;
-        let config = KdnetRelayConfig {
-            target_bind: SocketAddrV4::new(stored.host_only_ip.parse()?, stored.target_port),
-            lease_lower: stored.dhcp_lower_ip.parse()?,
-            lease_upper: stored.dhcp_upper_ip.parse()?,
-            uplink_bind_ip: stored.uplink_ip.parse()?,
-            debugger_endpoint: SocketAddrV4::new(stored.debugger_ip.parse()?, stored.debugger_port),
-            rebind_quiet: Duration::from_secs(5),
-            max_runtime: max_runtime_seconds.map(Duration::from_secs),
-        };
-        self.store.update_branch_kdnet_relay_runtime(
-            project,
-            &stored.branch_id,
-            KdnetRelayRuntimeUpdate {
-                relay_state: "STARTING",
-                last_target_endpoint: None,
-                target_to_debugger_packets: 0,
-                debugger_to_target_packets: 0,
-                dropped_packets: 0,
-            },
-        )?;
-        let run_result = run_kdnet_relay(&config, |checkpoint| {
-            self.store.update_branch_kdnet_relay_runtime(
-                project,
-                &stored.branch_id,
-                KdnetRelayRuntimeUpdate {
-                    relay_state: checkpoint.state,
-                    last_target_endpoint: checkpoint
-                        .target_endpoint
-                        .map(|endpoint| endpoint.to_string())
-                        .as_deref(),
-                    target_to_debugger_packets: checkpoint.target_to_debugger_packets,
-                    debugger_to_target_packets: checkpoint.debugger_to_target_packets,
-                    dropped_packets: checkpoint.dropped_packets,
-                },
-            )?;
-            Ok(())
-        });
-        let stats = match run_result {
-            Ok(stats) => stats,
-            Err(error) => {
-                self.store.update_branch_kdnet_relay_runtime(
-                    project,
-                    &stored.branch_id,
-                    KdnetRelayRuntimeUpdate {
-                        relay_state: "FAILED",
-                        last_target_endpoint: None,
-                        target_to_debugger_packets: 0,
-                        debugger_to_target_packets: 0,
-                        dropped_packets: 0,
-                    },
-                )?;
-                return Err(error);
-            }
-        };
-        Ok(KdnetRelayRunReport {
-            project: project.to_owned(),
-            branch_id: stored.branch_id,
-            stats,
-            host_debugger_started: false,
         })
     }
 
@@ -4657,6 +4614,7 @@ impl NativeOrchestrator {
             .vm_uuid
             .clone()
             .ok_or_else(|| anyhow!("branch VM UUID is missing"))?;
+        let memory_policy = self.memory_policy_for_branch(project, &branch)?;
         let backend = (self.backend_factory)()?;
         let serial_port = backend.serial_port_state(&vm_uuid)?;
         let machine_state = backend.machine_state(&vm_uuid)?;
@@ -4710,6 +4668,7 @@ impl NativeOrchestrator {
             machine_state,
             host_debugger_state: branch.host_debugger_state,
             windbg_pid: branch.windbg_pid,
+            memory_policy,
         })
     }
 
@@ -4773,7 +4732,9 @@ impl NativeOrchestrator {
         requested_branch: Option<&str>,
         enabled: bool,
     ) -> Result<DebugControlReport> {
+        self.operation_checkpoint("debug_guest_preflight")?;
         let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        self.ensure_branch_materialization_verified(project, &branch_id)?;
         let branch = self
             .store
             .native_branch(project, &branch_id)?
@@ -4795,18 +4756,6 @@ impl NativeOrchestrator {
             project,
             &branch_id,
             base_spec.resources.max_running_branches,
-        )?;
-        self.store.update_native_branch_state(
-            project,
-            &branch_id,
-            NativeBranchState::ConfiguringDebug,
-            Some(if enabled {
-                "enabling_guest_kernel_debug"
-            } else {
-                "disabling_guest_kernel_debug"
-            }),
-            None,
-            true,
         )?;
         let credential = self.ensure_credential(
             &base_spec.windows.credential_id,
@@ -4887,7 +4836,10 @@ impl NativeOrchestrator {
         {
             bail!("DRIFTED: VirtualBox serial port does not match the requested debug policy");
         }
-        self.enforce_host_memory_policy(u64::from(base_spec.vm.memory_mb))?;
+        self.enforce_host_memory_policy(
+            u64::from(base_spec.vm.memory_mb),
+            base_spec.resources.min_host_free_after_start_mb,
+        )?;
         backend.start_machine(&vm_uuid)?;
         self.ensure_branch_running(
             backend.as_ref(),
@@ -4922,30 +4874,6 @@ impl NativeOrchestrator {
             enabled,
             enabled.then_some(pipe_name.as_str()),
         )?;
-        let completed_state = if branch.state == NativeBranchState::Ready
-            || branch
-                .kb_state
-                .as_ref()
-                .and_then(|state| state.get("status"))
-                .and_then(Value::as_str)
-                .is_some_and(|status| matches!(status, "VERIFIED" | "NOT_REQUESTED"))
-        {
-            NativeBranchState::Ready
-        } else {
-            NativeBranchState::AgentReady
-        };
-        self.store.update_native_branch_state(
-            project,
-            &branch_id,
-            completed_state,
-            Some(if enabled {
-                "guest_bcd_uart_debug_enabled_verified"
-            } else {
-                "guest_bcd_uart_debug_disabled_verified"
-            }),
-            None,
-            true,
-        )?;
         let machine_state = backend.machine_state(&vm_uuid)?;
         Ok(DebugControlReport {
             project: project.to_owned(),
@@ -4958,6 +4886,10 @@ impl NativeOrchestrator {
             machine_state,
             host_debugger_state: branch.host_debugger_state,
             windbg_pid: branch.windbg_pid,
+            memory_policy: self.resolved_host_memory_policy(
+                u64::from(base_spec.vm.memory_mb),
+                base_spec.resources.min_host_free_after_start_mb,
+            ),
         })
     }
 
@@ -4966,7 +4898,9 @@ impl NativeOrchestrator {
         project: &str,
         requested_branch: Option<&str>,
     ) -> Result<DebugProcessReport> {
+        self.operation_checkpoint("debug_host_start_preflight")?;
         let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        self.ensure_branch_materialization_verified(project, &branch_id)?;
         let branch = self
             .store
             .native_branch(project, &branch_id)?
@@ -5070,6 +5004,7 @@ impl NativeOrchestrator {
         project: &str,
         requested_branch: Option<&str>,
     ) -> Result<DebugProcessReport> {
+        self.operation_checkpoint("debug_host_stop_preflight")?;
         let branch_id = self.resolve_branch_id(project, requested_branch)?;
         let branch = self
             .store
@@ -5106,9 +5041,10 @@ impl NativeOrchestrator {
     }
 
     pub fn create_base(&self, source: &Path) -> Result<BaseProvisionReport> {
+        self.operation_checkpoint("base_create_preflight")?;
         let loaded = self.load_base_spec(source)?;
         let spec = &loaded.spec;
-        let iso = self.resolve_iso(spec)?;
+        let iso = self.resolve_iso(&loaded)?;
         validate_iso_selection(spec, &iso)?;
         let spec_json = serde_json::to_value(spec)?;
         self.store
@@ -5191,6 +5127,7 @@ impl NativeOrchestrator {
                 }
             }
             None => {
+                self.operation_checkpoint("base_vm_create_start")?;
                 self.store.update_native_base_state(
                     &spec.project,
                     &spec.base_id,
@@ -5236,6 +5173,7 @@ impl NativeOrchestrator {
                     None,
                     false,
                 )?;
+                self.operation_checkpoint("base_vm_created")?;
                 created
             }
         };
@@ -5249,6 +5187,7 @@ impl NativeOrchestrator {
             current_record.state,
             BaseState::Planned | BaseState::IsoVerified | BaseState::CreatingVm
         ) {
+            self.operation_checkpoint("base_unattended_config_start")?;
             let additions_iso =
                 PathBuf::from(r"C:\Program Files\Oracle\VirtualBox\VBoxGuestAdditions.iso");
             if !additions_iso.is_file() {
@@ -5316,7 +5255,11 @@ impl NativeOrchestrator {
                 None,
                 true,
             )?;
-            self.enforce_host_memory_policy(u64::from(spec.vm.memory_mb))?;
+            self.operation_checkpoint("base_install_start")?;
+            self.enforce_host_memory_policy(
+                u64::from(spec.vm.memory_mb),
+                spec.resources.min_host_free_after_start_mb,
+            )?;
             backend.start_machine(&machine.machine.id)?;
             serde_json::to_value(detected)?
         } else {
@@ -5333,18 +5276,25 @@ impl NativeOrchestrator {
             machine_state,
             credential,
             unattended_detection: detection,
+            memory_policy: self.resolved_host_memory_policy(
+                u64::from(spec.vm.memory_mb),
+                spec.resources.min_host_free_after_start_mb,
+            ),
         })
     }
 
     /// Product-level base creation: configure/start unattended installation,
     /// then wait, verify, shut down, and seal the cold snapshot in one command.
     pub fn create_and_seal_base(&self, source: &Path) -> Result<BaseCreateReport> {
+        self.operation_checkpoint("base_create_and_seal_started")?;
         let provision = self.create_base(source)?;
+        self.operation_checkpoint("base_install_started")?;
         let sealed = self.resume_base(source)?;
         Ok(BaseCreateReport { provision, sealed })
     }
 
     pub fn resume_base(&self, source: &Path) -> Result<BaseResumeReport> {
+        self.operation_checkpoint("base_resume_preflight")?;
         let loaded = self.load_base_spec(source)?;
         self.store.set_native_base_spec_source_path(
             &loaded.spec.project,
@@ -5371,6 +5321,7 @@ impl NativeOrchestrator {
         base_id: &str,
         source_override: Option<&Path>,
     ) -> Result<BaseResumeReport> {
+        self.operation_checkpoint("base_resume_lookup")?;
         validate_identifier("project", project)?;
         validate_identifier("base", base_id)?;
         let record = self
@@ -5411,7 +5362,7 @@ impl NativeOrchestrator {
         if record.spec_hash != loaded.hash {
             bail!("DRIFTED: base spec hash differs from the immutable registered spec");
         }
-        let iso = self.resolve_iso(spec)?;
+        let iso = self.resolve_iso(loaded)?;
         if iso.sha256 != record.iso_sha256 {
             bail!("DRIFTED: ISO hash differs from the registered base resource");
         }
@@ -5447,6 +5398,10 @@ impl NativeOrchestrator {
                 os_identity: record.os_identity.unwrap_or(Value::Null),
                 finalization: None,
                 snapshot: None,
+                memory_policy: self.resolved_host_memory_policy(
+                    u64::from(spec.vm.memory_mb),
+                    spec.resources.min_host_free_after_start_mb,
+                ),
             });
         }
 
@@ -5489,6 +5444,7 @@ impl NativeOrchestrator {
                 None,
                 true,
             )?;
+            self.operation_checkpoint("base_snapshot_start")?;
             let snapshot = backend.take_offline_snapshot(&vm_uuid, &spec.snapshot_name)?;
             self.store.set_native_base_resources(
                 &spec.project,
@@ -5510,6 +5466,7 @@ impl NativeOrchestrator {
                 None,
                 false,
             )?;
+            self.operation_checkpoint("base_sealed")?;
             let machine_state = backend.machine_state(&vm_uuid)?;
             return Ok(BaseResumeReport {
                 project: spec.project.clone(),
@@ -5529,12 +5486,19 @@ impl NativeOrchestrator {
                 os_identity: record.os_identity.unwrap_or(Value::Null),
                 finalization: Some(finalization),
                 snapshot: Some(snapshot),
+                memory_policy: self.resolved_host_memory_policy(
+                    u64::from(spec.vm.memory_mb),
+                    spec.resources.min_host_free_after_start_mb,
+                ),
             });
         }
 
         let current_state = backend.machine_state(&vm_uuid)?;
         if current_state.powered_off {
-            self.enforce_host_memory_policy(u64::from(spec.vm.memory_mb))?;
+            self.enforce_host_memory_policy(
+                u64::from(spec.vm.memory_mb),
+                spec.resources.min_host_free_after_start_mb,
+            )?;
             backend.start_machine(&vm_uuid)?;
         }
 
@@ -5551,6 +5515,7 @@ impl NativeOrchestrator {
             None,
             true,
         )?;
+        self.operation_checkpoint("base_guest_control_ready")?;
 
         let credential =
             self.ensure_credential(&spec.windows.credential_id, &spec.windows.username)?;
@@ -5597,7 +5562,10 @@ impl NativeOrchestrator {
                 }
             }
             wait_for_powered_off(backend.as_ref(), &vm_uuid, Duration::from_secs(300))?;
-            self.enforce_host_memory_policy(u64::from(spec.vm.memory_mb))?;
+            self.enforce_host_memory_policy(
+                u64::from(spec.vm.memory_mb),
+                spec.resources.min_host_free_after_start_mb,
+            )?;
             backend.start_machine(&vm_uuid)?;
             additions = wait_for_guest_additions(
                 backend.as_ref(),
@@ -5679,6 +5647,7 @@ impl NativeOrchestrator {
                         backend.as_ref(),
                         &authentication,
                         spec,
+                        Some(loaded.source_path.to_string_lossy().as_ref()),
                         Duration::from_secs(spec.timeouts.guest_control_seconds.min(300)),
                     )?;
                     if !staged_hash.eq_ignore_ascii_case(&agent_binary_sha256) {
@@ -5869,6 +5838,7 @@ impl NativeOrchestrator {
             None,
             true,
         )?;
+        self.operation_checkpoint("base_agent_ready")?;
         self.store.update_native_base_state(
             &spec.project,
             &spec.base_id,
@@ -5894,6 +5864,7 @@ impl NativeOrchestrator {
             None,
             true,
         )?;
+        self.operation_checkpoint("base_shutdown_start")?;
         let powered_off = wait_for_powered_off(
             backend.as_ref(),
             &vm_uuid,
@@ -5915,6 +5886,7 @@ impl NativeOrchestrator {
             None,
             true,
         )?;
+        self.operation_checkpoint("base_snapshot_start")?;
         let snapshot = backend.take_offline_snapshot(&vm_uuid, &spec.snapshot_name)?;
         self.store.set_native_base_resources(
             &spec.project,
@@ -5936,6 +5908,7 @@ impl NativeOrchestrator {
             None,
             false,
         )?;
+        self.operation_checkpoint("base_sealed")?;
         let machine_state = backend.machine_state(&vm_uuid)?;
         Ok(BaseResumeReport {
             project: spec.project.clone(),
@@ -5951,6 +5924,10 @@ impl NativeOrchestrator {
             os_identity: identity.data,
             finalization: Some(finalization),
             snapshot: Some(snapshot),
+            memory_policy: self.resolved_host_memory_policy(
+                u64::from(spec.vm.memory_mb),
+                spec.resources.min_host_free_after_start_mb,
+            ),
         })
     }
 
@@ -5959,9 +5936,11 @@ impl NativeOrchestrator {
         backend: &dyn HypervisorBackend,
         authentication: &GuestAuthentication<'_>,
         base_spec: &BaseSpec,
+        spec_source_path: Option<&str>,
         timeout: Duration,
     ) -> Result<(String, String)> {
-        let current_agent = resolve_agent_binary_from_spec(&self.workspace, base_spec)?;
+        let current_agent =
+            resolve_agent_binary_from_spec(&self.workspace, base_spec, spec_source_path)?;
         let current_agent_hash = sha256_file(&current_agent)?;
         let guest_agent = format!(
             r"C:\ProgramData\WinBranch\bootstrap\winbranch-agent-{}.exe",
@@ -6386,7 +6365,11 @@ impl NativeOrchestrator {
         ))
     }
 
-    fn resolve_branch_id(&self, project: &str, requested: Option<&str>) -> Result<String> {
+    pub(crate) fn resolve_branch_id(
+        &self,
+        project: &str,
+        requested: Option<&str>,
+    ) -> Result<String> {
         validate_identifier("project", project)?;
         let branch = match requested {
             Some(branch) => branch.to_owned(),
@@ -6399,13 +6382,50 @@ impl NativeOrchestrator {
         Ok(branch)
     }
 
-    fn enforce_host_memory_policy(&self, guest_memory_mb: u64) -> Result<Option<HostMemoryInfo>> {
-        self.host_memory_reserve_mb
-            .map(|reserve_mb| ensure_host_memory_capacity(guest_memory_mb, reserve_mb))
-            .transpose()
+    fn resolved_host_memory_policy(
+        &self,
+        guest_memory_mb: u64,
+        recipe_reserve_mb: u64,
+    ) -> HostMemoryPolicyReport {
+        let (reserve_mb, source) = match self.host_memory_reserve_mb {
+            Some(reserve_mb) => (reserve_mb, "command_override"),
+            None => (recipe_reserve_mb, "recipe_resolved"),
+        };
+        HostMemoryPolicyReport {
+            guest_memory_mb,
+            reserve_mb,
+            minimum_available_before_start_mb: guest_memory_mb.saturating_add(reserve_mb),
+            source,
+        }
     }
 
-    fn native_branch_with_project_hint(
+    fn memory_policy_for_branch(
+        &self,
+        project: &str,
+        branch: &winbranch_state::NativeBranchRecord,
+    ) -> Result<HostMemoryPolicyReport> {
+        let base = self
+            .store
+            .native_base(project, &branch.base_id)?
+            .ok_or_else(|| anyhow!("branch base {} is missing", branch.base_id))?;
+        let spec: BaseSpec = serde_json::from_value(base.spec)?;
+        Ok(self.resolved_host_memory_policy(
+            u64::from(spec.vm.memory_mb),
+            spec.resources.min_host_free_after_start_mb,
+        ))
+    }
+
+    fn enforce_host_memory_policy(
+        &self,
+        guest_memory_mb: u64,
+        recipe_reserve_mb: u64,
+    ) -> Result<HostMemoryPolicyReport> {
+        let policy = self.resolved_host_memory_policy(guest_memory_mb, recipe_reserve_mb);
+        ensure_host_memory_capacity(policy.guest_memory_mb, policy.reserve_mb)?;
+        Ok(policy)
+    }
+
+    pub(crate) fn native_branch_with_project_hint(
         &self,
         project: &str,
         branch_id: &str,
@@ -6456,7 +6476,10 @@ impl NativeOrchestrator {
                 })
                 .ok_or_else(|| anyhow!("branch base resource is missing"))?;
             let base_spec: BaseSpec = serde_json::from_value(base.spec)?;
-            self.enforce_host_memory_policy(u64::from(base_spec.vm.memory_mb))?;
+            self.enforce_host_memory_policy(
+                u64::from(base_spec.vm.memory_mb),
+                base_spec.resources.min_host_free_after_start_mb,
+            )?;
             backend.start_machine(machine_id)?;
         } else if !state.running {
             bail!("branch VM is neither PoweredOff nor Running");
@@ -6464,11 +6487,78 @@ impl NativeOrchestrator {
         wait_for_guest_additions(backend, machine_id, Duration::from_secs(timeout_seconds))
     }
 
+    fn artifact_write_scope(&self, project: &str, branch_id: &str) -> Result<ArtifactWriteScope> {
+        let instance = self
+            .store
+            .active_branch_instance(project, branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} has no active instance"))?;
+        let materialization = self
+            .store
+            .current_materialization(&instance.branch_instance_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} has no materialization"))?;
+        if materialization.verification_state != winbranch_state::VerificationState::Verified {
+            bail!(
+                "MATERIALIZATION_PENDING: artifact writes require the current VERIFIED materialization"
+            );
+        }
+        let operation_id = self.active_operation_id()?;
+        let provenance_namespace = format!(
+            "materializations/{}/operations/{operation_id}",
+            materialization.materialization_id
+        );
+        let root = self
+            .workspace
+            .join("artifacts")
+            .join(&instance.branch_instance_id)
+            .join("materializations")
+            .join(&materialization.materialization_id)
+            .join("operations")
+            .join(&operation_id);
+        Ok(ArtifactWriteScope {
+            branch_instance_id: instance.branch_instance_id,
+            snapshot_uuid: materialization.snapshot_uuid,
+            materialization_id: materialization.materialization_id,
+            provenance_namespace,
+            root,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_scoped_artifact(
+        &self,
+        project: &str,
+        branch_id: &str,
+        branch: &winbranch_state::NativeBranchRecord,
+        scope: &ArtifactWriteScope,
+        relative_path: &str,
+        sha256: &str,
+        size_bytes: u64,
+    ) -> Result<winbranch_state::ArtifactRecord> {
+        let vm_uuid = branch
+            .vm_uuid
+            .as_deref()
+            .ok_or_else(|| anyhow!("branch VM UUID is missing"))?;
+        Ok(self.store.record_artifact(winbranch_state::NewArtifact {
+            project_id: project,
+            branch_id,
+            branch_instance_id: &scope.branch_instance_id,
+            snapshot_uuid: scope.snapshot_uuid.as_deref(),
+            materialization_id: &scope.materialization_id,
+            provenance_namespace: &scope.provenance_namespace,
+            relative_path,
+            sha256,
+            size_bytes,
+            source_branch_uuid: vm_uuid,
+            recipe_hash: &branch.recipe_hash,
+        })?)
+    }
+
     fn write_artifact_manifest(
         &self,
         project: &str,
         branch_id: &str,
         branch: &winbranch_state::NativeBranchRecord,
+        scope: &ArtifactWriteScope,
     ) -> Result<PathBuf> {
         let vm_uuid = branch
             .vm_uuid
@@ -6476,43 +6566,41 @@ impl NativeOrchestrator {
             .ok_or_else(|| anyhow!("branch VM UUID is missing"))?;
         let files = self
             .store
-            .artifacts(project, branch_id)?
+            .artifacts_in_namespace(&scope.branch_instance_id, &scope.provenance_namespace)?
             .into_iter()
             .filter(|artifact| artifact.relative_path != "manifest.json")
             .collect::<Vec<_>>();
-        let path = self
-            .workspace
-            .join("artifacts")
-            .join(branch_id)
-            .join("manifest.json");
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(
+        let path = scope.root.join("manifest.json");
+        write_json_artifact_atomic(
             &path,
-            serde_json::to_vec_pretty(&json!({
-                "schema_version": 1,
+            &json!({
+                "schema_version": 2,
                 "generated_at": Utc::now(),
                 "project": project,
                 "branch_id": branch_id,
+                "branch_instance_id": scope.branch_instance_id,
+                "snapshot_uuid": scope.snapshot_uuid,
+                "materialization_id": scope.materialization_id,
+                "provenance_namespace": scope.provenance_namespace,
                 "source_branch_uuid": vm_uuid,
                 "base_vm_uuid": branch.base_vm_uuid,
-                "snapshot_uuid": branch.snapshot_uuid,
+                "source_base_snapshot_uuid": branch.snapshot_uuid,
                 "recipe_hash": branch.recipe_hash,
                 "kb_state": branch.kb_state,
                 "files": files,
-            }))?,
+            }),
+            &format!("manifest-{}", uuid::Uuid::new_v4().simple()),
         )?;
         let sha256 = sha256_file(&path)?;
-        self.store.upsert_artifact(winbranch_state::NewArtifact {
-            project_id: project,
+        self.record_scoped_artifact(
+            project,
             branch_id,
-            relative_path: "manifest.json",
-            sha256: &sha256,
-            size_bytes: fs::metadata(&path)?.len(),
-            source_branch_uuid: vm_uuid,
-            recipe_hash: &branch.recipe_hash,
-        })?;
+            branch,
+            scope,
+            "manifest.json",
+            &sha256,
+            fs::metadata(&path)?.len(),
+        )?;
         Ok(path)
     }
 
@@ -6548,7 +6636,8 @@ impl NativeOrchestrator {
         }
     }
 
-    fn resolve_iso(&self, spec: &BaseSpec) -> Result<IsoResource> {
+    fn resolve_iso(&self, loaded: &LoadedBaseSpec) -> Result<IsoResource> {
+        let spec = &loaded.spec;
         if let Some(id) = spec.iso.id.as_deref() {
             return self.iso_resource(id);
         }
@@ -6560,7 +6649,7 @@ impl NativeOrchestrator {
         let path = if path.is_absolute() {
             path.clone()
         } else {
-            self.workspace.join(path)
+            loaded.base_dir.join(path)
         };
         let canonical = fs::canonicalize(path)?;
         self.store
@@ -6594,7 +6683,7 @@ impl NativeOrchestrator {
     }
 }
 
-fn wait_for_guest_additions(
+pub(crate) fn wait_for_guest_additions(
     backend: &dyn HypervisorBackend,
     machine_id: &str,
     timeout: Duration,
@@ -6944,7 +7033,7 @@ fn find_kd_executable() -> Result<PathBuf> {
     Ok(candidate)
 }
 
-fn wait_for_powered_off(
+pub(crate) fn wait_for_powered_off(
     backend: &dyn HypervisorBackend,
     machine_id: &str,
     timeout: Duration,
@@ -7010,7 +7099,11 @@ fn resolve_agent_binary(loaded: &LoadedBaseSpec) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn resolve_agent_binary_from_spec(workspace: &Path, spec: &BaseSpec) -> Result<PathBuf> {
+fn resolve_agent_binary_from_spec(
+    workspace: &Path,
+    spec: &BaseSpec,
+    spec_source_path: Option<&str>,
+) -> Result<PathBuf> {
     let configured = spec
         .guest_agent
         .host_binary
@@ -7018,10 +7111,14 @@ fn resolve_agent_binary_from_spec(workspace: &Path, spec: &BaseSpec) -> Result<P
         .ok_or_else(|| anyhow!("guest_agent.host_binary is required"))?;
     let candidates = if configured.is_absolute() {
         vec![configured.clone()]
+    } else if let Some(recipe_directory) = spec_source_path.map(Path::new).and_then(Path::parent) {
+        vec![recipe_directory.join(configured)]
     } else {
+        // Compatibility for databases created before spec_source_path was
+        // persisted. New records always resolve relative to the recipe file.
         vec![
-            workspace.join(configured),
             workspace.join("recipes").join(configured),
+            workspace.join(configured),
         ]
     };
     for candidate in candidates {
@@ -7032,8 +7129,13 @@ fn resolve_agent_binary_from_spec(workspace: &Path, spec: &BaseSpec) -> Result<P
         }
     }
     bail!(
-        "guest agent binary {:?} could not be resolved relative to the workspace or recipes directory",
-        configured
+        "guest agent binary {:?} could not be resolved relative to the recipe file{}",
+        configured,
+        if spec_source_path.is_some() {
+            ""
+        } else {
+            "; this legacy base has no spec_source_path, so compatibility workspace paths were also checked"
+        }
     )
 }
 
@@ -7223,6 +7325,129 @@ fn copy_from_guest(
             }
         }
     }
+}
+
+fn artifact_partial_path(destination: &Path, operation_id: &str) -> Result<PathBuf> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| anyhow!("artifact destination has no parent directory"))?;
+    let file_name = destination
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| anyhow!("artifact destination has an invalid file name"))?;
+    Ok(parent.join(format!(
+        ".{file_name}.{operation_id}.{}.partial",
+        uuid::Uuid::new_v4().simple()
+    )))
+}
+
+fn commit_verified_artifact(partial: &Path, destination: &Path) -> Result<()> {
+    match fs::rename(partial, destination) {
+        Ok(()) => return Ok(()),
+        Err(error) if !destination.exists() => {
+            return Err(error).with_context(|| {
+                format!(
+                    "failed to commit verified artifact {}",
+                    destination.display()
+                )
+            });
+        }
+        Err(_) => {}
+    }
+
+    // Older Windows filesystems can reject rename-over-existing. Preserve the
+    // last verified file as a sibling backup until the new file is committed.
+    let backup = artifact_partial_path(destination, "previous-verified")?;
+    fs::rename(destination, &backup).with_context(|| {
+        format!(
+            "failed to preserve previous artifact {}",
+            destination.display()
+        )
+    })?;
+    if let Err(error) = fs::rename(partial, destination) {
+        let _ = fs::rename(&backup, destination);
+        return Err(error).with_context(|| {
+            format!(
+                "failed to replace verified artifact {}",
+                destination.display()
+            )
+        });
+    }
+    fs::remove_file(&backup).with_context(|| {
+        format!(
+            "new artifact was committed but previous backup could not be removed: {}",
+            backup.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn copy_verified_guest_artifact_atomic(
+    backend: &dyn HypervisorBackend,
+    authentication: &GuestAuthentication<'_>,
+    guest_source: &str,
+    destination: &Path,
+    expected_sha256: &str,
+    operation_id: &str,
+    timeout: Duration,
+) -> Result<(String, u64)> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| anyhow!("artifact destination has no parent directory"))?;
+    fs::create_dir_all(parent)?;
+    let partial = artifact_partial_path(destination, operation_id)?;
+    copy_from_guest(
+        backend,
+        authentication,
+        guest_source,
+        &host_path_for_vbox(&partial),
+        timeout,
+    )
+    .with_context(|| {
+        format!(
+            "artifact copy did not reach verification; partial file is quarantined at {}",
+            partial.display()
+        )
+    })?;
+    let actual_sha256 = sha256_file(&partial)?;
+    if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+        bail!(
+            "artifact hash mismatch; expected {expected_sha256}, got {actual_sha256}; partial file quarantined at {}",
+            partial.display()
+        );
+    }
+    let size_bytes = fs::metadata(&partial)?.len();
+    commit_verified_artifact(&partial, destination)?;
+    Ok((actual_sha256, size_bytes))
+}
+
+fn write_json_artifact_atomic(destination: &Path, value: &Value, operation_id: &str) -> Result<()> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| anyhow!("artifact destination has no parent directory"))?;
+    fs::create_dir_all(parent)?;
+    let partial = artifact_partial_path(destination, operation_id)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&partial)
+        .with_context(|| format!("failed to create artifact partial {}", partial.display()))?;
+    serde_json::to_writer_pretty(&mut file, value).with_context(|| {
+        format!(
+            "artifact JSON serialization failed; partial file is quarantined at {}",
+            partial.display()
+        )
+    })?;
+    file.write_all(b"\n")?;
+    file.flush()?;
+    file.sync_all().with_context(|| {
+        format!(
+            "artifact flush failed; partial file is quarantined at {}",
+            partial.display()
+        )
+    })?;
+    drop(file);
+    commit_verified_artifact(&partial, destination)
 }
 
 fn guest_copy_error_is_retryable(error: &anyhow::Error) -> bool {
@@ -8181,13 +8406,6 @@ fn is_allowed_system_artifact(relative: &str) -> bool {
     )
 }
 
-fn state_after_collection(previous: NativeBranchState) -> NativeBranchState {
-    match previous {
-        NativeBranchState::Ready | NativeBranchState::Collecting => NativeBranchState::Ready,
-        state => state,
-    }
-}
-
 fn candidate_size_bytes(candidate: &Value) -> Result<u64> {
     candidate
         .get("SizeInBytes")
@@ -8237,6 +8455,294 @@ fn identity_release(identity: &Value) -> Option<&str> {
         })
 }
 
+fn identity_string(identity: &Value, key: &str) -> Option<String> {
+    identity
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn identity_u32(identity: &Value, key: &str) -> Option<u32> {
+    identity.get(key).and_then(|value| {
+        value
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .or_else(|| Value::as_str(value).and_then(|value| value.parse::<u32>().ok()))
+    })
+}
+
+fn identity_u64(identity: &Value, key: &str) -> Option<u64> {
+    identity.get(key).and_then(|value| {
+        value
+            .as_u64()
+            .or_else(|| Value::as_str(value).and_then(|value| value.parse::<u64>().ok()))
+    })
+}
+
+fn windows_family(caption: &str) -> Option<String> {
+    let lower = caption.to_ascii_lowercase();
+    if lower.contains("windows 11") {
+        return Some("Windows 11".to_owned());
+    }
+    if lower.contains("windows 10") {
+        return Some("Windows 10".to_owned());
+    }
+    if lower.contains("windows server") {
+        let year = caption
+            .split(|character: char| !character.is_ascii_alphanumeric())
+            .find(|token| {
+                token.len() == 4
+                    && token
+                        .parse::<u16>()
+                        .is_ok_and(|year| (2010..=2099).contains(&year))
+            });
+        return Some(year.map_or_else(
+            || "Windows Server".to_owned(),
+            |year| format!("Windows Server {year}"),
+        ));
+    }
+    None
+}
+
+fn windows_architecture(value: &str) -> Option<String> {
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("arm64") || lower.contains("aarch64") {
+        Some("arm64".to_owned())
+    } else if lower.contains("64-bit") || lower.contains("x64") || lower.contains("amd64") {
+        Some("x64".to_owned())
+    } else if lower.contains("32-bit") || lower == "x86" || lower.contains("x86-based") {
+        Some("x86".to_owned())
+    } else {
+        None
+    }
+}
+
+fn expected_client_release(family: &str, build: u32) -> Option<&'static str> {
+    match (family, build) {
+        ("Windows 11", 22_000) => Some("21H2"),
+        ("Windows 11", 22_621) => Some("22H2"),
+        ("Windows 11", 22_631) => Some("23H2"),
+        ("Windows 11", 26_100) => Some("24H2"),
+        ("Windows 11", 26_200) => Some("25H2"),
+        ("Windows 10", 19_041) => Some("2004"),
+        ("Windows 10", 19_042) => Some("20H2"),
+        ("Windows 10", 19_043) => Some("21H1"),
+        ("Windows 10", 19_044) => Some("21H2"),
+        ("Windows 10", 19_045) => Some("22H2"),
+        _ => None,
+    }
+}
+
+pub(crate) fn windows_identity_profile(identity: &Value) -> WindowsIdentityProfile {
+    let caption = identity_string(identity, "caption");
+    let family = caption.as_deref().and_then(windows_family);
+    let release = identity_release(identity).map(str::to_owned);
+    let build =
+        identity_u32(identity, "build").or_else(|| identity_u32(identity, "current_build_number"));
+    let ubr = identity_u64(identity, "ubr");
+    let architecture = identity_string(identity, "architecture")
+        .as_deref()
+        .and_then(windows_architecture);
+    let edition = identity_string(identity, "edition_id");
+    let installation_type = identity_string(identity, "installation_type");
+    let mut warnings = Vec::new();
+    let mut inconsistent = false;
+    if let (Some(family), Some(build), Some(release)) =
+        (family.as_deref(), build, release.as_deref())
+        && let Some(expected) = expected_client_release(family, build)
+        && !expected.eq_ignore_ascii_case(release)
+    {
+        inconsistent = true;
+        warnings.push(format!(
+            "DisplayVersion {release} conflicts with the known {family} build {build} release {expected}"
+        ));
+    }
+    if family.as_deref() == Some("Windows 11")
+        && identity_string(identity, "product_name")
+            .is_some_and(|value| value.to_ascii_lowercase().contains("windows 10"))
+    {
+        warnings.push(
+            "ProductName reports the legacy Windows 10 value; Caption and build are authoritative for Windows 11"
+                .to_owned(),
+        );
+    }
+    if family.is_none() {
+        warnings.push("Windows family could not be determined from Caption".to_owned());
+    }
+    if architecture.is_none() {
+        warnings.push("architecture could not be normalized to x64, arm64, or x86".to_owned());
+    }
+    if build.is_none() {
+        warnings.push("Windows build number is missing or malformed".to_owned());
+    }
+    if family
+        .as_deref()
+        .is_some_and(|family| family == "Windows 10" || family == "Windows 11")
+        && release.is_none()
+    {
+        warnings.push("Windows client DisplayVersion/ReleaseId is missing".to_owned());
+    }
+    let incomplete = family.is_none()
+        || architecture.is_none()
+        || build.is_none()
+        || (family
+            .as_deref()
+            .is_some_and(|family| family == "Windows 10" || family == "Windows 11")
+            && release.is_none());
+    let consistency = if inconsistent {
+        "INCONSISTENT"
+    } else if incomplete {
+        "INCOMPLETE"
+    } else {
+        "CONSISTENT"
+    }
+    .to_owned();
+    let full_build =
+        build.map(|build| ubr.map_or_else(|| build.to_string(), |ubr| format!("{build}.{ubr}")));
+    WindowsIdentityProfile {
+        family,
+        release,
+        build,
+        ubr,
+        full_build,
+        architecture,
+        edition,
+        installation_type,
+        caption,
+        consistency,
+        warnings,
+    }
+}
+
+fn candidate_architecture(title: &str) -> Option<&'static str> {
+    let title = title.to_ascii_lowercase();
+    if title.contains("arm64-based") || title.contains("arm64") {
+        Some("arm64")
+    } else if title.contains("x64-based") || title.contains("amd64") || title.contains(" x64") {
+        Some("x64")
+    } else if title.contains("x86-based") || title.contains(" x86") {
+        Some("x86")
+    } else {
+        None
+    }
+}
+
+fn candidate_windows_release(title: &str) -> Option<String> {
+    let lower = title.to_ascii_lowercase();
+    let rest = lower.split_once(" version ")?.1;
+    rest.split(|character: char| !character.is_ascii_alphanumeric())
+        .find(|token| !token.is_empty())
+        .map(str::to_owned)
+}
+
+fn kb_candidate_guid(candidate: &Value) -> Option<&str> {
+    candidate
+        .get("Guid")
+        .or_else(|| candidate.get("guid"))
+        .and_then(Value::as_str)
+        .filter(|guid| uuid::Uuid::parse_str(guid).is_ok())
+}
+
+fn find_kb_candidate(candidates: &[Value], requested_guid: &str) -> Option<Value> {
+    let requested = uuid::Uuid::parse_str(requested_guid).ok()?;
+    candidates.iter().find_map(|candidate| {
+        let guid = kb_candidate_guid(candidate)?;
+        (uuid::Uuid::parse_str(guid).ok()? == requested).then(|| candidate.clone())
+    })
+}
+
+fn kb_approval_fingerprint(
+    requested_kb: &str,
+    recipe_hash: &str,
+    identity: &Value,
+    candidates: &[Value],
+) -> Result<String> {
+    let identity = json!({
+        "caption": identity.get("caption"),
+        "version": identity.get("version"),
+        "build": identity.get("build"),
+        "ubr": identity.get("ubr"),
+        "architecture": identity.get("architecture"),
+        "display_version": identity.get("display_version"),
+        "release_id": identity.get("release_id"),
+        "edition_id": identity.get("edition_id"),
+        "composition_edition_id": identity.get("composition_edition_id"),
+        "installation_type": identity.get("installation_type"),
+        "product_name": identity.get("product_name"),
+    });
+    let mut candidates = candidates.to_vec();
+    candidates.sort_by(|left, right| {
+        let left_guid = kb_candidate_guid(left)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let right_guid = kb_candidate_guid(right)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        left_guid
+            .cmp(&right_guid)
+            .then_with(|| left.to_string().cmp(&right.to_string()))
+    });
+    Ok(content_hash(&json!({
+        "contract": "winbranch-kb-approval-v1",
+        "requested_kb": requested_kb.to_ascii_uppercase(),
+        "recipe_hash": recipe_hash,
+        "identity": identity,
+        "candidates": candidates,
+    }))?)
+}
+
+fn valid_kb_decision<'a>(kb_state: &'a Value, fingerprint: &str) -> Option<&'a Value> {
+    let decision = kb_state.get("decision")?;
+    decision
+        .get("fingerprint")
+        .and_then(Value::as_str)
+        .is_some_and(|stored| stored == fingerprint)
+        .then_some(decision)
+}
+
+fn valid_kb_rejections(kb_state: &Value, fingerprint: &str) -> Vec<Value> {
+    valid_kb_decision(kb_state, fingerprint)
+        .and_then(|decision| decision.get("rejections"))
+        .map(json_values)
+        .unwrap_or_default()
+}
+
+fn ensure_branch_invocation_allowed(
+    invocation: BranchInvocation,
+    was_registered: bool,
+    state: NativeBranchState,
+    project: &str,
+    branch_id: &str,
+) -> Result<()> {
+    if invocation == BranchInvocation::Create && was_registered && state != NativeBranchState::Ready
+    {
+        bail!(
+            "BRANCH_RESUME_REQUIRED: branch {project}/{branch_id} already exists with lifecycle {state}; branch create will not implicitly resume an incomplete branch. Run `winbranch branch resume {branch_id} --project {project}`. No VM or guest side effect was started"
+        );
+    }
+    Ok(())
+}
+
+fn kb_candidate_next_actions(project: &str, branch_id: &str, status: &str) -> Vec<String> {
+    let mut actions = vec![format!(
+        "winbranch kb candidates --branch {branch_id} --project {project}"
+    )];
+    if matches!(status, "NEEDS_USER_ACTION" | "USER_SELECTED") {
+        actions.push(format!(
+            "winbranch kb select --branch {branch_id} --guid <GUID> --project {project}"
+        ));
+        actions.push(format!(
+            "winbranch kb reject --branch {branch_id} --guid <GUID> --reason <TEXT> --project {project}"
+        ));
+        actions.push(format!(
+            "winbranch branch resume {branch_id} --project {project}"
+        ));
+    }
+    actions
+}
+
 fn select_kb_candidate(
     requested_kb: &str,
     identity: &Value,
@@ -8244,93 +8750,141 @@ fn select_kb_candidate(
     servicing_stack: bool,
 ) -> KbCandidateSelection {
     let requested = requested_kb.to_ascii_lowercase();
-    let caption = identity
-        .get("caption")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let release = identity_release(identity).map(str::to_ascii_lowercase);
-    let expected_family = if caption.contains("windows server 2016") {
-        Some("windows server 2016")
-    } else if caption.contains("windows 10") {
-        Some("windows 10")
-    } else {
-        None
-    };
+    let profile = windows_identity_profile(identity);
     let mut eligible = Vec::new();
+    let mut evaluations = Vec::with_capacity(candidates.len());
+    let mut seen_guids = Vec::<String>::new();
     for candidate in candidates {
-        let Some(title) = candidate
+        let title = candidate
             .get("Title")
             .or_else(|| candidate.get("title"))
             .and_then(Value::as_str)
-        else {
-            continue;
-        };
-        let title_lower = title.to_ascii_lowercase();
-        if servicing_stack != title_lower.contains("servicing stack update") {
-            continue;
-        }
-        if !title_lower.contains(&requested)
-            || !title_lower.contains("x64")
-            || title_lower.contains("arm64")
-            || title_lower.contains("x86")
-            || title_lower.contains("dynamic cumulative update")
-            || title_lower.contains("preview")
-            || title_lower.contains(".net")
-            || title_lower.contains("enablement package")
-        {
-            continue;
-        }
-        let Some(family) = expected_family else {
-            continue;
-        };
-        if !title_lower.contains(family) {
-            continue;
-        }
-        if family == "windows 10"
-            && let Some(release) = release.as_deref()
-            && !title_lower.contains(&format!("version {release}"))
-        {
-            continue;
-        }
-        let products = candidate
-            .get("Products")
-            .or_else(|| candidate.get("products"))
-            .map(value_search_text)
             .unwrap_or_default();
-        if !products.is_empty() && !products.contains(family) {
-            continue;
+        let title_lower = title.to_ascii_lowercase();
+        let mut reasons = Vec::new();
+        if title.is_empty() {
+            reasons.push("candidate title is missing".to_owned());
         }
-        let Some(guid) = candidate
+        if servicing_stack != title_lower.contains("servicing stack update") {
+            reasons.push(if servicing_stack {
+                "candidate is not a Servicing Stack Update".to_owned()
+            } else {
+                "candidate is a Servicing Stack Update, not the requested package type".to_owned()
+            });
+        }
+        if !title_lower.contains(&requested) {
+            reasons.push(format!("title does not contain requested {requested_kb}"));
+        }
+        for (needle, reason) in [
+            (
+                "dynamic cumulative update",
+                "dynamic update packages are excluded",
+            ),
+            ("preview", "preview packages are excluded"),
+            (".net", ".NET packages are excluded"),
+            (
+                "enablement package",
+                "enablement packages require an explicit prerequisite policy",
+            ),
+        ] {
+            if title_lower.contains(needle) {
+                reasons.push(reason.to_owned());
+            }
+        }
+        match (
+            profile.architecture.as_deref(),
+            candidate_architecture(title),
+        ) {
+            (Some(expected), Some(actual)) if expected != actual => reasons.push(format!(
+                "architecture mismatch: guest is {expected}, candidate is {actual}"
+            )),
+            (None, _) => reasons.push("guest architecture is unknown".to_owned()),
+            (_, None) => {
+                reasons.push("candidate architecture is not declared in its title".to_owned())
+            }
+            _ => {}
+        }
+        match profile.family.as_deref() {
+            Some(family) => {
+                let family_lower = family.to_ascii_lowercase();
+                if !title_lower.contains(&family_lower) {
+                    reasons.push(format!(
+                        "OS family mismatch: guest is {family}, candidate title is {title:?}"
+                    ));
+                }
+                let products = candidate
+                    .get("Products")
+                    .or_else(|| candidate.get("products"))
+                    .map(value_search_text)
+                    .unwrap_or_default();
+                if !products.is_empty() && !products.contains(&family_lower) {
+                    reasons.push(format!(
+                        "catalog Products does not contain guest family {family}: {products:?}"
+                    ));
+                }
+                if family == "Windows 10" || family == "Windows 11" {
+                    match (profile.release.as_deref(), candidate_windows_release(title)) {
+                        (Some(expected), Some(actual))
+                            if !expected.eq_ignore_ascii_case(&actual) =>
+                        {
+                            reasons.push(format!(
+                                "release mismatch: guest is {expected}, candidate is {actual}"
+                            ));
+                        }
+                        (None, _) => reasons.push("guest Windows release is unknown".to_owned()),
+                        (_, None) => reasons.push(
+                            "candidate title does not declare a Windows Version release".to_owned(),
+                        ),
+                        _ => {}
+                    }
+                }
+            }
+            None => reasons.push("guest Windows family is unknown".to_owned()),
+        }
+        let guid = candidate
             .get("Guid")
             .or_else(|| candidate.get("guid"))
             .and_then(Value::as_str)
-        else {
-            continue;
-        };
+            .unwrap_or_default();
         if uuid::Uuid::parse_str(guid).is_err() {
-            continue;
+            reasons.push("candidate GUID is missing or malformed".to_owned());
+        } else if seen_guids
+            .iter()
+            .any(|seen| seen.eq_ignore_ascii_case(guid))
+        {
+            reasons.push(format!("duplicate catalog GUID {guid}"));
+        } else {
+            seen_guids.push(guid.to_owned());
         }
-        if eligible.iter().any(|existing: &Value| {
-            existing
-                .get("Guid")
-                .or_else(|| existing.get("guid"))
-                .and_then(Value::as_str)
-                .is_some_and(|existing_guid| existing_guid.eq_ignore_ascii_case(guid))
-        }) {
-            continue;
+        let accepted = reasons.is_empty();
+        if accepted {
+            eligible.push(candidate.clone());
         }
-        eligible.push(candidate.clone());
+        evaluations.push(json!({
+            "candidate": candidate,
+            "eligible": accepted,
+            "reasons": reasons,
+        }));
     }
     if eligible.len() == 1 {
         KbCandidateSelection::Selected(eligible.remove(0))
     } else {
+        let eligible_count = eligible.len();
         KbCandidateSelection::NeedsUserAction {
             reason: format!(
-                "deterministic OS/product/build/architecture filtering produced {} candidates",
-                eligible.len()
+                "deterministic KB filtering produced {eligible_count} eligible candidates from {}; inspect diagnostics.evaluations for per-candidate rejection reasons",
+                candidates.len()
             ),
-            candidates: eligible,
+            candidates: candidates.to_vec(),
+            diagnostics: json!({
+                "requested_kb": requested_kb,
+                "servicing_stack": servicing_stack,
+                "identity": profile,
+                "catalog_candidate_count": candidates.len(),
+                "eligible_candidate_count": eligible_count,
+                "eligible_candidates": eligible,
+                "evaluations": evaluations,
+            }),
         }
     }
 }
@@ -8526,34 +9080,7 @@ fn validate_elevated_guest_control(data: &Value) -> Result<()> {
 }
 
 fn validate_base_spec(spec: &BaseSpec) -> Result<()> {
-    if spec.schema_version != 2 {
-        bail!("base spec schema_version must be 2");
-    }
-    validate_identifier("project", &spec.project)?;
-    validate_identifier("base", &spec.base_id)?;
-    validate_identifier("credential", &spec.windows.credential_id)?;
-    if spec.guest_agent.service_name != "WinBranchAgent" {
-        bail!("guest_agent.service_name must be WinBranchAgent");
-    }
-    if !spec.windows.install_guest_additions {
-        bail!("base creation requires Windows Guest Additions installation");
-    }
-    if !(1..=4).contains(&spec.vm.cpu)
-        || !(2048..=4096).contains(&spec.vm.memory_mb)
-        || spec.vm.disk_gb != 32
-    {
-        bail!("base VM limits are cpu 1..=4, memory_mb 2048..=4096, and disk_gb exactly 32");
-    }
-    if spec.resources.max_running_branches != 1 {
-        bail!("resources.max_running_branches must be exactly 1");
-    }
-    if spec.snapshot_name != "frozen-base" {
-        bail!("integration policy requires snapshot_name: frozen-base");
-    }
-    if spec.iso.id.is_none() && spec.iso.path.is_none() {
-        bail!("base spec iso requires id or path");
-    }
-    Ok(())
+    spec.validate_contract().map_err(anyhow::Error::msg)
 }
 
 /// Builds the fixed Windows Setup post-install command used to bridge the
@@ -8603,219 +9130,10 @@ fn base64_standard(input: &[u8]) -> String {
     output
 }
 
-fn allocate_kdnet_host_only_spec(
-    project: &str,
-    branch_id: &str,
-    existing: &[HostOnlyNetworkState],
-) -> Result<HostOnlyNetworkSpec> {
-    let occupied: Vec<(u32, u32)> = existing
-        .iter()
-        .filter_map(|network| {
-            Some((
-                u32::from(network.host_ip.parse::<Ipv4Addr>().ok()?),
-                u32::from(network.network_mask.parse::<Ipv4Addr>().ok()?),
-            ))
-        })
-        .collect();
-    let octet = (240u8..=254)
-        .find(|octet| {
-            let candidate = u32::from(Ipv4Addr::new(192, 168, *octet, 1));
-            occupied
-                .iter()
-                .all(|(address, mask)| address & mask != candidate & mask)
-        })
-        .ok_or_else(|| anyhow!("no unoccupied WinBranch host-only /24 is available"))?;
-    let mut hasher = Sha256::new();
-    hasher.update(project.as_bytes());
-    hasher.update([0]);
-    hasher.update(branch_id.as_bytes());
-    let suffix = hex::encode(hasher.finalize());
-    Ok(HostOnlyNetworkSpec {
-        name: format!("winbranch-kdnet-{}", &suffix[..16]),
-        expected_interface_id: None,
-        host_ip: format!("192.168.{octet}.1"),
-        dhcp_server_ip: format!("192.168.{octet}.2"),
-        network_mask: "255.255.255.0".to_owned(),
-        lower_ip: format!("192.168.{octet}.100"),
-        upper_ip: format!("192.168.{octet}.199"),
-    })
-}
-
-fn render_kdnet_guest_script(expected_mac: &str, host_only_ip: &str, target_port: u16) -> String {
-    format!(
-        "$ErrorActionPreference = 'Stop'\n$ExpectedMac = '{}'.Replace(':','').Replace('-','').ToUpperInvariant()\n$Adapters = @(Get-CimInstance Win32_NetworkAdapter | Where-Object {{ $PSItem.MACAddress -and $PSItem.PNPDeviceID -and $PSItem.MACAddress.Replace(':','').Replace('-','').ToUpperInvariant() -eq $ExpectedMac }})\nif ($Adapters.Count -ne 1) {{ throw \"expected exactly one NIC2 adapter with MAC $ExpectedMac, found $($Adapters.Count)\" }}\nif (-not (Get-Command Get-PnpDeviceProperty -ErrorAction SilentlyContinue)) {{ throw 'Get-PnpDeviceProperty is required to resolve NIC2 PCI bus parameters' }}\n$InstanceId = $Adapters[0].PNPDeviceID\n$Bus = [uint32](Get-PnpDeviceProperty -InstanceId $InstanceId -KeyName 'DEVPKEY_Device_BusNumber').Data\n$Address = [uint32](Get-PnpDeviceProperty -InstanceId $InstanceId -KeyName 'DEVPKEY_Device_Address').Data\n$Device = ($Address -shr 16) -band 0xffff\n$Function = $Address -band 0xffff\n$BusParams = \"$Bus.$Device.$Function\"\nif ($BusParams -notmatch '^\\d+\\.\\d+\\.\\d+$') {{ throw \"invalid NIC2 PCI busparams: $BusParams\" }}\nWrite-Output \"WinBranch KDNET NIC2 MAC=$ExpectedMac busparams=$BusParams fixed-point={host_only_ip}:{target_port}\"\n& bcdedit.exe /debug on\nif ($LASTEXITCODE -ne 0) {{ throw \"bcdedit /debug on failed with exit code $LASTEXITCODE\" }}\n& bcdedit.exe /dbgsettings net 'hostip:{host_only_ip}' 'port:{target_port}'\nif ($LASTEXITCODE -ne 0) {{ throw \"bcdedit /dbgsettings net failed with exit code $LASTEXITCODE\" }}\n& bcdedit.exe /set '{{dbgsettings}}' busparams $BusParams\nif ($LASTEXITCODE -ne 0) {{ throw \"bcdedit busparams failed with exit code $LASTEXITCODE\" }}\n& bcdedit.exe /dbgsettings\nif ($LASTEXITCODE -ne 0) {{ throw \"bcdedit /dbgsettings verification failed with exit code $LASTEXITCODE\" }}\nWrite-Output 'KDNET changed boot configuration. Use WinBranch branch stop/start; this script intentionally does not reboot.'\n",
-        expected_mac
-    )
-}
-
-fn resolve_kdnet_script_output(
-    workspace: &Path,
-    project: &str,
-    branch_id: &str,
-    requested: Option<&Path>,
-) -> Result<PathBuf> {
-    validate_identifier("project", project)?;
-    validate_identifier("branch", branch_id)?;
-    let candidate = requested.map_or_else(
-        || {
-            workspace
-                .join("diagnostics")
-                .join(format!("kdnet-{project}-{branch_id}.ps1"))
-        },
-        |path| {
-            if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                workspace.join(path)
-            }
-        },
-    );
-    if !candidate
-        .extension()
-        .and_then(|value| value.to_str())
-        .is_some_and(|value| value.eq_ignore_ascii_case("ps1"))
-    {
-        bail!("KDNET script output must have a .ps1 extension");
-    }
-    let file_name = candidate
-        .file_name()
-        .ok_or_else(|| anyhow!("KDNET script output has no file name"))?;
-    let parent = candidate
-        .parent()
-        .ok_or_else(|| anyhow!("KDNET script output has no parent directory"))?;
-    fs::create_dir_all(parent)?;
-    let workspace = fs::canonicalize(workspace)?;
-    let parent = fs::canonicalize(parent)?;
-    if !parent.starts_with(&workspace) {
-        bail!("KDNET script output must remain inside the WinBranch workspace");
-    }
-    let output = parent.join(file_name);
-    ensure_host_existing_ancestors_no_reparse(&output)?;
-    Ok(output)
-}
-
-fn write_verified_kdnet_script(
-    output: &Path,
-    body: &[u8],
-    overwrite: bool,
-) -> Result<KdnetGuestScriptFile> {
-    let mut hasher = Sha256::new();
-    hasher.update(body);
-    let expected_sha256 = hex::encode(hasher.finalize());
-    match fs::symlink_metadata(output) {
-        Ok(metadata) => {
-            reject_host_reparse(output, &metadata)?;
-            if !metadata.is_file() {
-                bail!(
-                    "KDNET script output is not a regular file: {}",
-                    output.display()
-                );
-            }
-            let actual_sha256 = sha256_file(output)?;
-            if actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
-                return Ok(KdnetGuestScriptFile {
-                    path: output.to_path_buf(),
-                    size_bytes: metadata.len(),
-                    sha256: actual_sha256,
-                    reused: true,
-                    overwritten: false,
-                });
-            }
-            if !overwrite {
-                bail!(
-                    "KDNET_SCRIPT_DRIFTED: {} exists with SHA-256 {}; expected {}. Pass --overwrite-script only after reviewing the file",
-                    output.display(),
-                    actual_sha256,
-                    expected_sha256
-                );
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-
-    let parent = output
-        .parent()
-        .ok_or_else(|| anyhow!("KDNET script output has no parent"))?;
-    let temporary = parent.join(format!(
-        ".winbranch-kdnet-script-{}.tmp",
-        uuid::Uuid::new_v4().simple()
-    ));
-    write_new_file(&temporary, body)?;
-    let overwritten = output.exists();
-    let backup = if overwritten {
-        let backup = parent.join(format!(
-            ".winbranch-kdnet-script-backup-{}.tmp",
-            uuid::Uuid::new_v4().simple()
-        ));
-        fs::rename(output, &backup)?;
-        Some(backup)
-    } else {
-        None
-    };
-    if let Err(error) = fs::rename(&temporary, output) {
-        if let Some(backup) = backup.as_ref() {
-            let _ = fs::rename(backup, output);
-        }
-        let _ = fs::remove_file(&temporary);
-        return Err(error)
-            .with_context(|| format!("failed to commit KDNET script {}", output.display()));
-    }
-    if let Some(backup) = backup {
-        fs::remove_file(backup)?;
-    }
-    let actual_sha256 = sha256_file(output)?;
-    if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
-        bail!("written KDNET script failed SHA-256 verification");
-    }
-    Ok(KdnetGuestScriptFile {
-        path: output.to_path_buf(),
-        size_bytes: fs::metadata(output)?.len(),
-        sha256: actual_sha256,
-        reused: false,
-        overwritten,
-    })
-}
-
-fn route_local_ipv4(debugger_ip: Ipv4Addr, debugger_port: u16) -> Result<Ipv4Addr> {
-    let probe = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
-        .context("failed to create debugger route probe")?;
-    probe
-        .connect(SocketAddrV4::new(debugger_ip, debugger_port))
-        .context("no IPv4 route exists to the configured debugger endpoint")?;
-    match probe.local_addr()? {
-        SocketAddr::V4(endpoint) if !endpoint.ip().is_unspecified() => Ok(*endpoint.ip()),
-        _ => bail!("debugger route did not select a concrete IPv4 uplink"),
-    }
-}
-
-fn validate_kdnet_key(key: &str) -> Result<()> {
-    let groups = key.split('.').collect::<Vec<_>>();
-    if groups.len() != 4
-        || groups
-            .iter()
-            .any(|group| group.is_empty() || group.len() > 13)
-        || groups
-            .iter()
-            .flat_map(|group| group.bytes())
-            .any(|byte| !byte.is_ascii_lowercase() && !byte.is_ascii_digit())
-    {
-        bail!(
-            "invalid KDNET key: expected four dot-separated groups of 1..=13 lowercase base-36 characters"
-        );
-    }
-    Ok(())
-}
-
-fn ipv4_in_range(address: Ipv4Addr, lower: &str, upper: &str) -> Result<bool> {
-    let lower: Ipv4Addr = lower.parse().context("invalid lower IPv4 range")?;
-    let upper: Ipv4Addr = upper.parse().context("invalid upper IPv4 range")?;
-    Ok(lower <= address && address <= upper)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use winbranch_state::NewOperation;
 
     #[test]
     fn unattended_bootstrap_is_encoded_and_fixed_to_local_system_agent() {
@@ -8846,6 +9164,53 @@ mod tests {
     fn identifiers_reject_shell_metacharacters() {
         assert!(validate_identifier("branch", "ok-1").is_ok());
         assert!(validate_identifier("branch", "bad;stop").is_err());
+    }
+
+    #[test]
+    fn branch_create_requires_explicit_resume_for_existing_incomplete_branch() {
+        let error = ensure_branch_invocation_allowed(
+            BranchInvocation::Create,
+            true,
+            NativeBranchState::NeedsUserAction,
+            "lab",
+            "kb5073455",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.starts_with("BRANCH_RESUME_REQUIRED:"));
+        assert!(error.contains("winbranch branch resume kb5073455 --project lab"));
+        assert!(error.contains("No VM or guest side effect was started"));
+
+        assert!(
+            ensure_branch_invocation_allowed(
+                BranchInvocation::Resume,
+                true,
+                NativeBranchState::NeedsUserAction,
+                "lab",
+                "kb5073455",
+            )
+            .is_ok()
+        );
+        assert!(
+            ensure_branch_invocation_allowed(
+                BranchInvocation::Create,
+                true,
+                NativeBranchState::Ready,
+                "lab",
+                "kb5073455",
+            )
+            .is_ok()
+        );
+        assert!(
+            ensure_branch_invocation_allowed(
+                BranchInvocation::Create,
+                false,
+                NativeBranchState::Planned,
+                "lab",
+                "new-branch",
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -8901,6 +9266,213 @@ mod tests {
     }
 
     #[test]
+    fn kb_approval_fingerprint_is_order_independent_but_identity_and_catalog_bound() {
+        let identity = json!({
+            "caption":"Microsoft Windows 11 Pro",
+            "version":"10.0.22631",
+            "build":"22631",
+            "ubr":6276,
+            "architecture":"64-bit",
+            "display_version":"23H2",
+            "edition_id":"Professional",
+            "computer_name":"ignored-host-name",
+            "last_boot_up_time":"2026-08-04T00:00:00Z"
+        });
+        let first = json!({"Title":"Candidate A (KB5073455)","Guid":"7dfdd366-8a81-486b-9775-b2a119f40cd9"});
+        let second = json!({"Title":"Candidate B (KB5073455)","Guid":"973bc97f-8215-4d9a-b488-129df47e7a6d"});
+        let fingerprint = kb_approval_fingerprint(
+            "KB5073455",
+            "recipe-a",
+            &identity,
+            &[first.clone(), second.clone()],
+        )
+        .unwrap();
+        assert_eq!(
+            fingerprint,
+            kb_approval_fingerprint(
+                "kb5073455",
+                "recipe-a",
+                &identity,
+                &[second.clone(), first.clone()],
+            )
+            .unwrap()
+        );
+        let mut rebooted = identity.clone();
+        rebooted["computer_name"] = json!("new-ignored-name");
+        rebooted["last_boot_up_time"] = json!("2026-08-05T00:00:00Z");
+        assert_eq!(
+            fingerprint,
+            kb_approval_fingerprint(
+                "KB5073455",
+                "recipe-a",
+                &rebooted,
+                &[first.clone(), second.clone()],
+            )
+            .unwrap()
+        );
+        let mut changed_build = identity.clone();
+        changed_build["ubr"] = json!(7000);
+        assert_ne!(
+            fingerprint,
+            kb_approval_fingerprint(
+                "KB5073455",
+                "recipe-a",
+                &changed_build,
+                &[first.clone(), second.clone()],
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            fingerprint,
+            kb_approval_fingerprint("KB5073455", "recipe-a", &identity, &[first]).unwrap()
+        );
+        assert_ne!(
+            fingerprint,
+            kb_approval_fingerprint("KB5073455", "recipe-b", &identity, &[second],).unwrap()
+        );
+    }
+
+    #[test]
+    fn kb_decisions_accept_only_persisted_candidate_guids_and_keep_rejection_reasons() {
+        fn unavailable_backend() -> Result<Box<dyn HypervisorBackend>> {
+            bail!("backend is not used by this test")
+        }
+        let store = StateStore::open_memory().unwrap();
+        store
+            .save_project("lab", "spec", &json!({"base":"base"}))
+            .unwrap();
+        let iso = store
+            .save_iso_fingerprint(IsoFingerprint {
+                canonical_path: "C:\\windows.iso",
+                size_bytes: 1,
+                sha256: "aa",
+                os_type_id: Some("Windows11_64"),
+                os_version: None,
+                os_flavor: None,
+                languages: None,
+                hints: None,
+                unattended_supported: Some(true),
+                images: &json!([]),
+                status: "READY",
+                last_error: None,
+            })
+            .unwrap();
+        store
+            .ensure_native_base(NewNativeBase {
+                project_id: "lab",
+                base_id: "base",
+                spec_hash: "spec",
+                spec: &json!({"project":"lab","base_id":"base"}),
+                spec_source_path: "C:\\recipes\\base.yaml",
+                vm_name: "[SEALED] base",
+                snapshot_name: "frozen-base",
+                iso_id: &iso.iso_id,
+                iso_sha256: &iso.sha256,
+                ownership_marker: "winbranch/lab/base/spec",
+            })
+            .unwrap();
+        store
+            .ensure_native_branch(NewNativeBranch {
+                project_id: "lab",
+                branch_id: "kb-branch",
+                base_id: "base",
+                clone_name: "kb-branch",
+                recipe_hash: "recipe",
+                kb_number: Some("KB5073455"),
+            })
+            .unwrap();
+        for state in [
+            NativeBranchState::Cloning,
+            NativeBranchState::GuestControlReady,
+            NativeBranchState::AgentReady,
+            NativeBranchState::NeedsUserAction,
+        ] {
+            store
+                .update_native_branch_state(
+                    "lab",
+                    "kb-branch",
+                    state,
+                    Some("test_checkpoint"),
+                    None,
+                    true,
+                )
+                .unwrap();
+        }
+        store
+            .set_native_branch_kb_state(
+                "lab",
+                "kb-branch",
+                &json!({
+                    "requested_kb":"KB5073455",
+                    "status":"NEEDS_USER_ACTION",
+                    "approval_fingerprint":"fingerprint",
+                    "candidates":[
+                        {"Title":"Candidate A","Guid":"7dfdd366-8a81-486b-9775-b2a119f40cd9"},
+                        {"Title":"Candidate B","Guid":"973bc97f-8215-4d9a-b488-129df47e7a6d"}
+                    ],
+                    "diagnostics":{},
+                }),
+            )
+            .unwrap();
+        let orchestrator = NativeOrchestrator::new(store, ".", unavailable_backend);
+        assert!(
+            orchestrator
+                .kb_select(
+                    "lab",
+                    Some("kb-branch"),
+                    "12345678-1234-1234-1234-1234567890ab",
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("KB_CANDIDATE_NOT_FOUND")
+        );
+        let rejected = orchestrator
+            .kb_reject(
+                "lab",
+                Some("kb-branch"),
+                "7DFDD366-8A81-486B-9775-B2A119F40CD9",
+                "superseded package",
+            )
+            .unwrap();
+        assert_eq!(
+            rejected
+                .pointer("/rejections/0/reason")
+                .and_then(Value::as_str),
+            Some("superseded package")
+        );
+        let selected = orchestrator
+            .kb_select(
+                "lab",
+                Some("kb-branch"),
+                "973bc97f-8215-4d9a-b488-129df47e7a6d",
+            )
+            .unwrap();
+        assert_eq!(
+            selected
+                .pointer("/selected_candidate/Guid")
+                .and_then(Value::as_str),
+            Some("973bc97f-8215-4d9a-b488-129df47e7a6d")
+        );
+        let stored = orchestrator
+            .store()
+            .native_branch("lab", "kb-branch")
+            .unwrap()
+            .unwrap()
+            .kb_state
+            .unwrap();
+        assert_eq!(
+            stored.get("status").and_then(Value::as_str),
+            Some("USER_SELECTED")
+        );
+        assert_eq!(
+            stored
+                .pointer("/decision/fingerprint")
+                .and_then(Value::as_str),
+            Some("fingerprint")
+        );
+    }
+
+    #[test]
     fn kb_selector_uses_family_release_architecture_and_guid() {
         let identity = json!({
             "caption":"Microsoft Windows 10 Pro",
@@ -8921,6 +9493,182 @@ mod tests {
             KbCandidateSelection::NeedsUserAction { reason, .. } => {
                 panic!("unexpected ambiguity: {reason}")
             }
+        }
+    }
+
+    #[test]
+    fn windows_11_identity_profile_uses_caption_over_legacy_product_name() {
+        let profile = windows_identity_profile(&json!({
+            "caption":"Microsoft Windows 11 Pro",
+            "product_name":"Windows 10 Pro",
+            "display_version":"23H2",
+            "build":"22631",
+            "ubr":5413,
+            "architecture":"64-bit",
+            "edition_id":"Professional",
+            "installation_type":"Client"
+        }));
+        assert_eq!(profile.family.as_deref(), Some("Windows 11"));
+        assert_eq!(profile.release.as_deref(), Some("23H2"));
+        assert_eq!(profile.full_build.as_deref(), Some("22631.5413"));
+        assert_eq!(profile.architecture.as_deref(), Some("x64"));
+        assert_eq!(profile.consistency, "CONSISTENT");
+        assert!(
+            profile
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("legacy Windows 10"))
+        );
+    }
+
+    #[test]
+    fn windows_identity_profile_marks_release_build_conflicts() {
+        let profile = windows_identity_profile(&json!({
+            "caption":"Microsoft Windows 11 Pro",
+            "display_version":"23H2",
+            "build":"22621",
+            "ubr":1,
+            "architecture":"64-bit"
+        }));
+        assert_eq!(profile.consistency, "INCONSISTENT");
+        assert!(
+            profile
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("known Windows 11 build 22621 release 22H2"))
+        );
+    }
+
+    #[test]
+    fn kb_selector_accepts_exact_windows_11_release_and_architecture() {
+        let identity = json!({
+            "caption":"Microsoft Windows 11 Pro",
+            "display_version":"23H2",
+            "build":"22631",
+            "architecture":"64-bit"
+        });
+        let candidates = vec![
+            json!({"Title":"2026-01 Cumulative Update for Windows 11 Version 23H2 for x64-based Systems (KB5073455)","Products":"Windows 11","Guid":"7dfdd366-8a81-486b-9775-b2a119f40cd9"}),
+            json!({"Title":"2026-01 Cumulative Update for Windows 11 Version 23H2 for arm64-based Systems (KB5073455)","Products":"Windows 11","Guid":"973bc97f-8215-4d9a-b488-129df47e7a6d"}),
+        ];
+        match select_kb_candidate("KB5073455", &identity, &candidates, false) {
+            KbCandidateSelection::Selected(selected) => assert_eq!(
+                selected.get("Guid").and_then(Value::as_str),
+                Some("7dfdd366-8a81-486b-9775-b2a119f40cd9")
+            ),
+            KbCandidateSelection::NeedsUserAction { reason, .. } => panic!("{reason}"),
+        }
+    }
+
+    #[test]
+    fn kb_selector_explains_windows_11_release_rejection() {
+        let identity = json!({
+            "caption":"Microsoft Windows 11 Pro",
+            "display_version":"22H2",
+            "build":"22621",
+            "architecture":"64-bit"
+        });
+        let candidates = vec![json!({
+            "Title":"2026-01 Cumulative Update for Windows 11 Version 23H2 for x64-based Systems (KB5073455)",
+            "Products":"Windows 11",
+            "Guid":"7dfdd366-8a81-486b-9775-b2a119f40cd9"
+        })];
+        match select_kb_candidate("KB5073455", &identity, &candidates, false) {
+            KbCandidateSelection::NeedsUserAction {
+                candidates,
+                diagnostics,
+                ..
+            } => {
+                assert_eq!(candidates.len(), 1, "catalog evidence must be retained");
+                assert_eq!(
+                    diagnostics
+                        .pointer("/eligible_candidate_count")
+                        .and_then(Value::as_u64),
+                    Some(0)
+                );
+                let reasons = diagnostics
+                    .pointer("/evaluations/0/reasons")
+                    .and_then(Value::as_array)
+                    .unwrap();
+                assert!(reasons.iter().any(|reason| {
+                    reason
+                        .as_str()
+                        .is_some_and(|reason| reason.contains("guest is 22H2, candidate is 23h2"))
+                }));
+            }
+            KbCandidateSelection::Selected(_) => panic!("mismatched release was selected"),
+        }
+    }
+
+    #[test]
+    fn kb_selector_does_not_assume_x64_when_guest_is_arm64() {
+        let identity = json!({
+            "caption":"Microsoft Windows 11 Pro",
+            "display_version":"23H2",
+            "build":"22631",
+            "architecture":"ARM64"
+        });
+        let candidates = vec![
+            json!({"Title":"Cumulative Update for Windows 11 Version 23H2 for x64-based Systems (KB5073455)","Products":"Windows 11","Guid":"7dfdd366-8a81-486b-9775-b2a119f40cd9"}),
+            json!({"Title":"Cumulative Update for Windows 11 Version 23H2 for arm64-based Systems (KB5073455)","Products":"Windows 11","Guid":"973bc97f-8215-4d9a-b488-129df47e7a6d"}),
+        ];
+        match select_kb_candidate("KB5073455", &identity, &candidates, false) {
+            KbCandidateSelection::Selected(selected) => assert_eq!(
+                selected.get("Guid").and_then(Value::as_str),
+                Some("973bc97f-8215-4d9a-b488-129df47e7a6d")
+            ),
+            KbCandidateSelection::NeedsUserAction { reason, .. } => panic!("{reason}"),
+        }
+    }
+
+    #[test]
+    fn kb_selector_supports_versioned_windows_server_families() {
+        let identity = json!({
+            "caption":"Microsoft Windows Server 2022 Datacenter",
+            "build":"20348",
+            "architecture":"64-bit",
+            "installation_type":"Server Core"
+        });
+        let candidates = vec![
+            json!({"Title":"Cumulative Update for Microsoft server operating system version 21H2 for x64-based Systems (KB5099999)","Products":"Windows Server 2022","Guid":"12345678-1234-1234-1234-1234567890ab"}),
+            json!({"Title":"Cumulative Update for Windows Server 2022 for x64-based Systems (KB5099999)","Products":"Windows Server 2022","Guid":"22345678-1234-1234-1234-1234567890ab"}),
+        ];
+        match select_kb_candidate("KB5099999", &identity, &candidates, false) {
+            KbCandidateSelection::Selected(selected) => assert_eq!(
+                selected.get("Guid").and_then(Value::as_str),
+                Some("22345678-1234-1234-1234-1234567890ab")
+            ),
+            KbCandidateSelection::NeedsUserAction { reason, .. } => panic!("{reason}"),
+        }
+    }
+
+    #[test]
+    fn kb_selector_preserves_catalog_evidence_for_unknown_guests() {
+        let candidates = vec![json!({
+            "Title":"Cumulative Update for Windows 11 Version 23H2 for x64-based Systems (KB5073455)",
+            "Products":"Windows 11",
+            "Guid":"7dfdd366-8a81-486b-9775-b2a119f40cd9"
+        })];
+        match select_kb_candidate(
+            "KB5073455",
+            &json!({"caption":"Unknown OS"}),
+            &candidates,
+            false,
+        ) {
+            KbCandidateSelection::NeedsUserAction {
+                candidates,
+                diagnostics,
+                ..
+            } => {
+                assert_eq!(candidates.len(), 1);
+                assert_eq!(
+                    diagnostics
+                        .pointer("/identity/consistency")
+                        .and_then(Value::as_str),
+                    Some("INCOMPLETE")
+                );
+            }
+            KbCandidateSelection::Selected(_) => panic!("unknown guest was accepted"),
         }
     }
 
@@ -9022,19 +9770,22 @@ mod tests {
     }
 
     #[test]
-    fn successful_collection_recovers_interrupted_collecting_state() {
-        assert_eq!(
-            state_after_collection(NativeBranchState::Collecting),
-            NativeBranchState::Ready
-        );
-        assert_eq!(
-            state_after_collection(NativeBranchState::Ready),
-            NativeBranchState::Ready
-        );
-        assert_eq!(
-            state_after_collection(NativeBranchState::Drifted),
-            NativeBranchState::Drifted
-        );
+    fn operational_tools_do_not_write_branch_lifecycle() {
+        let source = include_str!("native.rs");
+        for (start_marker, end_marker) in [
+            ("pub fn driver_inventory", "pub fn driver_collect"),
+            ("pub fn driver_collect", "pub fn collect"),
+            ("pub fn collect", "pub fn debug_status"),
+            ("pub fn debug_set_enabled", "pub fn debug_start"),
+        ] {
+            let start = source.find(start_marker).unwrap();
+            let end = source[start..].find(end_marker).unwrap() + start;
+            let implementation = &source[start..end];
+            assert!(
+                !implementation.contains("update_native_branch_state"),
+                "{start_marker} must update operation/artifact/capability state, not branch lifecycle"
+            );
+        }
     }
 
     #[test]
@@ -9158,7 +9909,7 @@ mod tests {
     }
 
     #[test]
-    fn host_memory_admission_is_opt_in_for_every_vm_start_path() {
+    fn host_memory_admission_is_mandatory_for_every_vm_start_path() {
         let source = include_str!("native.rs");
         let production = source.split("#[cfg(test)]").next().unwrap();
         assert_eq!(
@@ -9168,70 +9919,147 @@ mod tests {
         );
         assert!(
             production.matches("enforce_host_memory_policy(").count() >= 10,
-            "every existing VM start path must use the optional policy wrapper"
+            "every existing VM start path must enforce the resolved policy"
         );
+        let wrapper_start = production.find("fn enforce_host_memory_policy").unwrap();
+        let wrapper_end = production[wrapper_start..]
+            .find("fn native_branch_with_project_hint")
+            .unwrap()
+            + wrapper_start;
+        let wrapper = &production[wrapper_start..wrapper_end];
+        assert!(wrapper.contains("ensure_host_memory_capacity"));
+        assert!(!wrapper.contains(".map(|reserve_mb|"));
     }
 
     #[test]
-    fn kdnet_status_exposes_nic2_and_owned_dhcp_drift() {
-        let source = include_str!("native.rs");
-        let start = source.find("pub fn kdnet_status").unwrap();
-        let end = source[start..]
-            .find("pub fn run_prepared_kdnet_relay")
-            .map(|offset| start + offset)
-            .unwrap();
-        let implementation = &source[start..end];
-        assert!(implementation.contains("secondary_unchanged"));
-        assert!(implementation.contains("host_network_unchanged"));
-        assert!(implementation.contains("network.dhcp_enabled"));
-        assert!(implementation.contains("network.dhcp_server_ip"));
-        assert!(implementation.contains("network.lower_ip"));
-        assert!(implementation.contains("network.upper_ip"));
-    }
+    fn memory_policy_uses_recipe_by_default_and_command_override_when_present() {
+        fn unavailable_backend() -> Result<Box<dyn HypervisorBackend>> {
+            bail!("backend is not used by this test")
+        }
 
-    #[test]
-    fn kdnet_key_format_matches_the_documented_four_base36_groups() {
-        assert!(validate_kdnet_key("m94cdr7mkd1g.2kr136s4s2gjn.g4fjk4arnn69.zjgk4tc396li").is_ok());
-        assert!(validate_kdnet_key("too.few.groups").is_err());
-        assert!(validate_kdnet_key("UPPERCASE.2kr136s4s2gjn.g4fjk4arnn69.zjgk4tc396li").is_err());
-        assert!(
-            validate_kdnet_key("group-with-dash.2kr136s4s2gjn.g4fjk4arnn69.zjgk4tc396li").is_err()
+        let orchestrator =
+            NativeOrchestrator::new(StateStore::open_memory().unwrap(), ".", unavailable_backend);
+        assert_eq!(
+            orchestrator.resolved_host_memory_policy(4096, 3072),
+            HostMemoryPolicyReport {
+                guest_memory_mb: 4096,
+                reserve_mb: 3072,
+                minimum_available_before_start_mb: 7168,
+                source: "recipe_resolved",
+            }
         );
+
+        let overridden = orchestrator
+            .with_host_memory_reserve(Some(2048))
+            .resolved_host_memory_policy(4096, 3072);
+        assert_eq!(overridden.reserve_mb, 2048);
+        assert_eq!(overridden.minimum_available_before_start_mb, 6144);
+        assert_eq!(overridden.source, "command_override");
     }
 
     #[test]
-    fn kdnet_guest_script_uses_only_the_branch_powershell_bcdedit_subset() {
-        let script = render_kdnet_guest_script("080027120212", "192.168.240.1", 50_001);
-        assert!(script.contains("$PSItem.MACAddress"));
-        assert!(!script.contains("$_.MACAddress"));
-        assert!(!script.contains("$*.MACAddress"));
-        assert!(script.contains("bcdedit.exe /debug on"));
-        assert!(script.contains("bcdedit.exe /dbgsettings net"));
-        assert!(script.contains("bcdedit.exe /set '{dbgsettings}' busparams $BusParams"));
-        assert!(!script.contains("kdnet.exe"));
-        assert!(!script.contains("shutdown.exe"));
-    }
+    fn artifact_json_commit_replaces_only_after_complete_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("inventory.json");
+        fs::write(&destination, b"previous verified bytes").unwrap();
 
-    #[test]
-    fn kdnet_script_generation_is_hash_idempotent_and_never_silently_overwrites() {
-        let workspace = tempfile::tempdir().unwrap();
-        let output = resolve_kdnet_script_output(
-            workspace.path(),
-            "lab",
-            "branch-1",
-            Some(Path::new("diagnostics/kdnet.ps1")),
+        write_json_artifact_atomic(
+            &destination,
+            &json!({"status": "verified", "count": 2}),
+            "test-write",
         )
         .unwrap();
-        let first = write_verified_kdnet_script(&output, b"safe-script", false).unwrap();
-        assert!(!first.reused);
-        assert!(!first.overwritten);
-        let reused = write_verified_kdnet_script(&output, b"safe-script", false).unwrap();
-        assert!(reused.reused);
-        assert!(write_verified_kdnet_script(&output, b"different", false).is_err());
-        let overwritten = write_verified_kdnet_script(&output, b"different", true).unwrap();
-        assert!(!overwritten.reused);
-        assert!(overwritten.overwritten);
-        assert_eq!(fs::read(output).unwrap(), b"different");
+
+        let value: Value = serde_json::from_slice(&fs::read(&destination).unwrap()).unwrap();
+        assert_eq!(value, json!({"status": "verified", "count": 2}));
+        assert!(fs::read_dir(directory.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("partial")
+        }));
+    }
+
+    #[test]
+    fn stored_agent_path_is_resolved_from_recipe_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let recipe_directory = directory.path().join("recipes");
+        let binary_directory = directory.path().join("bin");
+        fs::create_dir_all(&recipe_directory).unwrap();
+        fs::create_dir_all(&binary_directory).unwrap();
+        let binary = binary_directory.join("agent.exe");
+        fs::write(&binary, b"agent").unwrap();
+        let recipe = recipe_directory.join("base.yaml");
+        fs::write(&recipe, b"recipe").unwrap();
+        let spec: BaseSpec = serde_yaml::from_str(
+            r#"
+schema_version: 2
+project: lab
+base_id: base
+iso: { path: ../windows.iso }
+vm: { name: "[SEALED] base" }
+windows: { username: vmadmin, credential_id: lab-admin }
+guest_agent: { host_binary: ../bin/agent.exe }
+"#,
+        )
+        .unwrap();
+
+        let resolved =
+            resolve_agent_binary_from_spec(directory.path(), &spec, recipe.to_str()).unwrap();
+        assert_eq!(resolved, fs::canonicalize(binary).unwrap());
+    }
+
+    #[test]
+    fn iso_path_is_resolved_from_recipe_directory() {
+        fn unavailable_backend() -> Result<Box<dyn HypervisorBackend>> {
+            bail!("backend is not used by this test")
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let recipe_directory = directory.path().join("recipes");
+        fs::create_dir_all(&recipe_directory).unwrap();
+        let iso_path = directory.path().join("windows.iso");
+        fs::write(&iso_path, b"iso").unwrap();
+        let canonical_iso = fs::canonicalize(&iso_path).unwrap();
+        let images = json!([]);
+        let store = StateStore::open_memory().unwrap();
+        store
+            .save_iso_fingerprint(IsoFingerprint {
+                canonical_path: canonical_iso.to_str().unwrap(),
+                size_bytes: 3,
+                sha256: "hash",
+                os_type_id: Some("Windows10_64"),
+                os_version: Some("10.0"),
+                os_flavor: Some("Professional"),
+                languages: Some("en-US"),
+                hints: None,
+                unattended_supported: Some(true),
+                images: &images,
+                status: "READY",
+                last_error: None,
+            })
+            .unwrap();
+        let orchestrator = NativeOrchestrator::new(store, directory.path(), unavailable_backend);
+        let loaded = LoadedBaseSpec {
+            spec: serde_yaml::from_str(
+                r#"
+schema_version: 2
+project: lab
+base_id: base
+iso: { path: ../windows.iso }
+vm: { name: "[SEALED] base" }
+windows: { username: vmadmin, credential_id: lab-admin }
+"#,
+            )
+            .unwrap(),
+            hash: "hash".to_owned(),
+            source_path: recipe_directory.join("base.yaml"),
+            base_dir: recipe_directory,
+        };
+
+        let resolved = orchestrator.resolve_iso(&loaded).unwrap();
+        assert_eq!(Path::new(&resolved.canonical_path), canonical_iso);
     }
 
     #[test]
@@ -9476,5 +10304,62 @@ mod tests {
         assert!(!implementation.contains(r"C:\ProgramData\WinBranch\inbox"));
         assert!(!implementation.contains(r"C:\ProgramData\WinBranch\artifacts"));
         assert!(!implementation.contains("remove_dir_all"));
+    }
+
+    #[test]
+    fn cancellation_is_consumed_before_the_next_mutation_side_effect() {
+        fn unavailable_backend() -> Result<Box<dyn HypervisorBackend>> {
+            bail!("backend must not be reached after cancellation")
+        }
+        let store = StateStore::open_memory().unwrap();
+        let request = json!({});
+        let operation = store
+            .begin_operation(
+                NewOperation {
+                    project_id: "lab",
+                    branch_id: Some("branch"),
+                    operation: "branch.start",
+                    request: &request,
+                    previous_lifecycle: Some("READY"),
+                    checkpoint: "accepted",
+                    owner_pid: 1,
+                    owner_process_started_at: Some(1),
+                    owner_user_sid: Some("S-1-5-21-test"),
+                    safe_state: "NO_SIDE_EFFECTS_STARTED",
+                    cancellable: true,
+                },
+                &["project/lab/branch/branch".to_owned()],
+            )
+            .unwrap();
+        store
+            .request_operation_cancel(&operation.operation_id)
+            .unwrap();
+        let orchestrator = NativeOrchestrator::new(store, ".", unavailable_backend);
+        orchestrator.set_active_operation(Some(operation.operation_id.clone()));
+
+        let error = orchestrator
+            .start_branch("lab", Some("branch"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("OPERATION_CANCELLED"));
+        let checkpoint = orchestrator
+            .store()
+            .operation(&operation.operation_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(checkpoint.checkpoint, "branch_start_preflight");
+        assert_eq!(
+            checkpoint.status,
+            winbranch_state::OperationStatus::CancelRequested
+        );
+        orchestrator
+            .store()
+            .interrupt_operation(
+                &operation.operation_id,
+                "test cancellation",
+                "STOPPED_AT_PERSISTED_CHECKPOINT",
+                &json!([]),
+            )
+            .unwrap();
     }
 }

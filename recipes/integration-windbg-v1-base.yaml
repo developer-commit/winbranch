@@ -4,7 +4,7 @@ base_id: winbranch-it-windbg-v1-base
 snapshot_name: frozen-base
 
 iso:
-  path: 19041.1.191206-1406.VB_RELEASE_CLIENTPRO_OEMRET_X64FRE_EN-US.ISO
+  path: ../19041.1.191206-1406.VB_RELEASE_CLIENTPRO_OEMRET_X64FRE_EN-US.ISO
 
 vm:
   name: "[SEALED] winbranch-it-windbg-v1-base"

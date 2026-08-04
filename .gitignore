@@ -65,7 +65,6 @@
 
 # Credentials, private keys, certificates and local environment files
 /secrets/
-/kdnet-key.txt
 *.pem
 *.key
 *.ppk
@@ -102,6 +101,7 @@ secrets*.yml
 !/recipes/base-minimal.example.yaml
 !/recipes/integration-base.yaml
 !/recipes/integration-windbg-v1-base.yaml
+!/recipes/integration-windows11-kb5073455.yaml
 
 # Temporary/editor/OS files
 *.tmp

@@ -16,10 +16,10 @@ sha2.workspace = true
 uuid.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
-ctrlc.workspace = true
 winbranch-domain.workspace = true
 winbranch-state.workspace = true
 winbranch-hypervisor.workspace = true
+windows-sys.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

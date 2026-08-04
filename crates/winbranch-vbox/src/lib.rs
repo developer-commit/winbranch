@@ -8,12 +8,15 @@ mod windows;
 
 #[cfg(windows)]
 pub use windows::{
-    AbiGateReport, BaseFinalizeReport, BaseMachineResources, BaseMachineSpec, DetectedImage,
-    GuestAdditionsInfo, GuestFileCopyRequest, GuestProcessReport, GuestProcessRequest,
-    HostOnlyAttachmentReport, HostOnlyNetworkSpec, HostOnlyNetworkState, IsoDetection,
-    LinkedCloneResult, LinkedCloneSpec, MachineStateInfo, MachineSummary, NatRedirectRule,
-    NetworkAdapterState, OwnedMachineDeleteSpec, ProgressReport, Result, RuntimeVersion,
-    ScreenCapture, SerialPortState, SnapshotResult, UnattendedInstall, VboxError, VirtualBox,
+    AbiGateReport, BaseFinalizeReport, BaseMachineResources, BaseMachineSpec, BranchCloneMode,
+    BranchCloneResult, BranchSnapshotNode, BranchSnapshotResult, CloneBranchSnapshotSpec,
+    DeleteBranchSnapshotSpec, DetectedImage, GuestAdditionsInfo, GuestFileCopyRequest,
+    GuestProcessReport, GuestProcessRequest, IsoDetection, LinkedCloneResult, LinkedCloneSpec,
+    MachineStateInfo, MachineSummary, NatRedirectRule, OwnedMachineDeleteSpec, ProgressReport,
+    RestoreBranchSnapshotSpec, Result, RuntimeVersion, ScreenCapture, SerialPortState,
+    SnapshotDeleteResult, SnapshotRestoreResult, SnapshotResult, SnapshotTreeReport,
+    StorageAttachment, StorageMedium, TakeBranchSnapshotSpec, UnattendedInstall, VboxError,
+    VirtualBox,
 };
 
 #[cfg(not(windows))]

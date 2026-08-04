@@ -1,11 +1,18 @@
-use super::{StateError, StateStore, parse_date};
+use super::{ResourceBusy, StateError, StateStore, parse_date};
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::str::FromStr;
+use std::{
+    fmt,
+    path::PathBuf,
+    str::FromStr,
+    sync::mpsc::{self, RecvTimeoutError, Sender},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
 use uuid::Uuid;
-use winbranch_domain::{BaseState, NativeBranchState};
+use winbranch_domain::{BaseState, NativeBranchState, content_hash};
 
 pub(crate) const MIGRATION_2: &str = r#"
 CREATE TABLE IF NOT EXISTS iso_resources (
@@ -119,17 +126,6 @@ PRAGMA user_version = 3;
 "#;
 
 pub(crate) const MIGRATION_4: &str = r#"
-CREATE TABLE IF NOT EXISTS base_classic_debug_tools (
-    project_id TEXT NOT NULL,
-    base_id TEXT NOT NULL,
-    assets_json TEXT NOT NULL,
-    install_json TEXT,
-    verified INTEGER NOT NULL DEFAULT 0,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY(project_id, base_id),
-    FOREIGN KEY(project_id, base_id) REFERENCES base_resources_v2(project_id, base_id) ON DELETE CASCADE
-);
-
 PRAGMA user_version = 4;
 "#;
 
@@ -176,38 +172,6 @@ PRAGMA user_version = 7;
 "#;
 
 pub(crate) const MIGRATION_8: &str = r#"
-CREATE TABLE IF NOT EXISTS branch_kdnet_relays (
-    project_id TEXT NOT NULL,
-    branch_id TEXT NOT NULL,
-    enabled INTEGER NOT NULL DEFAULT 1,
-    host_interface_id TEXT NOT NULL,
-    host_interface_name TEXT NOT NULL,
-    host_network_name TEXT NOT NULL,
-    host_only_ip TEXT NOT NULL,
-    network_mask TEXT NOT NULL,
-    dhcp_server_ip TEXT NOT NULL,
-    dhcp_lower_ip TEXT NOT NULL,
-    dhcp_upper_ip TEXT NOT NULL,
-    nic_slot INTEGER NOT NULL CHECK(nic_slot = 1),
-    primary_nic_json TEXT NOT NULL,
-    secondary_nic_json TEXT NOT NULL,
-    target_port INTEGER NOT NULL CHECK(target_port BETWEEN 49152 AND 65535),
-    debugger_ip TEXT NOT NULL,
-    debugger_port INTEGER NOT NULL CHECK(debugger_port BETWEEN 49152 AND 65535),
-    uplink_ip TEXT NOT NULL,
-    relay_state TEXT NOT NULL DEFAULT 'STOPPED',
-    last_target_endpoint TEXT,
-    target_to_debugger_packets INTEGER NOT NULL DEFAULT 0,
-    debugger_to_target_packets INTEGER NOT NULL DEFAULT 0,
-    dropped_packets INTEGER NOT NULL DEFAULT 0,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY(project_id, branch_id),
-    UNIQUE(host_interface_id),
-    UNIQUE(host_only_ip, target_port),
-    UNIQUE(debugger_ip, debugger_port),
-    FOREIGN KEY(project_id, branch_id) REFERENCES branch_resources_v2(project_id, branch_id) ON DELETE CASCADE
-);
-
 PRAGMA user_version = 8;
 "#;
 
@@ -226,39 +190,197 @@ PRAGMA user_version = 9;
 "#;
 
 pub(crate) const MIGRATION_10: &str = r#"
-CREATE TABLE IF NOT EXISTS host_network_resources (
-    project_id TEXT NOT NULL,
-    branch_id TEXT NOT NULL,
-    vm_uuid TEXT NOT NULL,
-    status TEXT NOT NULL,
-    host_interface_id TEXT NOT NULL,
-    host_interface_name TEXT NOT NULL,
-    host_network_name TEXT NOT NULL,
-    host_only_ip TEXT NOT NULL,
-    network_mask TEXT NOT NULL,
-    dhcp_server_ip TEXT NOT NULL,
-    dhcp_lower_ip TEXT NOT NULL,
-    dhcp_upper_ip TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY(project_id, branch_id),
-    UNIQUE(host_interface_id)
-);
-
-INSERT OR IGNORE INTO host_network_resources(
-    project_id,branch_id,vm_uuid,status,host_interface_id,host_interface_name,
-    host_network_name,host_only_ip,network_mask,dhcp_server_ip,dhcp_lower_ip,
-    dhcp_upper_ip,created_at,updated_at)
-SELECT r.project_id,r.branch_id,b.vm_uuid,'ATTACHED',r.host_interface_id,
-       r.host_interface_name,r.host_network_name,r.host_only_ip,r.network_mask,
-       r.dhcp_server_ip,r.dhcp_lower_ip,r.dhcp_upper_ip,r.updated_at,r.updated_at
-FROM branch_kdnet_relays r
-JOIN branch_resources_v2 b
-  ON b.project_id=r.project_id AND b.branch_id=r.branch_id
-WHERE b.vm_uuid IS NOT NULL;
-
 PRAGMA user_version = 10;
 "#;
+
+pub(crate) const MIGRATION_11: &str = r#"
+DROP TABLE IF EXISTS base_classic_debug_tools;
+DROP TABLE IF EXISTS host_network_resources;
+DROP TABLE IF EXISTS branch_kdnet_relays;
+PRAGMA user_version = 11;
+"#;
+
+pub(crate) const MIGRATION_12: &str = r#"
+ALTER TABLE tasks ADD COLUMN previous_lifecycle TEXT;
+ALTER TABLE tasks ADD COLUMN checkpoint TEXT;
+ALTER TABLE tasks ADD COLUMN heartbeat_at TEXT;
+ALTER TABLE tasks ADD COLUMN owner_pid INTEGER;
+ALTER TABLE tasks ADD COLUMN safe_state TEXT;
+ALTER TABLE tasks ADD COLUMN cancellable INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN error_message TEXT;
+ALTER TABLE tasks ADD COLUMN next_actions_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE tasks ADD COLUMN updated_at TEXT;
+
+UPDATE tasks
+SET checkpoint=COALESCE(checkpoint, 'legacy_record'),
+    heartbeat_at=COALESCE(heartbeat_at, started_at),
+    safe_state=COALESCE(safe_state, 'UNKNOWN_LEGACY_STATE'),
+    updated_at=COALESCE(updated_at, finished_at, started_at);
+
+ALTER TABLE resource_locks RENAME TO resource_locks_v1;
+
+CREATE TABLE resource_locks (
+    resource_key TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+    owner_pid INTEGER NOT NULL,
+    acquired_at TEXT NOT NULL,
+    heartbeat_at TEXT NOT NULL
+);
+
+INSERT OR IGNORE INTO tasks(
+    task_id,project_id,branch_id,operation,status,attempt,request_json,response_json,
+    error_code,retryable,started_at,finished_at,previous_lifecycle,checkpoint,
+    heartbeat_at,owner_pid,safe_state,cancellable,error_message,next_actions_json,updated_at
+)
+SELECT
+    'legacy-lock:' || lower(hex(resource_key)),
+    '__legacy__',
+    NULL,
+    'legacy_resource_lock',
+    'INTERRUPTED',
+    1,
+    '{}',
+    NULL,
+    'LEGACY_RESOURCE_LOCK',
+    0,
+    acquired_at,
+    NULL,
+    NULL,
+    'legacy_lock_migration',
+    acquired_at,
+    0,
+    'UNKNOWN_LEGACY_STATE',
+    0,
+    'Legacy resource lock owner: ' || owner,
+    '["inspect the legacy lock and operation record before recovery"]',
+    acquired_at
+FROM resource_locks_v1;
+
+INSERT INTO resource_locks(resource_key,operation_id,owner_pid,acquired_at,heartbeat_at)
+SELECT
+    resource_key,
+    'legacy-lock:' || lower(hex(resource_key)),
+    0,
+    acquired_at,
+    acquired_at
+FROM resource_locks_v1;
+
+DROP TABLE resource_locks_v1;
+
+CREATE INDEX IF NOT EXISTS idx_tasks_project_started
+ON tasks(project_id, started_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_status_heartbeat
+ON tasks(status, heartbeat_at);
+
+CREATE INDEX IF NOT EXISTS idx_resource_locks_operation
+ON resource_locks(operation_id);
+
+PRAGMA user_version = 12;
+"#;
+
+pub(crate) const MIGRATION_13: &str = r#"
+ALTER TABLE tasks ADD COLUMN owner_process_started_at INTEGER;
+ALTER TABLE tasks ADD COLUMN owner_user_sid TEXT;
+PRAGMA user_version = 13;
+"#;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OperationStatus {
+    Pending,
+    Running,
+    CancelRequested,
+    Succeeded,
+    Failed,
+    Interrupted,
+}
+
+impl fmt::Display for OperationStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", format!("{self:?}").to_ascii_uppercase())
+    }
+}
+
+impl FromStr for OperationStatus {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let compact = value.replace('_', "").to_ascii_uppercase();
+        match compact.as_str() {
+            "PENDING" => Ok(Self::Pending),
+            "RUNNING" => Ok(Self::Running),
+            "CANCELREQUESTED" => Ok(Self::CancelRequested),
+            "SUCCEEDED" => Ok(Self::Succeeded),
+            "FAILED" => Ok(Self::Failed),
+            "INTERRUPTED" => Ok(Self::Interrupted),
+            _ => Err(format!("unknown operation status {value:?}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OperationRecord {
+    pub operation_id: String,
+    pub project_id: String,
+    pub branch_id: Option<String>,
+    pub operation: String,
+    pub status: OperationStatus,
+    pub attempt: u32,
+    pub request: Value,
+    pub response: Option<Value>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub retryable: bool,
+    pub previous_lifecycle: Option<String>,
+    pub checkpoint: String,
+    pub heartbeat_at: DateTime<Utc>,
+    pub owner_pid: Option<u32>,
+    pub owner_process_started_at: Option<u64>,
+    pub owner_user_sid: Option<String>,
+    pub safe_state: String,
+    pub cancellable: bool,
+    pub next_actions: Value,
+    pub started_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewOperation<'a> {
+    pub project_id: &'a str,
+    pub branch_id: Option<&'a str>,
+    pub operation: &'a str,
+    pub request: &'a Value,
+    pub previous_lifecycle: Option<&'a str>,
+    pub checkpoint: &'a str,
+    pub owner_pid: u32,
+    pub owner_process_started_at: Option<u64>,
+    pub owner_user_sid: Option<&'a str>,
+    pub safe_state: &'a str,
+    pub cancellable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResourceLockRecord {
+    pub resource_key: String,
+    pub operation_id: String,
+    pub owner_pid: u32,
+    pub acquired_at: DateTime<Utc>,
+    pub heartbeat_at: DateTime<Utc>,
+}
+
+pub struct OperationSession<'a> {
+    store: &'a StateStore,
+    operation: OperationRecord,
+    heartbeat: Option<OperationHeartbeat>,
+    finished: bool,
+}
+
+struct OperationHeartbeat {
+    stop: Sender<()>,
+    worker: Option<JoinHandle<()>>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct IsoResource {
@@ -375,16 +497,6 @@ pub struct NewNativeBranch<'a> {
     pub kb_number: Option<&'a str>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct BaseClassicDebugToolsRecord {
-    pub project_id: String,
-    pub base_id: String,
-    pub assets: Value,
-    pub install: Option<Value>,
-    pub verified: bool,
-    pub updated_at: DateTime<Utc>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BranchAgentTransportRecord {
     pub project_id: String,
@@ -412,61 +524,6 @@ pub struct PlaintextCredentialRecord {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct BranchKdnetRelayRecord {
-    pub project_id: String,
-    pub branch_id: String,
-    pub enabled: bool,
-    pub host_interface_id: String,
-    pub host_interface_name: String,
-    pub host_network_name: String,
-    pub host_only_ip: String,
-    pub network_mask: String,
-    pub dhcp_server_ip: String,
-    pub dhcp_lower_ip: String,
-    pub dhcp_upper_ip: String,
-    pub nic_slot: u32,
-    pub primary_nic: Value,
-    pub secondary_nic: Value,
-    pub target_port: u16,
-    pub debugger_ip: String,
-    pub debugger_port: u16,
-    pub uplink_ip: String,
-    pub relay_state: String,
-    pub last_target_endpoint: Option<String>,
-    pub target_to_debugger_packets: u64,
-    pub debugger_to_target_packets: u64,
-    pub dropped_packets: u64,
-    pub updated_at: DateTime<Utc>,
-}
-
-pub struct NewBranchKdnetRelay<'a> {
-    pub project_id: &'a str,
-    pub branch_id: &'a str,
-    pub host_interface_id: &'a str,
-    pub host_interface_name: &'a str,
-    pub host_network_name: &'a str,
-    pub host_only_ip: &'a str,
-    pub network_mask: &'a str,
-    pub dhcp_server_ip: &'a str,
-    pub dhcp_lower_ip: &'a str,
-    pub dhcp_upper_ip: &'a str,
-    pub primary_nic: &'a Value,
-    pub secondary_nic: &'a Value,
-    pub target_port: u16,
-    pub debugger_ip: &'a str,
-    pub debugger_port: u16,
-    pub uplink_ip: &'a str,
-}
-
-pub struct KdnetRelayRuntimeUpdate<'a> {
-    pub relay_state: &'a str,
-    pub last_target_endpoint: Option<&'a str>,
-    pub target_to_debugger_packets: u64,
-    pub debugger_to_target_packets: u64,
-    pub dropped_packets: u64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostExecutionContextRecord {
     pub scope: String,
@@ -476,39 +533,6 @@ pub struct HostExecutionContextRecord {
     pub elevated: bool,
     pub created_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct HostNetworkResourceRecord {
-    pub project_id: String,
-    pub branch_id: String,
-    pub vm_uuid: String,
-    pub status: String,
-    pub host_interface_id: String,
-    pub host_interface_name: String,
-    pub host_network_name: String,
-    pub host_only_ip: String,
-    pub network_mask: String,
-    pub dhcp_server_ip: String,
-    pub dhcp_lower_ip: String,
-    pub dhcp_upper_ip: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-
-pub struct NewHostNetworkResource<'a> {
-    pub project_id: &'a str,
-    pub branch_id: &'a str,
-    pub vm_uuid: &'a str,
-    pub status: &'a str,
-    pub host_interface_id: &'a str,
-    pub host_interface_name: &'a str,
-    pub host_network_name: &'a str,
-    pub host_only_ip: &'a str,
-    pub network_mask: &'a str,
-    pub dhcp_server_ip: &'a str,
-    pub dhcp_lower_ip: &'a str,
-    pub dhcp_upper_ip: &'a str,
 }
 
 impl StateStore {
@@ -554,6 +578,21 @@ impl StateStore {
 
     pub(crate) fn migrate_native_v10(&self) -> Result<(), StateError> {
         self.connection.execute_batch(MIGRATION_10)?;
+        Ok(())
+    }
+
+    pub(crate) fn migrate_native_v11(&self) -> Result<(), StateError> {
+        self.connection.execute_batch(MIGRATION_11)?;
+        Ok(())
+    }
+
+    pub(crate) fn migrate_native_v12(&self) -> Result<(), StateError> {
+        self.connection.execute_batch(MIGRATION_12)?;
+        Ok(())
+    }
+
+    pub(crate) fn migrate_native_v13(&self) -> Result<(), StateError> {
+        self.connection.execute_batch(MIGRATION_13)?;
         Ok(())
     }
 
@@ -866,10 +905,28 @@ impl StateStore {
         error: Option<&str>,
         retryable: bool,
     ) -> Result<(), StateError> {
-        self.connection.execute(
-            "UPDATE base_resources_v2 SET state=?3,last_verified_step=COALESCE(?4,last_verified_step),last_error=?5,retryable=?6,updated_at=?7 WHERE project_id=?1 AND base_id=?2",
-            params![project,base_id,state.to_string(),verified_step,error,retryable,Utc::now().to_rfc3339()],
+        let transaction = self.connection.unchecked_transaction()?;
+        let current_text: String = transaction.query_row(
+            "SELECT state FROM base_resources_v2 WHERE project_id=?1 AND base_id=?2",
+            params![project, base_id],
+            |row| row.get(0),
         )?;
+        let current = BaseState::from_str(&current_text).map_err(StateError::Invariant)?;
+        if !current.allows_transition_to(state) {
+            return Err(StateError::Invariant(format!(
+                "INVALID_LIFECYCLE_TRANSITION: base {project}/{base_id} cannot move from {current} to {state}"
+            )));
+        }
+        let changed = transaction.execute(
+            "UPDATE base_resources_v2 SET state=?3,last_verified_step=COALESCE(?4,last_verified_step),last_error=?5,retryable=?6,updated_at=?7 WHERE project_id=?1 AND base_id=?2 AND state=?8",
+            params![project,base_id,state.to_string(),verified_step,error,retryable,Utc::now().to_rfc3339(),current_text],
+        )?;
+        if changed != 1 {
+            return Err(StateError::Invariant(format!(
+                "base lifecycle changed concurrently for {project}/{base_id}"
+            )));
+        }
+        transaction.commit()?;
         Ok(())
     }
 
@@ -948,8 +1005,13 @@ impl StateStore {
                 now,
             ],
         )?;
-        self.native_branch(branch.project_id, branch.branch_id)?
-            .ok_or_else(|| StateError::Io(std::io::Error::other("branch upsert returned no row")))
+        let record = self
+            .native_branch(branch.project_id, branch.branch_id)?
+            .ok_or_else(|| {
+                StateError::Io(std::io::Error::other("branch upsert returned no row"))
+            })?;
+        self.ensure_active_branch_instance(branch.project_id, branch.branch_id, None)?;
+        Ok(record)
     }
 
     pub fn native_branch(
@@ -982,15 +1044,49 @@ impl StateStore {
             .map_err(StateError::from)
     }
 
-    pub fn delete_native_branch_record(
+    pub fn destroy_native_branch_record(
         &self,
         project: &str,
         branch_id: &str,
+        operation_id: &str,
     ) -> Result<(), StateError> {
         let transaction = self.connection.unchecked_transaction()?;
-        transaction.execute(
-            "DELETE FROM artifacts WHERE project_id=?1 AND branch_id=?2",
+        let branch_instance_id: String = transaction.query_row(
+            "SELECT branch_instance_id FROM branch_resources_v2 WHERE project_id=?1 AND branch_id=?2",
             params![project, branch_id],
+            |row| row.get(0),
+        )?;
+        let active_source_dependencies: u64 = transaction.query_row(
+            "SELECT COUNT(*) FROM branch_clone_edges WHERE source_branch_instance_id=?1 AND clone_mode='LINKED' AND dependency_state='ACTIVE'",
+            [&branch_instance_id],
+            |row| row.get(0),
+        )?;
+        if active_source_dependencies != 0 {
+            return Err(StateError::Invariant(format!(
+                "branch instance {branch_instance_id} still has {active_source_dependencies} active linked-clone dependencies"
+            )));
+        }
+        let now = Utc::now().to_rfc3339();
+        let marked = transaction.execute(
+            "UPDATE branch_instances SET status='DESTROYED',destroyed_operation_id=?2,destroyed_at=?3 WHERE branch_instance_id=?1 AND status='ACTIVE'",
+            params![branch_instance_id, operation_id, now],
+        )?;
+        if marked != 1 {
+            return Err(StateError::Invariant(format!(
+                "branch instance {branch_instance_id} is not active"
+            )));
+        }
+        transaction.execute(
+            "UPDATE branch_snapshots SET availability='DELETED',deleted_at=COALESCE(deleted_at,?2),delete_receipt_id=COALESCE(delete_receipt_id,?3) WHERE branch_instance_id=?1 AND availability<>'DELETED'",
+            params![branch_instance_id, now, format!("operation:{operation_id}")],
+        )?;
+        transaction.execute(
+            "DELETE FROM snapshot_protection_reasons WHERE reason='CLONE_DEPENDENCY' AND reference_id IN (SELECT clone_edge_id FROM branch_clone_edges WHERE target_branch_instance_id=?1 AND dependency_state='ACTIVE')",
+            [&branch_instance_id],
+        )?;
+        transaction.execute(
+            "UPDATE branch_clone_edges SET dependency_state='RELEASED',released_at=?2 WHERE target_branch_instance_id=?1 AND dependency_state='ACTIVE'",
+            params![branch_instance_id, now],
         )?;
         transaction.execute(
             "DELETE FROM project_cursors WHERE project_id=?1 AND branch_id=?2",
@@ -1045,10 +1141,28 @@ impl StateStore {
         error: Option<&str>,
         retryable: bool,
     ) -> Result<(), StateError> {
-        self.connection.execute(
-            "UPDATE branch_resources_v2 SET state=?3,last_verified_step=COALESCE(?4,last_verified_step),last_error=?5,retryable=?6,updated_at=?7 WHERE project_id=?1 AND branch_id=?2",
-            params![project,branch_id,state.to_string(),verified_step,error,retryable,Utc::now().to_rfc3339()],
+        let transaction = self.connection.unchecked_transaction()?;
+        let current_text: String = transaction.query_row(
+            "SELECT state FROM branch_resources_v2 WHERE project_id=?1 AND branch_id=?2",
+            params![project, branch_id],
+            |row| row.get(0),
         )?;
+        let current = NativeBranchState::from_str(&current_text).map_err(StateError::Invariant)?;
+        if !current.allows_transition_to(state) {
+            return Err(StateError::Invariant(format!(
+                "INVALID_LIFECYCLE_TRANSITION: branch {project}/{branch_id} cannot move from {current} to {state}"
+            )));
+        }
+        let changed = transaction.execute(
+            "UPDATE branch_resources_v2 SET state=?3,last_verified_step=COALESCE(?4,last_verified_step),last_error=?5,retryable=?6,updated_at=?7 WHERE project_id=?1 AND branch_id=?2 AND state=?8",
+            params![project,branch_id,state.to_string(),verified_step,error,retryable,Utc::now().to_rfc3339(),current_text],
+        )?;
+        if changed != 1 {
+            return Err(StateError::Invariant(format!(
+                "branch lifecycle changed concurrently for {project}/{branch_id}"
+            )));
+        }
+        transaction.commit()?;
         Ok(())
     }
 
@@ -1064,10 +1178,28 @@ impl StateStore {
         differencing_medium_uuid: &str,
         mac_address: &str,
     ) -> Result<(), StateError> {
-        self.connection.execute(
-            "UPDATE branch_resources_v2 SET vm_uuid=?3,base_vm_uuid=?4,snapshot_uuid=?5,root_medium_uuid=?6,differencing_medium_uuid=?7,mac_address=?8,updated_at=?9 WHERE project_id=?1 AND branch_id=?2",
-            params![project,branch_id,vm_uuid,base_vm_uuid,snapshot_uuid,root_medium_uuid,differencing_medium_uuid,mac_address,Utc::now().to_rfc3339()],
+        let instance = self.ensure_active_branch_instance(project, branch_id, None)?;
+        let transaction = self.connection.unchecked_transaction()?;
+        let bound = transaction.execute(
+            "UPDATE branch_instances SET vm_uuid=?2,source_base_snapshot_uuid=?3 WHERE branch_instance_id=?1 AND status='ACTIVE' AND (vm_uuid IS NULL OR vm_uuid=?2) AND (source_base_snapshot_uuid IS NULL OR source_base_snapshot_uuid=?3)",
+            params![instance.branch_instance_id,vm_uuid,snapshot_uuid],
         )?;
+        if bound != 1 {
+            return Err(StateError::Invariant(format!(
+                "branch instance {} cannot be rebound to a different VM or source snapshot",
+                instance.branch_instance_id
+            )));
+        }
+        let updated = transaction.execute(
+            "UPDATE branch_resources_v2 SET vm_uuid=?3,base_vm_uuid=?4,snapshot_uuid=?5,root_medium_uuid=?6,differencing_medium_uuid=?7,mac_address=?8,branch_instance_id=?9,source_base_snapshot_uuid=?5,updated_at=?10 WHERE project_id=?1 AND branch_id=?2",
+            params![project,branch_id,vm_uuid,base_vm_uuid,snapshot_uuid,root_medium_uuid,differencing_medium_uuid,mac_address,instance.branch_instance_id,Utc::now().to_rfc3339()],
+        )?;
+        if updated != 1 {
+            return Err(StateError::Invariant(format!(
+                "branch {project}/{branch_id} disappeared while binding native resources"
+            )));
+        }
+        transaction.commit()?;
         Ok(())
     }
 
@@ -1222,241 +1354,6 @@ impl StateStore {
             .map_err(StateError::from)
     }
 
-    pub fn save_host_network_resource(
-        &self,
-        resource: NewHostNetworkResource<'_>,
-    ) -> Result<HostNetworkResourceRecord, StateError> {
-        let now = Utc::now().to_rfc3339();
-        self.connection.execute(
-            r#"INSERT INTO host_network_resources(
-                 project_id,branch_id,vm_uuid,status,host_interface_id,host_interface_name,
-                 host_network_name,host_only_ip,network_mask,dhcp_server_ip,dhcp_lower_ip,
-                 dhcp_upper_ip,created_at,updated_at)
-               VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13)
-               ON CONFLICT(project_id,branch_id) DO UPDATE SET
-                 vm_uuid=excluded.vm_uuid,status=excluded.status,
-                 host_interface_id=excluded.host_interface_id,
-                 host_interface_name=excluded.host_interface_name,
-                 host_network_name=excluded.host_network_name,
-                 host_only_ip=excluded.host_only_ip,network_mask=excluded.network_mask,
-                 dhcp_server_ip=excluded.dhcp_server_ip,
-                 dhcp_lower_ip=excluded.dhcp_lower_ip,
-                 dhcp_upper_ip=excluded.dhcp_upper_ip,updated_at=excluded.updated_at"#,
-            params![
-                resource.project_id,
-                resource.branch_id,
-                resource.vm_uuid,
-                resource.status,
-                resource.host_interface_id,
-                resource.host_interface_name,
-                resource.host_network_name,
-                resource.host_only_ip,
-                resource.network_mask,
-                resource.dhcp_server_ip,
-                resource.dhcp_lower_ip,
-                resource.dhcp_upper_ip,
-                now,
-            ],
-        )?;
-        self.host_network_resource(resource.project_id, resource.branch_id)?
-            .ok_or_else(|| {
-                StateError::Io(std::io::Error::other(
-                    "host network resource upsert returned no row",
-                ))
-            })
-    }
-
-    pub fn host_network_resource(
-        &self,
-        project: &str,
-        branch_id: &str,
-    ) -> Result<Option<HostNetworkResourceRecord>, StateError> {
-        self.connection
-            .query_row(
-                "SELECT project_id,branch_id,vm_uuid,status,host_interface_id,host_interface_name,host_network_name,host_only_ip,network_mask,dhcp_server_ip,dhcp_lower_ip,dhcp_upper_ip,created_at,updated_at FROM host_network_resources WHERE project_id=?1 AND branch_id=?2",
-                params![project, branch_id],
-                |row| {
-                    Ok(HostNetworkResourceRecord {
-                        project_id: row.get(0)?,
-                        branch_id: row.get(1)?,
-                        vm_uuid: row.get(2)?,
-                        status: row.get(3)?,
-                        host_interface_id: row.get(4)?,
-                        host_interface_name: row.get(5)?,
-                        host_network_name: row.get(6)?,
-                        host_only_ip: row.get(7)?,
-                        network_mask: row.get(8)?,
-                        dhcp_server_ip: row.get(9)?,
-                        dhcp_lower_ip: row.get(10)?,
-                        dhcp_upper_ip: row.get(11)?,
-                        created_at: parse_date(row.get(12)?)?,
-                        updated_at: parse_date(row.get(13)?)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(StateError::from)
-    }
-
-    pub fn delete_host_network_resource(
-        &self,
-        project: &str,
-        branch_id: &str,
-    ) -> Result<(), StateError> {
-        self.connection.execute(
-            "DELETE FROM host_network_resources WHERE project_id=?1 AND branch_id=?2",
-            params![project, branch_id],
-        )?;
-        Ok(())
-    }
-
-    pub fn save_branch_kdnet_relay(
-        &self,
-        relay: NewBranchKdnetRelay<'_>,
-    ) -> Result<BranchKdnetRelayRecord, StateError> {
-        let now = Utc::now().to_rfc3339();
-        self.connection.execute(
-            r#"INSERT INTO branch_kdnet_relays(
-                 project_id,branch_id,enabled,host_interface_id,host_interface_name,
-                 host_network_name,host_only_ip,network_mask,dhcp_server_ip,dhcp_lower_ip,
-                 dhcp_upper_ip,nic_slot,primary_nic_json,secondary_nic_json,target_port,
-                 debugger_ip,debugger_port,uplink_ip,relay_state,updated_at)
-               VALUES(?1,?2,1,?3,?4,?5,?6,?7,?8,?9,?10,1,?11,?12,?13,?14,?15,?16,'STOPPED',?17)
-               ON CONFLICT(project_id,branch_id) DO UPDATE SET
-                 enabled=1,
-                 host_interface_id=excluded.host_interface_id,
-                 host_interface_name=excluded.host_interface_name,
-                 host_network_name=excluded.host_network_name,
-                 host_only_ip=excluded.host_only_ip,
-                 network_mask=excluded.network_mask,
-                 dhcp_server_ip=excluded.dhcp_server_ip,
-                 dhcp_lower_ip=excluded.dhcp_lower_ip,
-                 dhcp_upper_ip=excluded.dhcp_upper_ip,
-                 primary_nic_json=excluded.primary_nic_json,
-                 secondary_nic_json=excluded.secondary_nic_json,
-                 target_port=excluded.target_port,
-                 debugger_ip=excluded.debugger_ip,
-                 debugger_port=excluded.debugger_port,
-                 uplink_ip=excluded.uplink_ip,
-                 updated_at=excluded.updated_at"#,
-            params![
-                relay.project_id,
-                relay.branch_id,
-                relay.host_interface_id,
-                relay.host_interface_name,
-                relay.host_network_name,
-                relay.host_only_ip,
-                relay.network_mask,
-                relay.dhcp_server_ip,
-                relay.dhcp_lower_ip,
-                relay.dhcp_upper_ip,
-                serde_json::to_string(relay.primary_nic)?,
-                serde_json::to_string(relay.secondary_nic)?,
-                relay.target_port,
-                relay.debugger_ip,
-                relay.debugger_port,
-                relay.uplink_ip,
-                now,
-            ],
-        )?;
-        self.branch_kdnet_relay(relay.project_id, relay.branch_id)?
-            .ok_or_else(|| {
-                StateError::Io(std::io::Error::other("KDNET relay upsert returned no row"))
-            })
-    }
-
-    pub fn branch_kdnet_relay(
-        &self,
-        project: &str,
-        branch_id: &str,
-    ) -> Result<Option<BranchKdnetRelayRecord>, StateError> {
-        self.connection
-            .query_row(
-                "SELECT project_id,branch_id,enabled,host_interface_id,host_interface_name,host_network_name,host_only_ip,network_mask,dhcp_server_ip,dhcp_lower_ip,dhcp_upper_ip,nic_slot,primary_nic_json,secondary_nic_json,target_port,debugger_ip,debugger_port,uplink_ip,relay_state,last_target_endpoint,target_to_debugger_packets,debugger_to_target_packets,dropped_packets,updated_at FROM branch_kdnet_relays WHERE project_id=?1 AND branch_id=?2",
-                params![project, branch_id],
-                map_branch_kdnet_relay,
-            )
-            .optional()
-            .map_err(StateError::from)
-    }
-
-    pub fn update_branch_kdnet_relay_runtime(
-        &self,
-        project: &str,
-        branch_id: &str,
-        update: KdnetRelayRuntimeUpdate<'_>,
-    ) -> Result<(), StateError> {
-        self.connection.execute(
-            "UPDATE branch_kdnet_relays SET relay_state=?3,last_target_endpoint=?4,target_to_debugger_packets=?5,debugger_to_target_packets=?6,dropped_packets=?7,updated_at=?8 WHERE project_id=?1 AND branch_id=?2",
-            params![project,branch_id,update.relay_state,update.last_target_endpoint,update.target_to_debugger_packets,update.debugger_to_target_packets,update.dropped_packets,Utc::now().to_rfc3339()],
-        )?;
-        Ok(())
-    }
-
-    pub fn set_base_classic_debug_assets(
-        &self,
-        project: &str,
-        base_id: &str,
-        assets: &Value,
-    ) -> Result<(), StateError> {
-        self.connection.execute(
-            r#"INSERT INTO base_classic_debug_tools(project_id,base_id,assets_json,verified,updated_at)
-               VALUES(?1,?2,?3,0,?4)
-               ON CONFLICT(project_id,base_id) DO UPDATE SET
-                 assets_json=excluded.assets_json,
-                 verified=0,
-                 updated_at=excluded.updated_at"#,
-            params![
-                project,
-                base_id,
-                serde_json::to_string(assets)?,
-                Utc::now().to_rfc3339()
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn set_base_classic_debug_install(
-        &self,
-        project: &str,
-        base_id: &str,
-        install: &Value,
-    ) -> Result<(), StateError> {
-        self.connection.execute(
-            "UPDATE base_classic_debug_tools SET install_json=?3,verified=1,updated_at=?4 WHERE project_id=?1 AND base_id=?2",
-            params![project,base_id,serde_json::to_string(install)?,Utc::now().to_rfc3339()],
-        )?;
-        Ok(())
-    }
-
-    pub fn base_classic_debug_tools(
-        &self,
-        project: &str,
-        base_id: &str,
-    ) -> Result<Option<BaseClassicDebugToolsRecord>, StateError> {
-        self.connection
-            .query_row(
-                "SELECT project_id,base_id,assets_json,install_json,verified,updated_at FROM base_classic_debug_tools WHERE project_id=?1 AND base_id=?2",
-                params![project, base_id],
-                |row| {
-                    let assets: String = row.get(2)?;
-                    let install: Option<String> = row.get(3)?;
-                    Ok(BaseClassicDebugToolsRecord {
-                        project_id: row.get(0)?,
-                        base_id: row.get(1)?,
-                        assets: serde_json::from_str(&assets).map_err(super::json_sql_error)?,
-                        install: install
-                            .map(|value| serde_json::from_str(&value).map_err(super::json_sql_error))
-                            .transpose()?,
-                        verified: row.get::<_, i64>(4)? != 0,
-                        updated_at: parse_date(row.get(5)?)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(StateError::from)
-    }
-
     pub fn set_cursor(&self, project: &str, branch: &str) -> Result<(), StateError> {
         self.connection.execute(
             "INSERT INTO project_cursors(project_id,branch_id,updated_at) VALUES(?1,?2,?3) ON CONFLICT(project_id) DO UPDATE SET branch_id=excluded.branch_id,updated_at=excluded.updated_at",
@@ -1475,6 +1372,571 @@ impl StateStore {
             .optional()
             .map_err(StateError::from)
     }
+
+    pub fn begin_operation(
+        &self,
+        operation: NewOperation<'_>,
+        resource_keys: &[String],
+    ) -> Result<OperationRecord, StateError> {
+        let operation_id = format!("op-{}", Uuid::new_v4().simple());
+        let now = Utc::now().to_rfc3339();
+        let request_json = serde_json::to_string(operation.request)?;
+        let mut resources = resource_keys
+            .iter()
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>();
+        resources.sort_unstable();
+        resources.dedup();
+        if resources.is_empty() {
+            return Err(StateError::Invariant(
+                "tracked operation requires at least one resource key".to_owned(),
+            ));
+        }
+
+        let transaction = self.connection.unchecked_transaction()?;
+        let attempt: u32 = transaction.query_row(
+            "SELECT COALESCE(MAX(attempt),0)+1 FROM tasks WHERE project_id=?1 AND branch_id IS ?2 AND operation=?3",
+            params![operation.project_id, operation.branch_id, operation.operation],
+            |row| row.get(0),
+        )?;
+        transaction.execute(
+            r#"INSERT INTO tasks(
+                 task_id,project_id,branch_id,operation,status,attempt,request_json,response_json,
+                 error_code,retryable,started_at,finished_at,previous_lifecycle,checkpoint,
+                 heartbeat_at,owner_pid,safe_state,cancellable,error_message,next_actions_json,updated_at,
+                 owner_process_started_at,owner_user_sid)
+               VALUES(?1,?2,?3,?4,'RUNNING',?5,?6,NULL,NULL,0,?7,NULL,?8,?9,?7,?10,?11,?12,NULL,'[]',?7,?13,?14)"#,
+            params![
+                operation_id,
+                operation.project_id,
+                operation.branch_id,
+                operation.operation,
+                attempt,
+                request_json,
+                now,
+                operation.previous_lifecycle,
+                operation.checkpoint,
+                operation.owner_pid,
+                operation.safe_state,
+                operation.cancellable,
+                operation.owner_process_started_at,
+                operation.owner_user_sid,
+            ],
+        )?;
+
+        for resource_key in resources {
+            let busy = transaction
+                .query_row(
+                    "SELECT l.resource_key,l.operation_id,t.operation,l.owner_pid,t.started_at,l.heartbeat_at FROM resource_locks l JOIN tasks t ON t.task_id=l.operation_id WHERE l.resource_key=?1",
+                    [resource_key],
+                    |row| {
+                        Ok(StateError::Busy(Box::new(ResourceBusy {
+                            resource_key: row.get(0)?,
+                            operation_id: row.get(1)?,
+                            operation: row.get(2)?,
+                            owner_pid: row.get::<_, i64>(3)? as u32,
+                            started_at: row.get(4)?,
+                            heartbeat_at: row.get(5)?,
+                        })))
+                    },
+                )
+                .optional()?;
+            if let Some(busy) = busy {
+                return Err(busy);
+            }
+            transaction.execute(
+                "INSERT INTO resource_locks(resource_key,operation_id,owner_pid,acquired_at,heartbeat_at) VALUES(?1,?2,?3,?4,?4)",
+                params![resource_key, operation_id, operation.owner_pid, now],
+            )?;
+        }
+        transaction.commit()?;
+        self.operation(&operation_id)?.ok_or_else(|| {
+            StateError::Invariant("operation disappeared after atomic acquire".to_owned())
+        })
+    }
+
+    pub fn begin_operation_session(
+        &self,
+        operation: NewOperation<'_>,
+        resource_keys: &[String],
+    ) -> Result<OperationSession<'_>, StateError> {
+        let operation = self.begin_operation(operation, resource_keys)?;
+        let heartbeat = self
+            .database_path()?
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|path| OperationHeartbeat::spawn(path, operation.operation_id.clone()));
+        Ok(OperationSession {
+            store: self,
+            operation,
+            heartbeat,
+            finished: false,
+        })
+    }
+
+    pub fn operation(&self, operation_id: &str) -> Result<Option<OperationRecord>, StateError> {
+        self.connection
+            .query_row(OPERATION_SELECT, [operation_id], map_operation)
+            .optional()
+            .map_err(StateError::from)
+    }
+
+    pub fn operations(
+        &self,
+        project_id: &str,
+        branch_id: Option<&str>,
+    ) -> Result<Vec<OperationRecord>, StateError> {
+        if let Some(branch_id) = branch_id {
+            let mut statement = self
+                .connection
+                .prepare(OPERATION_SELECT_BY_PROJECT_BRANCH)?;
+            let rows = statement.query_map(params![project_id, branch_id], map_operation)?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(StateError::from)
+        } else {
+            let mut statement = self.connection.prepare(OPERATION_SELECT_BY_PROJECT)?;
+            let rows = statement.query_map([project_id], map_operation)?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(StateError::from)
+        }
+    }
+
+    pub fn recent_operations(
+        &self,
+        project_id: &str,
+        limit: u32,
+    ) -> Result<Vec<OperationRecord>, StateError> {
+        let mut statement = self.connection.prepare(OPERATION_SELECT_RECENT)?;
+        let rows = statement.query_map(params![project_id, limit], map_operation)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StateError::from)
+    }
+
+    pub fn operation_resource_locks(
+        &self,
+        operation_id: &str,
+    ) -> Result<Vec<ResourceLockRecord>, StateError> {
+        let mut statement = self.connection.prepare(
+            "SELECT resource_key,operation_id,owner_pid,acquired_at,heartbeat_at FROM resource_locks WHERE operation_id=?1 ORDER BY resource_key",
+        )?;
+        let rows = statement.query_map([operation_id], map_resource_lock)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StateError::from)
+    }
+
+    pub fn active_resource_locks(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<ResourceLockRecord>, StateError> {
+        let mut statement = self.connection.prepare(
+            "SELECT l.resource_key,l.operation_id,l.owner_pid,l.acquired_at,l.heartbeat_at FROM resource_locks l JOIN tasks t ON t.task_id=l.operation_id WHERE t.project_id=?1 ORDER BY l.resource_key",
+        )?;
+        let rows = statement.query_map([project_id], map_resource_lock)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StateError::from)
+    }
+
+    pub fn heartbeat_operation(
+        &self,
+        operation_id: &str,
+        checkpoint: Option<&str>,
+    ) -> Result<(), StateError> {
+        let now = Utc::now().to_rfc3339();
+        let updated = self.connection.execute(
+            "UPDATE tasks SET checkpoint=COALESCE(?2,checkpoint),heartbeat_at=?3,updated_at=?3 WHERE task_id=?1 AND status IN ('RUNNING','CANCEL_REQUESTED')",
+            params![operation_id, checkpoint, now],
+        )?;
+        if updated != 1 {
+            return Err(StateError::Invariant(format!(
+                "operation {operation_id:?} is not active"
+            )));
+        }
+        self.connection.execute(
+            "UPDATE resource_locks SET heartbeat_at=?2 WHERE operation_id=?1",
+            params![operation_id, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn request_operation_cancel(&self, operation_id: &str) -> Result<(), StateError> {
+        let now = Utc::now().to_rfc3339();
+        let updated = self.connection.execute(
+            "UPDATE tasks SET status='CANCEL_REQUESTED',heartbeat_at=?2,updated_at=?2 WHERE task_id=?1 AND status='RUNNING' AND cancellable=1",
+            params![operation_id, now],
+        )?;
+        if updated != 1 {
+            return Err(StateError::Invariant(format!(
+                "operation {operation_id:?} is not running and cancellable"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn operation_cancel_requested(&self, operation_id: &str) -> Result<bool, StateError> {
+        self.connection
+            .query_row(
+                "SELECT status='CANCEL_REQUESTED' FROM tasks WHERE task_id=?1",
+                [operation_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(|value| value.unwrap_or(false))
+            .map_err(StateError::from)
+    }
+
+    pub fn complete_operation(
+        &self,
+        operation_id: &str,
+        response: Option<&Value>,
+    ) -> Result<(), StateError> {
+        self.finish_operation(
+            operation_id,
+            OperationStatus::Succeeded,
+            response,
+            None,
+            None,
+            false,
+            "COMPLETED",
+            &Value::Array(Vec::new()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fail_operation(
+        &self,
+        operation_id: &str,
+        error_code: &str,
+        error_message: &str,
+        retryable: bool,
+        safe_state: &str,
+        next_actions: &Value,
+    ) -> Result<(), StateError> {
+        self.finish_operation(
+            operation_id,
+            OperationStatus::Failed,
+            None,
+            Some(error_code),
+            Some(error_message),
+            retryable,
+            safe_state,
+            next_actions,
+        )
+    }
+
+    pub fn interrupt_operation(
+        &self,
+        operation_id: &str,
+        error_message: &str,
+        safe_state: &str,
+        next_actions: &Value,
+    ) -> Result<(), StateError> {
+        self.finish_operation(
+            operation_id,
+            OperationStatus::Interrupted,
+            None,
+            Some("HOST_PROCESS_INTERRUPTED"),
+            Some(error_message),
+            true,
+            safe_state,
+            next_actions,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_operation(
+        &self,
+        operation_id: &str,
+        status: OperationStatus,
+        response: Option<&Value>,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+        retryable: bool,
+        safe_state: &str,
+        next_actions: &Value,
+    ) -> Result<(), StateError> {
+        let now = Utc::now().to_rfc3339();
+        let response_json = response.map(serde_json::to_string).transpose()?;
+        let next_actions_json = serde_json::to_string(next_actions)?;
+        let transaction = self.connection.unchecked_transaction()?;
+        let (request_value, operation_name, project_id, branch_id): (
+            String,
+            String,
+            String,
+            Option<String>,
+        ) = transaction.query_row(
+            "SELECT request_json,operation,project_id,branch_id FROM tasks WHERE task_id=?1",
+            [operation_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        let updated = transaction.execute(
+            "UPDATE tasks SET status=?2,response_json=?3,error_code=?4,error_message=?5,retryable=?6,safe_state=?7,next_actions_json=?8,heartbeat_at=?9,updated_at=?9,finished_at=?9 WHERE task_id=?1 AND status IN ('RUNNING','CANCEL_REQUESTED')",
+            params![operation_id,status.to_string(),response_json,error_code,error_message,retryable,safe_state,next_actions_json,now],
+        )?;
+        if updated != 1 {
+            return Err(StateError::Invariant(format!(
+                "operation {operation_id:?} is not active"
+            )));
+        }
+        transaction.execute(
+            "DELETE FROM resource_locks WHERE operation_id=?1",
+            [operation_id],
+        )?;
+        let sequence: u32 = transaction.query_row(
+            "SELECT COALESCE(MAX(sequence),0)+1 FROM operation_events WHERE operation_id=?1",
+            [operation_id],
+            |row| row.get(0),
+        )?;
+        let terminal_payload = serde_json::json!({
+            "status":status,
+            "safe_state":safe_state,
+            "error_code":error_code,
+            "error_message":error_message,
+            "response":response,
+        });
+        transaction.execute(
+            "INSERT INTO operation_events(operation_id,sequence,event_type,checkpoint,payload_schema_version,payload_json,idempotency_key,created_at) VALUES(?1,?2,'TERMINAL',?3,1,?4,'terminal',?5)",
+            params![operation_id,sequence,status.to_string(),serde_json::to_string(&terminal_payload)?,now],
+        )?;
+        let receipt_exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_receipts WHERE operation_id=?1)",
+            [operation_id],
+            |row| row.get(0),
+        )?;
+        if !receipt_exists {
+            let request: Value = serde_json::from_str(&request_value)?;
+            let request_hash = content_hash(&request)?;
+            let before = serde_json::json!({});
+            let after = response.cloned().unwrap_or_else(|| serde_json::json!({}));
+            let changes = serde_json::json!({
+                "operation":operation_name,
+                "project_id":project_id,
+                "branch_id":branch_id,
+                "error_code":error_code,
+                "error_message":error_message,
+            });
+            let warnings = serde_json::json!([]);
+            let receipt_hash_payload = serde_json::json!({
+                "schema_version":1,
+                "operation_id":operation_id,
+                "outcome":status,
+                "subject_status":safe_state,
+                "request_hash":request_hash,
+                "plan_hash":Value::Null,
+                "before":before,
+                "after":after,
+                "changes":changes,
+                "warnings":warnings,
+                "next_actions":next_actions,
+            });
+            let payload_sha256 = content_hash(&receipt_hash_payload)?;
+            transaction.execute(
+                "INSERT INTO operation_receipts(receipt_id,operation_id,schema_version,outcome,subject_status,request_hash,plan_hash,before_json,after_json,changes_json,warnings_json,next_actions_json,payload_sha256,created_at) VALUES(?1,?2,1,?3,?4,?5,NULL,?6,?7,?8,?9,?10,?11,?12)",
+                params![format!("receipt-{}",Uuid::new_v4()),operation_id,status.to_string(),safe_state,request_hash,serde_json::to_string(&before)?,serde_json::to_string(&after)?,serde_json::to_string(&changes)?,serde_json::to_string(&warnings)?,serde_json::to_string(next_actions)?,payload_sha256,now],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn database_path(&self) -> Result<Option<PathBuf>, StateError> {
+        self.connection
+            .query_row(
+                "SELECT file FROM pragma_database_list WHERE name='main'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map(|value| value.map(PathBuf::from))
+            .map_err(StateError::from)
+    }
+}
+
+const OPERATION_SELECT: &str = "SELECT task_id,project_id,branch_id,operation,status,attempt,request_json,response_json,error_code,retryable,started_at,finished_at,previous_lifecycle,checkpoint,heartbeat_at,owner_pid,safe_state,cancellable,error_message,next_actions_json,updated_at,owner_process_started_at,owner_user_sid FROM tasks WHERE task_id=?1";
+const OPERATION_SELECT_BY_PROJECT: &str = "SELECT task_id,project_id,branch_id,operation,status,attempt,request_json,response_json,error_code,retryable,started_at,finished_at,previous_lifecycle,checkpoint,heartbeat_at,owner_pid,safe_state,cancellable,error_message,next_actions_json,updated_at,owner_process_started_at,owner_user_sid FROM tasks WHERE project_id=?1 ORDER BY started_at DESC,task_id DESC";
+const OPERATION_SELECT_BY_PROJECT_BRANCH: &str = "SELECT task_id,project_id,branch_id,operation,status,attempt,request_json,response_json,error_code,retryable,started_at,finished_at,previous_lifecycle,checkpoint,heartbeat_at,owner_pid,safe_state,cancellable,error_message,next_actions_json,updated_at,owner_process_started_at,owner_user_sid FROM tasks WHERE project_id=?1 AND branch_id=?2 ORDER BY started_at DESC,task_id DESC";
+const OPERATION_SELECT_RECENT: &str = "SELECT task_id,project_id,branch_id,operation,status,attempt,request_json,response_json,error_code,retryable,started_at,finished_at,previous_lifecycle,checkpoint,heartbeat_at,owner_pid,safe_state,cancellable,error_message,next_actions_json,updated_at,owner_process_started_at,owner_user_sid FROM tasks WHERE project_id=?1 ORDER BY started_at DESC,task_id DESC LIMIT ?2";
+
+impl<'a> OperationSession<'a> {
+    pub fn record(&self) -> &OperationRecord {
+        &self.operation
+    }
+
+    pub fn checkpoint(&self, checkpoint: &str) -> Result<(), StateError> {
+        self.store
+            .heartbeat_operation(&self.operation.operation_id, Some(checkpoint))
+    }
+
+    pub fn cancel_requested(&self) -> Result<bool, StateError> {
+        self.store
+            .operation_cancel_requested(&self.operation.operation_id)
+    }
+
+    pub fn succeed(mut self, response: Option<&Value>) -> Result<(), StateError> {
+        self.stop_heartbeat();
+        self.store
+            .complete_operation(&self.operation.operation_id, response)?;
+        self.finished = true;
+        Ok(())
+    }
+
+    pub fn fail(
+        mut self,
+        error_code: &str,
+        error_message: &str,
+        retryable: bool,
+        safe_state: &str,
+        next_actions: &Value,
+    ) -> Result<(), StateError> {
+        self.stop_heartbeat();
+        self.store.fail_operation(
+            &self.operation.operation_id,
+            error_code,
+            error_message,
+            retryable,
+            safe_state,
+            next_actions,
+        )?;
+        self.finished = true;
+        Ok(())
+    }
+
+    pub fn interrupt(
+        mut self,
+        error_message: &str,
+        safe_state: &str,
+        next_actions: &Value,
+    ) -> Result<(), StateError> {
+        self.stop_heartbeat();
+        self.store.interrupt_operation(
+            &self.operation.operation_id,
+            error_message,
+            safe_state,
+            next_actions,
+        )?;
+        self.finished = true;
+        Ok(())
+    }
+
+    fn stop_heartbeat(&mut self) {
+        if let Some(heartbeat) = &mut self.heartbeat {
+            heartbeat.stop();
+        }
+    }
+}
+
+impl Drop for OperationSession<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.stop_heartbeat();
+        let next_actions = serde_json::json!([
+            format!("winbranch operation show {}", self.operation.operation_id),
+            "inspect status and live resource state before retrying"
+        ]);
+        let _ = self.store.interrupt_operation(
+            &self.operation.operation_id,
+            "operation session ended without an explicit success or failure result",
+            "CHECK_STATUS_BEFORE_RETRY",
+            &next_actions,
+        );
+        self.finished = true;
+    }
+}
+
+impl OperationHeartbeat {
+    fn spawn(database_path: PathBuf, operation_id: String) -> Self {
+        let (stop, receiver) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let Ok(connection) = rusqlite::Connection::open(database_path) else {
+                return;
+            };
+            let _ = connection.busy_timeout(Duration::from_secs(2));
+            loop {
+                match receiver.recv_timeout(Duration::from_secs(5)) {
+                    Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Timeout) => {
+                        let now = Utc::now().to_rfc3339();
+                        let updated = connection.execute(
+                            "UPDATE tasks SET heartbeat_at=?2,updated_at=?2 WHERE task_id=?1 AND status IN ('RUNNING','CANCEL_REQUESTED')",
+                            params![operation_id, now],
+                        );
+                        if !matches!(updated, Ok(1)) {
+                            return;
+                        }
+                        let _ = connection.execute(
+                            "UPDATE resource_locks SET heartbeat_at=?2 WHERE operation_id=?1",
+                            params![operation_id, now],
+                        );
+                    }
+                }
+            }
+        });
+        Self {
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    fn stop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn map_operation(row: &rusqlite::Row<'_>) -> Result<OperationRecord, rusqlite::Error> {
+    let status: String = row.get(4)?;
+    let request: String = row.get(6)?;
+    let response: Option<String> = row.get(7)?;
+    let next_actions: String = row.get(19)?;
+    Ok(OperationRecord {
+        operation_id: row.get(0)?,
+        project_id: row.get(1)?,
+        branch_id: row.get(2)?,
+        operation: row.get(3)?,
+        status: OperationStatus::from_str(&status).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                4,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+            )
+        })?,
+        attempt: row.get(5)?,
+        request: serde_json::from_str(&request).map_err(super::json_sql_error)?,
+        response: response
+            .map(|value| serde_json::from_str(&value).map_err(super::json_sql_error))
+            .transpose()?,
+        error_code: row.get(8)?,
+        retryable: row.get::<_, i64>(9)? != 0,
+        started_at: parse_date(row.get(10)?)?,
+        finished_at: row
+            .get::<_, Option<String>>(11)?
+            .map(parse_date)
+            .transpose()?,
+        previous_lifecycle: row.get(12)?,
+        checkpoint: row.get(13)?,
+        heartbeat_at: parse_date(row.get(14)?)?,
+        owner_pid: row.get::<_, Option<i64>>(15)?.map(|value| value as u32),
+        safe_state: row.get(16)?,
+        cancellable: row.get::<_, i64>(17)? != 0,
+        error_message: row.get(18)?,
+        next_actions: serde_json::from_str(&next_actions).map_err(super::json_sql_error)?,
+        updated_at: parse_date(row.get(20)?)?,
+        owner_process_started_at: row.get::<_, Option<i64>>(21)?.map(|value| value as u64),
+        owner_user_sid: row.get(22)?,
+    })
+}
+
+fn map_resource_lock(row: &rusqlite::Row<'_>) -> Result<ResourceLockRecord, rusqlite::Error> {
+    Ok(ResourceLockRecord {
+        resource_key: row.get(0)?,
+        operation_id: row.get(1)?,
+        owner_pid: row.get::<_, i64>(2)? as u32,
+        acquired_at: parse_date(row.get(3)?)?,
+        heartbeat_at: parse_date(row.get(4)?)?,
+    })
 }
 
 fn map_iso(row: &rusqlite::Row<'_>) -> Result<IsoResource, rusqlite::Error> {
@@ -1580,39 +2042,6 @@ fn map_native_branch(row: &rusqlite::Row<'_>) -> Result<NativeBranchRecord, rusq
     })
 }
 
-fn map_branch_kdnet_relay(
-    row: &rusqlite::Row<'_>,
-) -> Result<BranchKdnetRelayRecord, rusqlite::Error> {
-    let primary: String = row.get(12)?;
-    let secondary: String = row.get(13)?;
-    Ok(BranchKdnetRelayRecord {
-        project_id: row.get(0)?,
-        branch_id: row.get(1)?,
-        enabled: row.get::<_, i64>(2)? != 0,
-        host_interface_id: row.get(3)?,
-        host_interface_name: row.get(4)?,
-        host_network_name: row.get(5)?,
-        host_only_ip: row.get(6)?,
-        network_mask: row.get(7)?,
-        dhcp_server_ip: row.get(8)?,
-        dhcp_lower_ip: row.get(9)?,
-        dhcp_upper_ip: row.get(10)?,
-        nic_slot: row.get(11)?,
-        primary_nic: serde_json::from_str(&primary).map_err(super::json_sql_error)?,
-        secondary_nic: serde_json::from_str(&secondary).map_err(super::json_sql_error)?,
-        target_port: row.get(14)?,
-        debugger_ip: row.get(15)?,
-        debugger_port: row.get(16)?,
-        uplink_ip: row.get(17)?,
-        relay_state: row.get(18)?,
-        last_target_endpoint: row.get(19)?,
-        target_to_debugger_packets: row.get(20)?,
-        debugger_to_target_packets: row.get(21)?,
-        dropped_packets: row.get(22)?,
-        updated_at: parse_date(row.get(23)?)?,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1677,13 +2106,13 @@ mod tests {
     }
 
     #[test]
-    fn migration_v10_preserves_metadata_and_separates_host_network_ownership() {
+    fn migration_v14_preserves_core_metadata_and_removes_deferred_network_transport() {
         let store = StateStore::open_memory().unwrap();
         let version: u32 = store
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 15);
         let context = store
             .claim_host_execution_context(
                 "virtualbox-control",
@@ -1765,27 +2194,6 @@ mod tests {
             Some("C:\\recipes\\base.yaml")
         );
         store
-            .set_base_classic_debug_assets(
-                "lab",
-                "base",
-                &serde_json::json!({"source":"guest_download"}),
-            )
-            .unwrap();
-        store
-            .set_base_classic_debug_install(
-                "lab",
-                "base",
-                &serde_json::json!({"windbg_version":"1"}),
-            )
-            .unwrap();
-        assert!(
-            store
-                .base_classic_debug_tools("lab", "base")
-                .unwrap()
-                .unwrap()
-                .verified
-        );
-        store
             .ensure_native_branch(NewNativeBranch {
                 project_id: "lab",
                 branch_id: "branch",
@@ -1799,63 +2207,311 @@ mod tests {
             store.native_branch_projects("branch").unwrap(),
             vec!["lab".to_owned()]
         );
-        let relay = store
-            .save_branch_kdnet_relay(NewBranchKdnetRelay {
-                project_id: "lab",
-                branch_id: "branch",
-                host_interface_id: "if-1",
-                host_interface_name: "VirtualBox Host-Only Ethernet Adapter",
-                host_network_name: "HostInterfaceNetworking-if-1",
-                host_only_ip: "192.168.240.1",
-                network_mask: "255.255.255.0",
-                dhcp_server_ip: "192.168.240.2",
-                dhcp_lower_ip: "192.168.240.100",
-                dhcp_upper_ip: "192.168.240.199",
-                primary_nic: &serde_json::json!({"slot":0,"attachment_type":"nat"}),
-                secondary_nic: &serde_json::json!({"slot":1,"attachment_type":"host_only_interface"}),
-                target_port: 50_000,
-                debugger_ip: "172.30.1.90",
-                debugger_port: 50_000,
-                uplink_ip: "172.30.1.82",
-            })
-            .unwrap();
-        assert_eq!(relay.nic_slot, 1);
-        assert_eq!(relay.relay_state, "STOPPED");
-        let host_network = store
-            .save_host_network_resource(NewHostNetworkResource {
-                project_id: "lab",
-                branch_id: "branch",
-                vm_uuid: "vm-1",
-                status: "ATTACHED",
-                host_interface_id: "if-1",
-                host_interface_name: "VirtualBox Host-Only Ethernet Adapter",
-                host_network_name: "HostInterfaceNetworking-if-1",
-                host_only_ip: "192.168.240.1",
-                network_mask: "255.255.255.0",
-                dhcp_server_ip: "192.168.240.2",
-                dhcp_lower_ip: "192.168.240.100",
-                dhcp_upper_ip: "192.168.240.199",
-            })
-            .unwrap();
-        assert_eq!(host_network.status, "ATTACHED");
-        store
-            .update_branch_kdnet_relay_runtime(
+        let invalid_base = store
+            .update_native_base_state("lab", "base", BaseState::Sealed, None, None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(invalid_base.contains("INVALID_LIFECYCLE_TRANSITION"));
+        let invalid_branch = store
+            .update_native_branch_state(
                 "lab",
                 "branch",
-                KdnetRelayRuntimeUpdate {
-                    relay_state: "FORWARDING",
-                    last_target_endpoint: Some("192.168.240.100:55000"),
-                    target_to_debugger_packets: 3,
-                    debugger_to_target_packets: 2,
-                    dropped_packets: 1,
-                },
+                NativeBranchState::Ready,
+                None,
+                None,
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(invalid_branch.contains("INVALID_LIFECYCLE_TRANSITION"));
+        store
+            .update_native_branch_state(
+                "lab",
+                "branch",
+                NativeBranchState::Cloning,
+                Some("clone_start"),
+                None,
+                true,
             )
             .unwrap();
-        let relay = store.branch_kdnet_relay("lab", "branch").unwrap().unwrap();
-        assert_eq!(relay.target_to_debugger_packets, 3);
+        for removed_table in [
+            "base_classic_debug_tools",
+            "branch_kdnet_relays",
+            "host_network_resources",
+        ] {
+            let count: u32 = store
+                .connection
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [removed_table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0, "removed transport table must not remain");
+        }
+    }
+
+    #[test]
+    fn operations_atomically_lock_resources_and_release_them_on_success() {
+        let store = StateStore::open_memory().unwrap();
+        let request = serde_json::json!({"branch": "branch-a"});
+        let resources = vec![
+            "project/lab/branch/branch-a".to_owned(),
+            "vm/11111111-1111-1111-1111-111111111111".to_owned(),
+        ];
+        let first = store
+            .begin_operation(
+                NewOperation {
+                    project_id: "lab",
+                    branch_id: Some("branch-a"),
+                    operation: "branch.start",
+                    request: &request,
+                    previous_lifecycle: Some("READY"),
+                    checkpoint: "accepted",
+                    owner_pid: 41,
+                    owner_process_started_at: Some(4100),
+                    owner_user_sid: Some("S-1-5-21-test"),
+                    safe_state: "NO_SIDE_EFFECTS_STARTED",
+                    cancellable: true,
+                },
+                &resources,
+            )
+            .unwrap();
+        assert_eq!(first.status, OperationStatus::Running);
+        assert_eq!(first.attempt, 1);
+        assert_eq!(first.owner_process_started_at, Some(4100));
+        assert_eq!(first.owner_user_sid.as_deref(), Some("S-1-5-21-test"));
         assert_eq!(
-            relay.last_target_endpoint.as_deref(),
-            Some("192.168.240.100:55000")
+            store
+                .operation_resource_locks(&first.operation_id)
+                .unwrap()
+                .len(),
+            2
         );
+
+        let busy = store
+            .begin_operation(
+                NewOperation {
+                    project_id: "lab",
+                    branch_id: Some("branch-a"),
+                    operation: "debug.guest.enable",
+                    request: &request,
+                    previous_lifecycle: Some("READY"),
+                    checkpoint: "accepted",
+                    owner_pid: 42,
+                    owner_process_started_at: Some(4200),
+                    owner_user_sid: Some("S-1-5-21-test"),
+                    safe_state: "NO_SIDE_EFFECTS_STARTED",
+                    cancellable: true,
+                },
+                &resources[..1],
+            )
+            .unwrap_err();
+        assert!(matches!(busy, StateError::Busy(_)));
+        assert!(busy.to_string().contains(&first.operation_id));
+        assert_eq!(store.operations("lab", Some("branch-a")).unwrap().len(), 1);
+
+        store
+            .complete_operation(&first.operation_id, Some(&serde_json::json!({"ok": true})))
+            .unwrap();
+        let completed = store.operation(&first.operation_id).unwrap().unwrap();
+        assert_eq!(completed.status, OperationStatus::Succeeded);
+        assert_eq!(completed.response, Some(serde_json::json!({"ok": true})));
+        assert!(
+            store
+                .operation_resource_locks(&first.operation_id)
+                .unwrap()
+                .is_empty()
+        );
+
+        let second = store
+            .begin_operation(
+                NewOperation {
+                    project_id: "lab",
+                    branch_id: Some("branch-a"),
+                    operation: "branch.start",
+                    request: &request,
+                    previous_lifecycle: Some("READY"),
+                    checkpoint: "accepted",
+                    owner_pid: 43,
+                    owner_process_started_at: Some(4300),
+                    owner_user_sid: Some("S-1-5-21-test"),
+                    safe_state: "NO_SIDE_EFFECTS_STARTED",
+                    cancellable: true,
+                },
+                &resources,
+            )
+            .unwrap();
+        assert_eq!(second.attempt, 2);
+    }
+
+    #[test]
+    fn unclosed_operation_session_is_interrupted_and_unlocks_resources() {
+        let store = StateStore::open_memory().unwrap();
+        let request = serde_json::json!({});
+        let operation_id = {
+            let session = store
+                .begin_operation_session(
+                    NewOperation {
+                        project_id: "lab",
+                        branch_id: Some("branch-a"),
+                        operation: "collect",
+                        request: &request,
+                        previous_lifecycle: Some("NEEDS_USER_ACTION"),
+                        checkpoint: "accepted",
+                        owner_pid: 99,
+                        owner_process_started_at: Some(9900),
+                        owner_user_sid: Some("S-1-5-21-test"),
+                        safe_state: "NO_SIDE_EFFECTS_STARTED",
+                        cancellable: true,
+                    },
+                    &["project/lab/branch/branch-a".to_owned()],
+                )
+                .unwrap();
+            session.record().operation_id.clone()
+        };
+        let interrupted = store.operation(&operation_id).unwrap().unwrap();
+        assert_eq!(interrupted.status, OperationStatus::Interrupted);
+        assert_eq!(
+            interrupted.previous_lifecycle.as_deref(),
+            Some("NEEDS_USER_ACTION")
+        );
+        assert!(
+            store
+                .operation_resource_locks(&operation_id)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn cancellation_request_keeps_locks_until_a_checkpoint_interrupts() {
+        let store = StateStore::open_memory().unwrap();
+        let request = serde_json::json!({});
+        let operation = store
+            .begin_operation(
+                NewOperation {
+                    project_id: "lab",
+                    branch_id: Some("branch-a"),
+                    operation: "branch.start",
+                    request: &request,
+                    previous_lifecycle: Some("READY"),
+                    checkpoint: "accepted",
+                    owner_pid: 99,
+                    owner_process_started_at: Some(9900),
+                    owner_user_sid: Some("S-1-5-21-test"),
+                    safe_state: "NO_SIDE_EFFECTS_STARTED",
+                    cancellable: true,
+                },
+                &["project/lab/branch/branch-a".to_owned()],
+            )
+            .unwrap();
+        store
+            .request_operation_cancel(&operation.operation_id)
+            .unwrap();
+        let requested = store.operation(&operation.operation_id).unwrap().unwrap();
+        assert_eq!(requested.status, OperationStatus::CancelRequested);
+        assert_eq!(
+            store
+                .operation_resource_locks(&operation.operation_id)
+                .unwrap()
+                .len(),
+            1
+        );
+        store
+            .heartbeat_operation(&operation.operation_id, Some("branch_start_preflight"))
+            .unwrap();
+        assert!(
+            store
+                .operation_cancel_requested(&operation.operation_id)
+                .unwrap()
+        );
+        store
+            .interrupt_operation(
+                &operation.operation_id,
+                "cancelled at checkpoint",
+                "STOPPED_AT_PERSISTED_CHECKPOINT",
+                &serde_json::json!([]),
+            )
+            .unwrap();
+        assert!(
+            store
+                .operation_resource_locks(&operation.operation_id)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn separate_process_connections_observe_the_same_atomic_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.db");
+        let first_store = StateStore::open(&database).unwrap();
+        let second_store = StateStore::open(&database).unwrap();
+        let request = serde_json::json!({});
+        let resource = vec!["project/lab/branch/shared".to_owned()];
+        let first = first_store
+            .begin_operation(
+                NewOperation {
+                    project_id: "lab",
+                    branch_id: Some("shared"),
+                    operation: "branch.start",
+                    request: &request,
+                    previous_lifecycle: Some("READY"),
+                    checkpoint: "accepted",
+                    owner_pid: 100,
+                    owner_process_started_at: Some(10000),
+                    owner_user_sid: Some("S-1-5-21-test"),
+                    safe_state: "NO_SIDE_EFFECTS_STARTED",
+                    cancellable: true,
+                },
+                &resource,
+            )
+            .unwrap();
+        let conflict = second_store
+            .begin_operation(
+                NewOperation {
+                    project_id: "lab",
+                    branch_id: Some("shared"),
+                    operation: "branch.stop",
+                    request: &request,
+                    previous_lifecycle: Some("READY"),
+                    checkpoint: "accepted",
+                    owner_pid: 200,
+                    owner_process_started_at: Some(20000),
+                    owner_user_sid: Some("S-1-5-21-test"),
+                    safe_state: "NO_SIDE_EFFECTS_STARTED",
+                    cancellable: true,
+                },
+                &resource,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            conflict,
+            StateError::Busy(details) if details.owner_pid == 100
+        ));
+
+        first_store
+            .complete_operation(&first.operation_id, None)
+            .unwrap();
+        let second = second_store
+            .begin_operation(
+                NewOperation {
+                    project_id: "lab",
+                    branch_id: Some("shared"),
+                    operation: "branch.stop",
+                    request: &request,
+                    previous_lifecycle: Some("READY"),
+                    checkpoint: "accepted",
+                    owner_pid: 200,
+                    owner_process_started_at: Some(20000),
+                    owner_user_sid: Some("S-1-5-21-test"),
+                    safe_state: "NO_SIDE_EFFECTS_STARTED",
+                    cancellable: true,
+                },
+                &resource,
+            )
+            .unwrap();
+        assert_eq!(second.status, OperationStatus::Running);
     }
 }

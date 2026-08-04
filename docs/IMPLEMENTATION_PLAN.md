@@ -1,181 +1,72 @@
-# WinBranch 구현 계획과 진행 판정
+# WinBranch 구현 계획
 
-## Privilege boundary recovery (completed 2026-08-03)
+기준 방향: classic serial named pipe only. Network kernel debugging은 후속 milestone이다.
 
-- [x] Reject all VM/Guest Control commands outside the recorded user SID and
-  Medium integrity before raw VirtualBox initialization.
-- [x] Move Windows host-only PnP device create/remove to explicit elevated
-  `host-network create/cleanup` commands that never control a VM.
-- [x] Keep host debugger process start/stop elevated and prove that path never
-  initializes `VBoxBackend` or starts a VM.
-- [x] Add SQLite migration 10 for independent host execution contexts and
-  host-network ownership/pending cleanup.
-- [x] Make branch destroy idempotent for Aborted and already-unregistered VMs;
-  delete VM/media first, then require the separate admin device cleanup.
-- [x] Handle non-UTF-8 localized `whoami.exe` output using SID-only parsing.
-- [x] Reclaim failed branch/base/VDI/host-only resources and old runtime state.
-- [x] Rebuild with `--jobs 1`; pass unit/contract tests and clippy warnings as
-  errors.
-- [x] Recreate a 4 CPU/4096 MiB/32 GiB base with `--safe 2048`, seal one cold
-  snapshot, create one KB5008212 linked clone, and verify reboot persistence.
-- [x] Complete stop/start/stop, legacy UART/BCD, screenshot, driver
-  inventory/export, file round-trip, and artifact acceptance without starting
-  a host debugger.
+## 현재 작업
 
-## KDNET fixed-point relay
+- [x] CLI global option 위치 혼선 제거 (`workspace`, `state-db`, `project`)
+- [x] 단일 project/cursor 자동 선택 간편 모드 구현
+- [x] `--explicit --project` 자동화 호출 계약 구현
+- [x] CLI/state contract test와 README 명령 UX 갱신
+- [x] 기존 WinBranch VM/VDI/state/artifact/build resource ownership 확인 및 정리
+- [x] KDNET/UDP relay/host-only network CLI와 orchestrator 제거
+- [x] hypervisor trait, VBox backend와 raw façade의 host-only API 제거
+- [x] SQLite migration 11로 과거 network transport state 제거
+- [x] branch PowerShell BCDEdit 예외 제거
+- [x] classic serial 중심으로 CLI help와 README 재작성
+- [x] clean target 단일-job `cargo check` 통과
+- [x] 단일-job 전체 test/clippy/release build 통과
+- [x] 보존 ISO로 새 base provisioning 및 sealed cold snapshot 생성
+- [x] snapshot에서 단일 control branch linked clone 생성
+- [x] serial enable/status/connection과 BCD/UART/pipe 검증
+- [ ] driver inventory/artifact smoke 검증
+- [x] 실제 결과와 UUID를 `IMPLEMENTATION.md`에 기록
+- [x] 새 Windows 11 22621.1 ISO로 base provisioning과 cold snapshot 재검증
+- [x] KB5073455 catalog 검색과 release/architecture 결정적 필터 실제 검증
+- [x] Windows 10/11/Server 공통 identity profile과 후보별 KB 거부 diagnostics 구현
+- [x] Windows 11 23H2/x64 선택, 22H2↔23H2 거부, ARM64 분리 contract test
+- [x] live/stored 출처를 구분하는 `branch identity` Windows 버전 조회 CLI 구현
+- [x] 실제 Running Windows 11 branch에서 live identity 22H2/22621.1 조회 검증
+- [ ] 새 release build를 포함한 실제 catalog selection 재실행 및 SQLite diagnostics 인수
+- [ ] Windows 11 23H2 base 또는 승인된 enablement prerequisite로 KB5073455 설치·reboot·verify 완료
 
-- [x] Preserve NIC1 NAT/agent transport and legacy UART commands unchanged.
-- [x] Add hypervisor-neutral NIC/host-only DTOs and backend contracts.
-- [x] Keep all `vbox_raw`, COM pointers, and `unsafe` inside `winbranch-vbox`.
-- [x] Configure only powered-off branch NIC2 as host-only `I82540EM`.
-- [x] Persist project ownership, endpoint uniqueness, adapter snapshots, and
-  relay runtime counters in SQLite migration 8.
-- [x] Implement an explicit-bind, peer-pinned, bidirectional foreground
-  datagram relay as the guest-visible fixed point.
-- [x] Keep guest configuration exclusively in `branch powershell --script` and
-  use Microsoft's manual BCDEdit flow with explicit NIC2 PCI `/busparams` and
-  a narrow AST-validated BCDEdit subset.
-- [x] Add CLI prepare/status/relay/connection, key validation, same-host port
-  collision prevention, recovery checks, and socket contract tests.
-- [x] Generate a workspace-confined, SHA-256-verified KDNET `.ps1` directly;
-  add DB-backed `debug kdnet script` regeneration, explicit drift overwrite,
-  and malformed `$*.` rejection instead of returning script source in JSON.
-- [x] Verify non-elevated host creation fails before mutation and leaves no
-  interface or NIC attachment.
-- [ ] Run elevated VirtualBox host-only creation and NIC1 invariance acceptance.
-- [ ] Run guest BCDEdit configuration through `branch powershell`, relay
-  persistence/reboot, and user-driven external
-  classic debugger acceptance. WinBranch must not launch the debugger.
+## Branch snapshot tree 진행 현황
 
-업데이트: 2026-08-03
+완료된 구현과 인수 결과의 상세 기록은 `IMPLEMENTATION.md`와 `SNAPSHOT_TEST_RESULTS.md`에 둔다. 아래 항목은 코드와 저장된 실VM 증거가 확인된 범위만 완료로 표시한다. 남은 신뢰성·복구·release 작업의 단일 계획은 `SNAPSHOT_IMPLEMENTATION_PLAN.md`다.
 
-## 결정된 제품 방향
+- [x] schema v15 migration backup/audit, transaction rollback과 integrity/FK/constraint 검증
+- [x] durable branch instance, managed snapshot, append-only materialization/head/verification/observation schema
+- [x] append-only operation event와 terminal receipt/hash 저장
+- [x] VirtualBox snapshot tree/current/modified/attachment/medium-chain 조회와 세 fingerprint
+- [x] stored snapshot 조회와 read-only `--live` 비교 CLI
+- [x] PoweredOff/non-Saved managed snapshot create와 marker/UUID bind/postcondition 검증
+- [x] checkout preserve/explicit-discard plan, `PENDING` materialization과 공통 guest-operation gate
+- [x] start-and-return materialization verify와 captured stable lifecycle 반영
+- [x] snapshot 및 visible working anchor 기반 linked/full branch clone
+- [x] linked source dependency와 full-clone source-media 독립성 검증
+- [x] managed non-current leaf delete 안전검사와 snapshot-aware branch destroy 감사 보존 경로
+- [x] snapshot-derived ephemeral test, external result commit, return-point revert와 recovery 경로
+- [x] separate-failure-domain backup create/verify/restore-drill 코드와 자동 계약 검증
+- [x] 실제 `PreTest -> Branch-A|Branch-B` sibling tree, historical linked/full clone과 disposable destroy 인수
+- [x] snapshot 작업 반영 후 workspace all-targets 110 tests, rustfmt, Clippy `-D warnings`, release build 기록
+- [x] snapshot recovery dispatcher, reconcile create `RECOVERABLE`, immutable artifact provenance 구현
+- [ ] snapshot fault/process-kill, leaf delete/merge, clone depth와 남은 실 VM release matrix 완료
+- [ ] 별도 filesystem volume에서 backup create/hash verify/isolated restore drill 실물 인수
 
-- external classic WinDbg/KD를 사용하며 VirtualBox UART named pipe legacy
-  mode와 별도 opt-in KDNET host-only relay를 지원
-- Store WinDbg/WinDbgX/guest-hosted debugger 제거
-- guest는 kernel-debug target이며 debugger binary를 설치하지 않음
-- Guest Control은 bootstrap/수리 fallback, branch 정상 제어는 mTLS
-- credential과 agent token은 SQLite 평문 상태 원천
-- orchestrator는 vendor-neutral hypervisor trait/DTO만 사용
-- Python/uv/SSH/`virtualbox_rs`/제품 `VBoxManage` 없음
-- branch VM 동시 실행 1개, CPU≤4, RAM≤4096MB, disk=32GB
+## 실제 VM 인수 순서
 
-## M0 Foundation — 완료
+1. host memory와 실행 중 VM을 확인하고 한 VM만 허용한다.
+2. ISO path/size/SHA-256와 `detectIsoOS` 저장값을 검증한다.
+3. CPU 4, RAM 4096 MiB, disk 32 GiB 상한으로 base를 생성한다.
+4. Guest Additions, LocalSystem agent와 elevated command verification을 확인한다.
+5. recovery prompt suppression, update freeze와 serial BCD 설정을 검증한다.
+6. 정상 종료 후 PoweredOff/non-Saved에서 `frozen-base` snapshot을 만든다.
+7. stored snapshot UUID에서 control linked clone을 만든다.
+8. branch start/stop/start persistence를 확인한다.
+9. `debug enable` 후 BCD serial settings, UART1과 named pipe를 확인한다.
+10. host classic debugger process가 0개인 상태에서 `debug connection` 출력을 기록한다. 관리자 debugger 연결은 별도 명시적 단계로만 수행한다.
+11. screenshot, driver inventory와 artifact manifest hash를 확인한다.
 
-- [x] `winbranch-hypervisor::HypervisorBackend`와 project-owned DTO
-- [x] CLI factory injection과 VirtualBox adapter 격리
-- [x] `winbranch-vbox`에 raw/unsafe/COM ownership 격리
-- [x] pinned `vbox_raw` 7.2/API 7002와 runtime gate
-- [x] RAII/BSTR/SAFEARRAY/HRESULT/IProgress/thread lifecycle
-- [x] ABI/contract gates
-- [x] SQLite migration v7, cursor/task/artifact/drift/plaintext credential
-- [x] `virtualbox_rs` dependency 제거와 BSD-3-Clause 고지 보존
+## 후속 transport 확장 원칙
 
-## M1 Base Factory — 실제 완료
-
-- [x] ISO fingerprint/detect metadata와 drift
-- [x] unattended VM/Normal VDI/controller/DVD/NAT/boot
-- [x] strong administrator credential SQLite 보존/조회
-- [x] Guest Additions와 fixed LocalSystem bootstrap
-- [x] `whoami /groups`, `net session`, SID elevation gate
-- [x] update policy freeze와 수동 servicing 허용
-- [x] Recovery/boot UI suppression을 Setup과 agent에서 검증
-- [x] base kernel debug enable/status
-- [x] 정상 종료 후 ISO detach/HDD boot/cold snapshot
-- [x] 종료 직후 transient VirtualBox lock의 제한된 재시도
-- [x] 새 versioned base 실제 ISO 재생성 및 screenshot 기반 branch boot 검증
-
-## M2 Branch Factory — 실제 완료
-
-- [x] stored snapshot UUID-only linked clone
-- [x] differencing/root ancestry와 새 MAC
-- [x] ownership/drift/one-running/memory guard
-- [x] cursor/status/resume/safe destroy
-- [x] safe stop/start/force-stop와 screenshot CLI
-- [x] actual stop → start → stop
-
-## M3 Patch Automation — 실제 완료
-
-- [x] MSCatalogLTS 2.1.0.2와 deterministic filtering
-- [x] KB5005260 SSU prerequisite
-- [x] resumable byte/percent streaming
-- [x] size/Catalog SHA-1/SHA-256
-- [x] DISM/WUSA/reboot/HotFix/package/build/UBR
-- [x] KB5008212 680,937,695-byte 실제 install/reboot
-- [x] 재부팅 및 explicit stop/start 후 KB/UBR persistence
-
-## M4 Analysis/Agent — 핵심 완료
-
-### Classic debugger
-
-- [x] Store/WinDbgX code/resource 제거
-- [x] base BCD kernel-debug inheritance
-- [x] UART1 0x3F8/IRQ4/115200/server named pipe
-- [x] BCD on/off/status와 connection info
-- [x] Recovery UI 없는 실제 screenshots
-- [x] host debugger 자동 실행/권한 우회 없음
-- [ ] 사용자 주도 elevated external debugger session/log marker 회귀
-
-### Agent transport
-
-- [x] branch-owned loopback NAT/firewall
-- [x] mutual TLS, certificate fingerprints와 token verifier
-- [x] 실시간 stdout/stderr/sequence
-- [x] reconnect without resend + replay
-- [x] persistent request/event/state/result journal
-- [x] active/cancel와 exact process tree
-- [x] 실제 680MB download 중 cancel
-- [x] journal query와 final `CANCELED`
-- [x] TCP 독립 Guest Control diagnostics/repair plane
-- [x] Windows accepted socket blocking-mode fix
-
-### Drivers/artifacts
-
-- [x] inventory/export/active binary 구현
-- [x] Authenticode/SHA-256/provenance manifest 구현
-- [x] 새 base/agent fixture에서 actual driver/export/collect 회귀
-- [x] `VBoxGuest` running service → `oem2.inf` → active SYS/export package 실제 검증
-- [x] 13-file artifact manifest의 host SHA-256 전체 재검증
-
-### Branch file exchange
-
-- [x] project/branch-owned 고정 exchange root와 상대경로-only CLI
-- [x] file/nested directory host→guest 및 guest→host
-- [x] 명시적 `--create-dirs`/`--overwrite` 정책
-- [x] absolute/traversal/reserved/reparse/symlink 거부
-- [x] staged upload hash verification, commit/abort, overwrite rollback
-- [x] staged download hash verification와 destination commit
-- [x] 실제 nested roundtrip 및 negative gate 인수
-
-## M5 Operational — 진행 중
-
-- [x] checkpoint resume/idempotency/no implicit delete
-- [x] UUID/config drift의 비파괴 중단
-- [x] resource caps와 메모리 admission
-- [x] project-owned destructive checks
-- [x] README 전체 CLI와 실제 acceptance 기록
-- [x] 정식 release build와 실VM agent hash 일치
-- [ ] Server 2016 Desktop Experience acceptance
-- [ ] Server 2016 Core acceptance
-- [ ] staging/journal retention 및 명시적 garbage collection
-- [ ] golden full-clone/backup operator procedure
-
-## 다음 실제 실행 순서
-
-1. 현재 검증된 KB branch를 정상 종료해 보존한다.
-2. Windows Server 2016 Desktop Experience용 새 project/base를 한 번에 하나 생성한다.
-3. Desktop Experience가 끝난 뒤 별도 Server Core project를 실행한다.
-4. 각 Server fixture에서 recovery suppression, stop/start, file exchange와 artifact provenance를 반복한다.
-5. 외부 debugger 연결은 사용자가 명시적으로 elevated terminal에서 수행하고 WinBranch는 상태/log만 수집한다.
-
-모든 실제 VM 작업은 `memory_mb + min_host_free_after_start_mb` admission과 `max_running_branches=1`을 유지한다. 실패 자원은 ownership/UUID/실패 판정을 확인한 뒤 사용자가 명시적으로 destroy할 때만 제거한다.
-
-## 완료 판정 규칙
-
-- unit/contract 결과를 실제 VM 성공으로 표시하지 않는다.
-- UART/PID/listen만으로 debugger `CONNECTED`를 기록하지 않는다.
-- 다운로드 구현만으로 progress/cancel acceptance를 표시하지 않는다.
-- cancel API 성공만으로 끝내지 않고 원 작업 결과와 persistent journal을 확인한다.
-- Recovery 억제는 BCD 값과 실제 screenshot을 함께 확인한다.
-- 환경/권한 차단은 구현 실패와 분리한다.
+Network kernel debugging을 다시 검토할 때는 현재 serial command와 state를 변경하지 않는다. 독립 capability/transport interface, 별도 ownership model, security review와 real-VM acceptance를 먼저 정의한다. NIC1 orchestration network와 agent mTLS TCP transport는 kernel debugging network로 재사용하거나 혼동하지 않는다.

@@ -178,6 +178,75 @@ impl h::HypervisorBackend for ProjectVBoxBackend {
         )?)
     }
 
+    fn branch_snapshot_tree(&self, machine_id: &str) -> Result<h::SnapshotTreeReport> {
+        owned(VBoxBackend::branch_snapshot_tree(&self.inner, machine_id)?)
+    }
+
+    fn take_branch_snapshot(
+        &self,
+        spec: &h::TakeBranchSnapshotSpec,
+    ) -> Result<h::BranchSnapshotResult> {
+        owned(VBoxBackend::take_branch_snapshot(
+            &self.inner,
+            &crate::TakeBranchSnapshotSpec {
+                machine_id: spec.machine_id.clone(),
+                name: spec.name.clone(),
+                description_marker: spec.description_marker.clone(),
+            },
+        )?)
+    }
+
+    fn restore_branch_snapshot(
+        &self,
+        spec: &h::RestoreBranchSnapshotSpec,
+    ) -> Result<h::SnapshotRestoreResult> {
+        owned(VBoxBackend::restore_branch_snapshot(
+            &self.inner,
+            &crate::RestoreBranchSnapshotSpec {
+                machine_id: spec.machine_id.clone(),
+                snapshot_id: spec.snapshot_id.clone(),
+            },
+        )?)
+    }
+
+    fn delete_branch_snapshot(
+        &self,
+        spec: &h::DeleteBranchSnapshotSpec,
+    ) -> Result<h::SnapshotDeleteResult> {
+        owned(VBoxBackend::delete_branch_snapshot(
+            &self.inner,
+            &crate::DeleteBranchSnapshotSpec {
+                machine_id: spec.machine_id.clone(),
+                snapshot_id: spec.snapshot_id.clone(),
+            },
+        )?)
+    }
+
+    fn clone_branch_from_snapshot(
+        &self,
+        spec: &h::CloneBranchSnapshotSpec,
+    ) -> Result<h::BranchCloneResult> {
+        owned(VBoxBackend::clone_branch_from_snapshot(
+            &self.inner,
+            &crate::CloneBranchSnapshotSpec {
+                source_machine_id: spec.source_machine_id.clone(),
+                snapshot_id: spec.snapshot_id.clone(),
+                expected_source_ownership_key: spec.expected_source_ownership_key.clone(),
+                expected_source_ownership_value: spec.expected_source_ownership_value.clone(),
+                target_name: spec.target_name.clone(),
+                target_settings_file: spec.target_settings_file.clone(),
+                target_group: spec.target_group.clone(),
+                target_ownership_key: spec.target_ownership_key.clone(),
+                target_ownership_value: spec.target_ownership_value.clone(),
+                mode: match spec.mode {
+                    h::BranchCloneMode::Linked => crate::BranchCloneMode::Linked,
+                    h::BranchCloneMode::Full => crate::BranchCloneMode::Full,
+                },
+                max_chain_depth: spec.max_chain_depth,
+            },
+        )?)
+    }
+
     fn create_linked_clone(&self, spec: &h::LinkedCloneSpec) -> Result<h::LinkedCloneResult> {
         owned(VBoxBackend::create_linked_clone(
             &self.inner,
@@ -236,65 +305,6 @@ impl h::HypervisorBackend for ProjectVBoxBackend {
                 guest_port: rule.guest_port,
             },
             enabled,
-        )?)
-    }
-
-    fn network_adapter_state(&self, machine_id: &str, slot: u32) -> Result<h::NetworkAdapterState> {
-        owned(VBoxBackend::network_adapter_state(
-            &self.inner,
-            machine_id,
-            slot,
-        )?)
-    }
-
-    fn host_only_networks(&self) -> Result<Vec<h::HostOnlyNetworkState>> {
-        owned(VBoxBackend::host_only_networks(&self.inner)?)
-    }
-
-    fn remove_host_only_network(&self, interface_id: &str) -> Result<h::ProgressReport> {
-        owned(VBoxBackend::remove_host_only_network(
-            &self.inner,
-            interface_id,
-        )?)
-    }
-
-    fn ensure_host_only_network(
-        &self,
-        network: &h::HostOnlyNetworkSpec,
-    ) -> Result<h::HostOnlyNetworkState> {
-        owned(VBoxBackend::ensure_host_only_network(
-            &self.inner,
-            &crate::HostOnlyNetworkSpec {
-                name: network.name.clone(),
-                expected_interface_id: network.expected_interface_id.clone(),
-                host_ip: network.host_ip.clone(),
-                dhcp_server_ip: network.dhcp_server_ip.clone(),
-                network_mask: network.network_mask.clone(),
-                lower_ip: network.lower_ip.clone(),
-                upper_ip: network.upper_ip.clone(),
-            },
-        )?)
-    }
-
-    fn configure_host_only_adapter(
-        &self,
-        machine_id: &str,
-        slot: u32,
-        network: &h::HostOnlyNetworkSpec,
-    ) -> Result<h::HostOnlyAttachmentReport> {
-        owned(VBoxBackend::configure_host_only_adapter(
-            &self.inner,
-            machine_id,
-            slot,
-            &crate::HostOnlyNetworkSpec {
-                name: network.name.clone(),
-                expected_interface_id: network.expected_interface_id.clone(),
-                host_ip: network.host_ip.clone(),
-                dhcp_server_ip: network.dhcp_server_ip.clone(),
-                network_mask: network.network_mask.clone(),
-                lower_ip: network.lower_ip.clone(),
-                upper_ip: network.upper_ip.clone(),
-            },
         )?)
     }
 

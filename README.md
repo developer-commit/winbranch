@@ -1,877 +1,688 @@
 # WinBranch
 
-## Windows host 권한 경계
+WinBranch는 하나의 sealed Windows base guest VM과 cold snapshot에서 linked clone 분기를 만들고, 분기별 KB·classic kernel debugging·driver·artifact 작업을 재현하는 Windows 연구 환경 오케스트레이터입니다.
 
-WinBranch는 VirtualBox VM 제어와 Windows host 장치 관리를 같은 프로세스에서
-섞지 않습니다. 서로 다른 integrity level에서 `VBoxSVC.exe`가 중복 실행되면
-VM session과 hardening log 소유권이 갈라질 수 있기 때문입니다. 현재 token과
-명령 경계는 다음 명령으로 확인합니다.
+현재 커널 디버깅 전송은 **VirtualBox UART1 serial named pipe만 지원**합니다. KDNET, UDP relay, project-owned host-only NIC, Store/AppX WinDbg는 제품 코드와 CLI에서 제거했습니다. 네트워크 커널 디버깅은 향후 별도 transport backend로 설계할 수 있지만 현재 구현·명령·상태·리소스는 없습니다.
+
+상태 해석, memory reserve, recipe 상대 경로, artifact 실패 복구의 현재 계약은 [UX 가이드라인](docs/UX_GUIDELINES.md)을 참고합니다. 전체 단계와 아직 구현하지 않은 경계는 [UX 리팩터링 계획](docs/UX_REFACTORING_PLAN.md)에 정리되어 있습니다.
+
+## 현재 구성
+
+```text
+winbranch CLI
+├── domain / recipe validation
+├── orchestrator / resume / drift / resource ownership
+├── SQLite state / task / artifact / credential
+├── hypervisor-neutral HypervisorBackend DTO/trait
+│   └── VirtualBox backend
+│       └── winbranch-vbox safe façade
+│           └── pinned vbox_raw + VirtualBox 7.2 C API
+└── VirtualBox Guest Control
+    └── LocalSystem winbranch-agent service
+```
+
+- Host: Windows x86_64
+- VirtualBox: 7.2.x, API 7002
+- Guest: Windows 10 x64, Windows Server 2016 x64
+- ISO: 사용자가 제공한 로컬 ISO
+- Debugger: host에 별도로 설치된 Windows SDK의 classic `kd.exe`/`windbg.exe`
+- Guest transport: Guest Control과 선택적 mTLS agent TCP
+- Kernel debug transport: UART1 named pipe, IRQ 4, I/O `0x3F8`, 115200 baud
+
+제품 실행 경로에는 Python, uv, SSH, `virtualbox_rs`, `VBoxManage`, Store WinDbg가 없습니다. raw pointer, BSTR, SAFEARRAY, COM lifecycle과 `unsafe`는 `winbranch-vbox`에만 둡니다.
+
+## 권한 경계
+
+먼저 현재 터미널의 역할을 확인합니다.
 
 ```powershell
 & .\target\release\winbranch.exe privilege status
 ```
 
-| 실행 위치 | 허용 작업 | 금지 작업 |
-|---|---|---|
-| 일반 PowerShell, Medium integrity | ISO scan/detect, base/branch create·resume·start·stop·destroy, Guest Control, agent, UART, screenshot, driver/file/artifact, `debug enable/disable/status`, `debug kdnet prepare/status/relay` | host network PnP 장치 생성·삭제, host debugger process 시작·종료 |
-| 관리자 PowerShell, High integrity | `host-network create/cleanup`, `debug start/stop`, 사용자가 직접 실행하는 외부 classic KD/WinDbg | base/branch/Guest Control/NIC/UART 등 VM 제어 |
+일반 사용자 Medium-integrity PowerShell에서 실행해야 하는 명령:
 
-`virtualbox-control`은 SQLite migration 10에서 최초 사용자의 SID와 Medium
-integrity에 고정됩니다. 다른 사용자나 관리자 token으로 같은 DB의 VM 제어를
-시도하면 raw API 초기화 전에 `EXECUTION_CONTEXT_MISMATCH` 또는
-`PRIVILEGE_MISMATCH`로 거부됩니다. `whoami.exe`의 localized Windows code page는
-owned lossy string으로 변환한 뒤 ASCII SID만 파싱하므로 한국어 Windows에서도
-동작합니다.
+- ISO 등록·검사
+- base/branch 생성·재개·시작·정지·삭제
+- Guest Control과 agent 작업
+- NAT NIC1, UART, screenshot, driver, file, artifact
+- `debug enable`, `debug disable`, `debug status`
 
-Windows host-only PnP 장치 lifecycle은 다음처럼 별도 단계입니다. 관리자 경로는
-VM을 시작·중지·설정하지 않습니다.
+관리자 High-integrity PowerShell에서만 실행하는 명령:
 
-```powershell
-# 1. 일반 PowerShell: branch를 먼저 cold stop
-& $wb branch stop --project <project> --branch <branch>
+- `debug start`
+- `debug stop`
+- 사용자가 직접 실행하는 classic KD/WinDbg 연결 명령
 
-# 2. 관리자 PowerShell: host 장치만 생성한 뒤 이 terminal을 종료
-& $wb host-network create --project <project> --branch <branch>
+WinBranch는 VirtualBox VM 제어를 관리자 터미널에서 거부합니다. 관리자와 일반 사용자 VBoxSVC session이 섞여 VM ownership/session이 꼬이는 것을 막기 위한 계약입니다. 반대로 host debugger process 제어는 관리자 터미널에서만 허용하며 이 코드 경로는 VirtualBox backend를 초기화하거나 VM을 시작하지 않습니다.
 
-# 3. 다시 일반 PowerShell: 기존 장치를 NIC2에 attach하고 relay 준비
-& $wb debug kdnet prepare --project <project> --branch <branch> `
-  --debugger-ip <ip> --debugger-port 50000 --target-port 50001
-```
+## 빌드와 검증
 
-삭제도 두 단계입니다. host-only 장치가 없는 branch는 첫 명령에서 완전히
-삭제됩니다. 장치가 있으면 VM/VDI를 먼저 비승격으로 삭제하고, 독립 ownership
-record를 남겨 관리자 cleanup이 중단 후 재개될 수 있게 합니다.
-
-```powershell
-# 일반 PowerShell: VM registration, snapshot/differencing media 삭제
-& $wb destroy <branch> --project <project> --confirm
-
-# 위 결과의 cleanup_complete=false일 때만 관리자 PowerShell에서 실행
-& $wb host-network cleanup --project <project> --branch <branch> --confirm
-```
-
-`debug start/stop`은 관리자 전용이지만 VBox backend를 초기화하거나 VM을
-시작하지 않습니다. VM 시작은 먼저 일반 PowerShell의 `branch start`로 수행해야
-합니다. 외부 classic debugger 연결 문자열은 권한과 관계없이
-`debug connection`으로 출력할 수 있고, WinBranch가 연결을 자동 시도하지 않습니다.
-
-메모리 admission은 opt-in입니다. 예를 들어 `--safe 2048`은 VM 메모리 외에
-2,048MiB를 host에 남길 수 있을 때만 모든 VM start/create 경로를 허용합니다.
-VM 리소스 상한은 recipe에서 CPU 4, RAM 4096MiB, disk 32GiB이며 동시 실행
-branch는 1개입니다.
-
-### 2026-08-03 실제 통합 결과
-
-- VirtualBox 7.2.6/API 7002, Windows 10 Pro 19041.1 ISO detect 및 SHA-256 검증
-- CPU 4/RAM 4096MiB/disk 32GiB base 설치, Guest Additions 7.2.6,
-  LocalSystem agent, update freeze/recovery UI 억제/kernel debug, cold snapshot 성공
-- snapshot linked clone에서 KB5008212 설치, reboot 후 UBR 1415/HotFix 검증
-- stop → start → stop, UART/BCD debug enable, 정상 desktop screenshot 검증
-- driver 365개 inventory, 실행 중 `VBoxGuest.sys`와 Driver Store package 추출
-- host↔guest 2개 파일 round-trip SHA-256 일치, 최종 artifact manifest 생성
-- host `windbg.exe`, `windbgx.exe`, `kd.exe`, `cdb.exe` 프로세스 0개 확인
-- 종료 상태: base와 KB branch 모두 PoweredOff, Saved/Aborted 아님
-
-## KDNET host-only fixed-point relay
-
-WinBranch can add a second, project-owned VirtualBox host-only adapter to a
-powered-off branch guest without changing NIC1. NIC1 remains the existing NAT
-adapter used by the orchestrator and agent transport. NIC2 is reserved for
-KDNET and uses the VirtualBox Intel PRO/1000 MT Desktop (`I82540EM`) model,
-which exposes PCI ID `8086:100E` and appears in Microsoft's supported Windows
-10 KDNET NIC table.
-
-The WinBranch relay is the stable rendezvous point. The branch target always
-sends KDNET datagrams to the host-only adapter address and target port. A
-second relay socket is bound to one explicit host uplink address and connected
-to one explicit external debugger address and port. The relay forwards opaque
-datagrams in both directions; it does not parse, store, or print the KDNET key
-or payload. It accepts target traffic only from the project DHCP lease range,
-pins the first target endpoint, and permits a new source port only after a
-quiet interval so that a reboot can reconnect without allowing immediate peer
-takeover. Temporary UDP reset/refused/unreachable errors while the external
-debugger restarts are counted as drops and do not terminate the fixed point.
-No socket binds to a wildcard or general-LAN address.
-
-This arrangement makes the relay a fixed point for the branch guest, but it
-does not make the external debugger endpoint location-independent. The
-configured debugger IP and port must remain reachable from the selected host
-uplink. The relay process adds no encryption of its own and never receives or
-logs the KDNET encryption key; the separate `branch powershell` result does
-show BCDEdit's generated key, so protect that output. Use an isolated debugger
-network. One
-relay and unique UDP ports are required per active target.
-
-There is only one elevated network operation: creating or deleting the Windows
-host `VBoxNetAdp6` PnP interface and its VirtualBox DHCP server. Attaching that
-already-existing interface to powered-off branch NIC2 is a normal VirtualBox
-machine-setting operation and must run at medium integrity. The guest then
-enumerates NIC2 at boot; that is not a second host adapter creation operation.
-An elevated terminal is explicitly rejected for `debug kdnet prepare`,
-`status`, and `relay`, so those commands cannot join the administrator-owned
-VBoxSVC session. NIC1 is captured before the NIC2 change and compared after
-`saveSettings`; any difference aborts with drift.
-
-Run `host-network create` from a separate elevated terminal, exit that
-terminal, and run `debug kdnet prepare` from a normal terminal. `prepare` never
-creates a Windows host device, WinBranch never elevates itself, and it never
-launches or connects a debugger. `branch powershell` is also invoked from the
-normal host terminal, while the allowlisted agent operation runs the validated
-script as LocalSystem inside the branch guest.
-
-```powershell
-# Administrator PowerShell; exit it after this command.
-& .\target\release\winbranch.exe --workspace . --state-db state\winbranch.db `
-  host-network create `
-  --project winbranch-integration-windbg-v1 `
-  --branch winbranch-it-kb5008212
-
-# Normal PowerShell.
-& .\target\release\winbranch.exe --workspace . --state-db state\winbranch.db `
-  debug kdnet prepare `
-  --project winbranch-integration-windbg-v1 `
-  --branch winbranch-it-kb5008212 `
-  --debugger-ip <external-debugger-ip> `
-  --debugger-port 50000 `
-  --target-port 50001
-```
-
-The two ports intentionally differ when the debugger runs on this host.
-Classic KD obtains exclusive access to UDP 50000, while the target-facing
-relay binds only `<host-only-ip>:50001`. The relay's debugger-facing socket
-uses an ephemeral source port. WinBranch rejects an on-host configuration that
-tries to assign the same port to both listeners. A remote debugger may use the
-same numeric port on its separate computer, but keeping the two values distinct
-is the less ambiguous default.
-
-`prepare` records adapter, interface, endpoint, and ownership data in SQLite,
-verifies NIC1 byte-for-byte before and after the change, and creates a verified
-PowerShell file using the Windows built-in `bcdedit.exe`. Its JSON result
-contains only the generated file path, size, and SHA-256; it does not return
-script text that must be copied through a shell pipeline. The script matches
-the saved NIC2 MAC, resolves its PCI bus/device/function with
-Windows PnP properties, and passes `/busparams`; automatic NIC selection cannot
-fall back to NIC1. The agent permits only four static KDNET-related BCDEdit
-forms (`/debug on`, NET `/dbgsettings`, `{dbgsettings}` `busparams`, and
-read-only `/dbgsettings`) while every other BCDEdit form remains blocked. The
-generated source uses `$PSItem`, rejects the malformed `$*.` form, does not
-require Debugging Tools inside the guest, and does not reboot. Generate and
-apply it only through the existing allowlisted branch PowerShell path:
-
-```powershell
-& .\target\release\winbranch.exe --workspace . --state-db state\winbranch.db `
-  debug kdnet prepare `
-  --project winbranch-integration-windbg-v1 `
-  --branch winbranch-it-kb5008212 `
-  --debugger-ip <external-debugger-ip> `
-  --debugger-port 50000 `
-  --target-port 50001 `
-  --script-output .\diagnostics\kdnet-start.ps1
-
-# If prepare already succeeded, regenerate from the SQLite-owned KDNET record.
-# --overwrite-script is required only when a different file already exists.
-& .\target\release\winbranch.exe --workspace . --state-db state\winbranch.db `
-  debug kdnet script `
-  --project winbranch-integration-windbg-v1 `
-  --branch winbranch-it-kb5008212 `
-  --output .\diagnostics\kdnet-start.ps1 `
-  --overwrite-script
-
-# Both checks must produce no output/errors before guest execution.
-Select-String -LiteralPath .\diagnostics\kdnet-start.ps1 -SimpleMatch '$*.'
-$tokens = $null; $parseErrors = $null
-[void][System.Management.Automation.Language.Parser]::ParseFile(
-  (Resolve-Path .\diagnostics\kdnet-start.ps1),
-  [ref]$tokens,
-  [ref]$parseErrors
-)
-$parseErrors
-
-& .\target\release\winbranch.exe --workspace . --state-db state\winbranch.db `
-  branch powershell --script .\diagnostics\kdnet-start.ps1 `
-  --project winbranch-integration-windbg-v1 `
-  --branch winbranch-it-kb5008212 `
-  --timeout-seconds 120
-```
-
-The default output is
-`diagnostics/kdnet-<project>-<branch>.ps1`. Output must stay inside the
-workspace, have a `.ps1` extension, and traverse no reparse point. Repeating
-generation reuses an identical SHA-256. A different existing file produces
-`KDNET_SCRIPT_DRIFTED`; review it and opt in with `--overwrite-script` rather
-than allowing an implicit overwrite.
-
-The generated key returned by BCDEdit is displayed by `branch powershell`.
-WinBranch does not persist that key. Stop the branch with the normal
-orchestrated `branch stop` command; reboot and shutdown commands remain blocked
-inside arbitrary branch scripts. Do not start it again until the relay and
-the user-managed debugger are listening.
-
-Inspect drift and then run the relay in the foreground from a normal terminal.
-Ctrl+C stops the relay and persists its final counters. In a separate elevated
-debugger terminal start classic KD manually, and only then run `branch start`
-from another normal terminal. This preserves the official debugger-first,
-target-reboot order without allowing WinBranch to launch the debugger.
-
-```powershell
-& .\target\release\winbranch.exe --workspace . --state-db state\winbranch.db `
-  debug kdnet status --project winbranch-integration-windbg-v1 `
-  --branch winbranch-it-kb5008212
-
-& .\target\release\winbranch.exe --workspace . --state-db state\winbranch.db `
-  debug kdnet relay --project winbranch-integration-windbg-v1 `
-  --branch winbranch-it-kb5008212
-
-# In another normal PowerShell, after the elevated KD command is waiting:
-& .\target\release\winbranch.exe --workspace . --state-db state\winbranch.db `
-  branch start --project winbranch-integration-windbg-v1 `
-  --branch winbranch-it-kb5008212
-```
-
-On the external debugger computer, the user manually starts an elevated
-classic debugger with the key printed by BCDEdit:
-
-```powershell
-& .\target\release\winbranch.exe --workspace . --state-db state\winbranch.db `
-  debug kdnet connection `
-  --project winbranch-integration-windbg-v1 `
-  --branch winbranch-it-kb5008212 `
-  --key '<KEY>'
-
-& "C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\kd.exe" `
-  -k "net:port=50000,key=<KEY>"
-```
-
-For less command-history exposure, put only the key in a private text file and
-use `--key-file <path>` instead of `--key`. `debug kdnet connection` validates
-the four base-36 key groups and prints the exact command but never starts KD.
-WinBranch does not execute that command or perform a host debugger connection
-test. The legacy UART named-pipe debugger commands and NIC1 behavior remain
-unchanged. See Microsoft's [manual KDNET setup](https://learn.microsoft.com/windows-hardware/drivers/debugger/setting-up-a-network-debugging-connection),
-[automatic `kdnet.exe` setup](https://learn.microsoft.com/windows-hardware/drivers/debugger/setting-up-a-network-debugging-connection-automatically),
-and [supported Windows 10 Ethernet NIC list](https://learn.microsoft.com/windows-hardware/drivers/debugger/supported-ethernet-nics-for-network-kernel-debugging-in-windows-10).
-
-Current acceptance status: the unit/contract suite passes with `--jobs 1`,
-including real two-way datagram forwarding. The current non-elevated host
-has no host-only PnP device, so it returns `NEEDS_USER_ACTION` before VirtualBox
-mutation; a subsequent raw inventory showed no host-only interface, unchanged
-NIC1, and disabled NIC2.
-Elevated host-only creation and user-driven external debugger connection are
-therefore still explicit real-VM acceptance items, not completed claims.
-
-WinBranch는 하나의 sealed Windows base guest VM과 cold snapshot에서 control/KB linked clone을 반복 생성하고, classic kernel debugging 상태와 driver/system artifact를 추적하는 Windows x64 연구 환경 자동화 도구입니다.
-
-제품 실행 경로는 Rust만 사용합니다. Python, uv, SSH, WinRM, `virtualbox_rs`, `VBoxManage`에 기능을 위임하지 않습니다. VirtualBox 7.2 C API는 `winbranch-vbox`의 작은 safe façade 안에서만 고정된 `vbox_raw` 7.2 binding으로 호출합니다.
-
-현재 구현 범위:
-
-- 로컬 ISO 탐색, SHA-256 fingerprint, `IUnattended::detectIsoOS` 검사
-- Windows unattended 설치와 Guest Additions 설치
-- 강한 guest administrator 암호 생성·SQLite 평문 보존·명시적 조회
-- LocalSystem `winbranch-agent.exe` 설치와 elevated 권한 검증
-- 자동 Windows Update 동결, kernel debug 설정, Recovery/boot UI 억제
-- 정상 종료 후 powered-off `frozen-base` snapshot 생성
-- 저장된 snapshot UUID에서만 `MachineState + Link` linked clone 생성
-- KB 검색·download·hash·DISM install·reboot·package/build 사후 검증
-- branch stop/start/강제 stop, framebuffer screenshot
-- classic WinDbg/KD용 VirtualBox UART1 named pipe
-- allowlist branch PowerShell, driver inventory/export, artifact manifest
-- SQLite checkpoint/resume, cursor, drift 검사, ownership 기반 안전 삭제
-- branch 전용 mTLS agent channel, 실시간 stdout/stderr, reconnect/replay, persistent job journal, cancel
-
-제거된 기능:
-
-- Microsoft Store `Microsoft.WinDbg`, WinDbgX, guest-hosted debugger server
-- Desktop App Installer/WinGet app bundle
-- Python worker, Paramiko/AsyncSSH, SFTP, SSH NAT forwarding
-- UUP/ISO 생성
-
-## 아키텍처와 의존성 경계
-
-```text
-winbranch CLI
-├── domain / recipe validation
-├── orchestrator / state machine / resume / drift
-├── SQLite state, task, credential, artifact provenance
-├── winbranch-hypervisor
-│   └── vendor-neutral trait와 WinBranch 소유 DTO
-├── winbranch-vbox-backend
-│   └── VirtualBox adapter
-│       └── winbranch-vbox safe façade
-│           └── pinned vbox_raw 7.2 + VBoxCAPIGlue
-└── branch guest VM
-    ├── VirtualBox Guest Additions / Guest Control fallback
-    └── winbranch-agent.exe (LocalSystem)
-        ├── allowlist operations
-        ├── branch-owned mTLS listener
-        └── persistent request/event/result journal
-```
-
-`winbranch-orchestrator`는 `winbranch-hypervisor::HypervisorBackend`와 프로젝트 소유 DTO만 사용합니다. CLI가 VirtualBox adapter factory를 주입하므로 다른 hypervisor를 추가할 때 orchestrator 상태 머신을 vendor SDK에 맞춰 다시 작성할 필요가 없습니다.
-
-`unsafe`, `vbox_raw`, raw COM pointer, BSTR, SAFEARRAY는 `crates/winbranch-vbox` 안에서만 허용됩니다. façade는 owned `String`과 RAII 객체를 사용하고, HRESULT는 `FAILED(hr)` 의미로 검사하며, `IProgress` completion/result code/error info를 모두 확인합니다.
-
-## 요구 환경
-
-- host: Windows x86_64
-- VirtualBox: 7.2.x, API 7002
-- guest: Windows 10 x64 또는 Windows Server 2016 x64
-- Rust/Cargo: `rust-toolchain.toml`의 고정 toolchain
-- 사용자 제공 Windows ISO
-- debugger client: 호스트 또는 별도 debugger PC의 classic Windows SDK Debugging Tools
-
-Guest는 kernel-debug target이므로 WinDbg를 설치할 필요가 없습니다. `bcdedit /debug on`과 serial target 설정은 guest에, `windbg.exe` 또는 `kd.exe`와 symbol cache는 외부 debugger host에 둡니다.
-
-## 빌드와 저메모리 검증
-
-VM을 실행하지 않은 상태에서 다음 순서로 검사합니다. 메모리 사용량을 억제하기 위해 Cargo job은 항상 하나입니다.
+Rust/Cargo와 VirtualBox 7.2가 설치된 일반 PowerShell에서 실행합니다. 빌드와 테스트는 메모리 급증을 피하도록 한 job만 사용합니다.
 
 ```powershell
 cargo fmt --all -- --check
-cargo test --workspace --all-targets --jobs 1
-cargo clippy --workspace --all-targets --all-features --jobs 1 -- -D warnings
-cargo build --release --workspace --jobs 1
+cargo test --workspace --all-targets --offline --jobs 1
+cargo clippy --workspace --all-targets --all-features --offline --jobs 1 -- -D warnings
+cargo build --release --workspace --offline --jobs 1
 ```
 
-제품 바이너리:
+`--offline`은 dependency가 이미 준비된 현재 workspace 기준입니다. 새 환경에서 crate download가 필요하면 해당 옵션을 제거합니다.
+
+## 공통 옵션
+
+CLI는 같은 실행 경로를 두 가지 방식으로 제공합니다. 기본값은 사람이 쓰기 위한 간편 모드이고, `--explicit`는 스크립트·CI·다른 프로그램이 쓰기 위한 결정적 호출 모드입니다. 두 모드 모두 같은 orchestrator와 infrastructure 메서드를 호출하며, VM·SQLite·Guest Control 동작은 달라지지 않습니다.
+
+모든 global option은 **최상위 명령 앞이나 가장 안쪽 subcommand 뒤 어디에나** 놓을 수 있습니다. 따라서 아래 두 호출은 같습니다.
+
+```powershell
+& $wb --state-db state\winbranch.db status
+& $wb status --state-db state\winbranch.db
+```
 
 ```text
-target\release\winbranch.exe
-target\release\winbranch-agent.exe
+--workspace <PATH>       workspace 기준 경로, 기본값 .
+--state-db <PATH>        SQLite 경로, 기본값 state/winbranch.db
+--project <PROJECT_ID>   대상 project
+--explicit               project 자동 선택을 금지하는 자동화 계약
+--json                   JSON 출력
+--safe <FREE_MIB>        recipe의 host 여유 메모리 값을 이번 실행에서 override
 ```
 
-## 공통 CLI 규칙
+### 간편 모드
 
-모든 명령은 다음 global option을 받습니다.
-
-```text
---workspace <PATH>   workspace root, 기본값 .
---state-db <PATH>    SQLite DB, 기본값 state/winbranch.db
---safe <FREE_MIB>    VM 시작 후 남길 host 메모리(MiB)를 검사하는 opt-in 정책
---json               구조화 JSON 출력
---help               해당 명령 도움말
-```
-
-`--state-db`가 상대 경로이면 `--workspace` 기준입니다.
+상태 DB에 project가 정확히 하나이면 `--project`를 생략합니다. branch 대상 명령에서 `--branch`까지 생략하면 그 project의 cursor를 사용합니다. project가 없거나 둘 이상이면 임의 선택하지 않고 가능한 project와 해결 방법을 오류로 출력합니다.
 
 ```powershell
 $wb = ".\target\release\winbranch.exe"
-& $wb --workspace . --state-db state\winbranch.db --json iso list
+
+& $wb status
+& $wb current
+& $wb branch start
+& $wb debug status
+& $wb branch screenshot --output .\screen.png
 ```
 
-branch를 받는 명령에서 `--branch`를 생략하면 project cursor를 사용합니다. CI와 문제 해결 시에는 오작동 방지를 위해 `--branch`와 `--project`를 명시하는 편이 안전합니다. 기본 project 값은 `winbranch-integration`입니다.
+### 명시적 자동화 모드
 
-## VM 리소스 정책
-
-Base recipe 허용 범위:
-
-```yaml
-vm:
-  cpu: 4          # 1..=4
-  memory_mb: 4096 # 2048..=4096
-  disk_gb: 32     # 정확히 32
-
-resources:
-  max_running_branches: 1
-  min_host_free_after_start_mb: 4096
-```
-
-사용자는 허용 범위 안에서 CPU/RAM을 recipe로 조정할 수 있습니다. 기본 실행은 host 여유 메모리 admission을 적용하지 않습니다. `--safe <FREE_MIB>`를 지정한 실행에서만 모든 VM 기동 경로가 `VM RAM + FREE_MIB`를 검사합니다. 예를 들어 2048 MiB를 남기려면 `winbranch --safe 2048 branch start ...`를 사용합니다. `resources.min_host_free_after_start_mb`는 기존 recipe 호환을 위해 읽지만 CLI 실행 정책에는 사용하지 않습니다. 한 project에서 동시에 실행할 branch VM 하나라는 제한은 `--safe`와 무관하게 유지됩니다.
-
-## Credential 명령
-
-### `credential set <credential-id> [--username <name>]`
-
-콘솔에서 암호를 숨김 입력받아 강도 검사를 통과한 값을 SQLite `plaintext_credentials`에 저장합니다.
+`--explicit`를 사용한 project 범위 명령은 `--project`가 반드시 필요합니다. branch를 지정하지 않은 명령의 기존 cursor 의미는 유지되지만, 자동화에서는 재현성을 위해 `--branch`도 명시하는 것을 권장합니다. JSON을 소비하는 호출자는 `--json`을 함께 사용합니다.
 
 ```powershell
-& $wb credential set winbranch-lab-admin --username winbranch
+& $wb status `
+  --explicit `
+  --workspace . `
+  --state-db state\winbranch.db `
+  --project winbranch-integration `
+  --branch control `
+  --json
 ```
 
-암호를 argument, YAML, command history에 넣지 않습니다. 단, 현재 제품 정책상 암호 자체는 프로젝트 SQLite DB에 평문으로 저장됩니다. 이는 자주 폐기되는 guest와 재실행 멱등성을 우선한 명시적 설계입니다. DB 파일·backup·지원 bundle을 guest administrator secret처럼 보호해야 합니다.
+기본 실행도 recipe의 `resources.min_host_free_after_start_mb`를 사용해 VM 시작 전 여유 메모리를 검사합니다. recipe에서 생략하면 4096 MiB가 적용됩니다. `--safe 2048`은 검사를 켜는 옵션이 아니라 이번 실행에서 reserve를 2048 MiB로 바꾸는 override입니다. recipe의 VM 상한은 CPU 4, RAM 4096 MiB, disk 32 GiB이며 동시에 실행하는 branch는 1개입니다.
 
-### `credential show <credential-id>`
-
-사용자가 언제든 guest administrator 사용자명과 실제 암호를 조회합니다.
+메모리 보호를 포함한 간편 모드 예시:
 
 ```powershell
-& $wb credential show winbranch-lab-admin
+& $wb branch start --safe 2048
 ```
 
-출력을 transcript, CI log, screen share에 남기지 마십시오. 자동 생성 암호도 이 명령으로 조회합니다.
+## Credential
 
-## ISO 명령
+```powershell
+& $wb credential set <credential-id> --username winbranch
+& $wb credential show <credential-id>
+```
 
-### `iso scan`
+Windows 설치용 관리자 비밀번호는 강하게 생성하거나 사용자가 입력합니다. 현재 선택된 정책에 따라 username과 secret은 SQLite `plaintext_credentials`에 저장되어 resume 멱등성을 유지하고, `credential show`로 사용자가 복구할 수 있습니다. DB와 backup을 credential material로 취급하고 ACL과 disk encryption으로 보호해야 합니다. 일반 로그와 artifact에는 비밀번호를 출력하지 않습니다.
 
-workspace에서 `*.iso`와 `*.ISO`를 재귀 탐색합니다. `.git`, `target`, `vendor`, `state`, `artifacts`는 건너뜁니다.
+## ISO
 
 ```powershell
 & $wb iso scan
+& $wb iso register .\windows.iso
+& $wb iso list
+& $wb iso inspect <iso-id>
 ```
 
-각 ISO의 canonical path, size, SHA-256, OS type/version/flavor/language, image index 후보, unattended 지원 여부를 저장합니다. 같은 canonical path의 hash가 바뀌면 자동 덮어쓰기 대신 `DRIFTED`입니다.
+등록 시 canonical path, size, SHA-256과 VirtualBox `IUnattended::detectIsoOS` 결과를 저장합니다. 같은 경로의 hash가 바뀌면 자동 교체하지 않고 drift로 처리합니다. ISO는 이동·수정·삭제하지 않습니다.
 
-### `iso register <path>`
-
-하나의 ISO만 명시적으로 fingerprint하고 `detectIsoOS`를 실행합니다.
-
-```powershell
-& $wb iso register .\19041.1.Windows10.iso
-```
-
-ISO 파일은 이동·수정·삭제하지 않습니다.
-
-### `iso list`
-
-등록된 ISO 전체를 path 순으로 출력합니다.
-
-### `iso inspect <iso-id>`
-
-정확한 ISO record와 detected image metadata를 출력합니다.
-
-```powershell
-& $wb iso inspect iso-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
-```
-
-## Base 명령
-
-### `base create --spec <base.yaml>`
-
-ISO 등록/검증부터 unattended 설치와 sealed snapshot까지 시작합니다.
+## Base guest VM
 
 ```powershell
 & $wb base create --spec .\recipes\integration-windbg-v1-base.yaml
+& $wb base resume <base-id> --spec .\recipes\integration-windbg-v1-base.yaml
+& $wb base status <base-id>
+& $wb base destroy <base-id> --confirm
 ```
 
-주요 단계:
+`base create`의 정상 경로:
 
-1. host architecture와 VirtualBox runtime/API 7.2 확인
-2. ISO fingerprint와 image index/edition 일치 확인
-3. VM, Normal VDI, SATA/DVD/NAT, boot order 생성
-4. `IUnattended`로 Windows와 Guest Additions 설치
-5. Windows Setup post-install에서 Recovery/boot UI 억제 정책 선적용
-6. 강한 administrator credential로 Guest Control readiness 확인
-7. `/RL HIGHEST` LocalSystem bootstrap task가 agent service 설치
-8. `whoami /groups`, `net session`, SID `S-1-5-18` 검증
-9. `update.policy.freeze`와 `boot.recovery.suppress` 적용·사후 검증
-10. `debug.enable`과 current BCD `debug Yes` 검증
-11. OS identity, Guest Additions version, agent binary hash 기록
-12. 정상 종료, ISO detach, HDD boot 복구
-13. PoweredOff/non-Saved 상태에서 하나의 `frozen-base` snapshot
-14. VM/snapshot/root-medium UUID와 ownership 저장 후 `SEALED`
+1. ISO fingerprint와 unattended metadata 검증
+2. Normal dynamic VDI, SATA, DVD, NAT NIC1, CPU/RAM/firmware 구성
+3. `IUnattended` Windows 설치와 Guest Additions 구성
+4. 관리자 credential로 Guest Control 준비 확인
+5. `winbranch-agent.exe`를 LocalSystem service로 설치
+6. `whoami /groups`, `net session`, LocalSystem SID로 elevation 검증
+7. recovery prompt 억제, Automatic Updates 정책 freeze, serial kernel debug boot 설정
+8. ISO 분리, HDD-first 복구, 정상 종료
+9. PoweredOff/non-Saved 확인 후 `frozen-base` cold snapshot 생성
+10. VM/snapshot/medium UUID와 ownership marker를 저장하고 SEALED 처리
 
-자동 Recovery UI 억제 값:
+base medium은 `Normal`이며 current machine state에서 clone하지 않습니다. linked clone은 저장된 snapshot UUID의 `MachineState + Link`만 사용합니다.
+
+## Branch guest VM
+
+```powershell
+& $wb branch create --base <base-id> --name control
+& $wb branch create --base <base-id> --kb KB5008212 --name kb5008212
+& $wb branch resume kb5008212
+& $wb branch start --branch control
+& $wb branch identity --branch control
+& $wb branch stop --branch control
+& $wb branch stop --branch control --force
+& $wb branch screenshot --branch control --output .\screen.png
+& $wb branch destroy control --confirm
+```
+
+`branch create`는 새 branch를 만드는 명령입니다. 같은 ID의 미완료 branch가 이미 있으면 VM 또는 guest 부수효과 전에 `BRANCH_RESUME_REQUIRED`로 멈추고 정확한 `branch resume <branch-id> --project <project>` 명령을 안내합니다. 이미 `READY`인 branch에 대한 멱등 검증 재실행만 기존 script 호환 경로로 유지되며, 결과의 `execution_mode=VERIFY_EXISTING_COMPATIBILITY`와 warning에 이 사실이 표시됩니다. 중단·실패·KB 선택 뒤에는 처음의 `branch create` 인자를 재구성하지 말고 저장된 recipe와 resource를 사용하는 `branch resume`을 실행하십시오.
+
+`branch stop`은 agent를 통한 정상 종료를 우선합니다. `--force`는 project ownership, VM UUID와 machine state를 검사한 뒤에만 VirtualBox power-down을 사용합니다. Saved state를 정상 종료로 간주하지 않습니다.
+
+현재 branch cursor:
+
+```powershell
+& $wb use control
+& $wb current
+& $wb status
+& $wb status --branch control
+```
+
+`--branch`를 생략한 branch 대상 명령은 cursor를 사용합니다.
+
+### Windows 버전 확인
+
+```powershell
+# 사람이 읽기 쉬운 요약
+& $wb branch identity --branch <branch> --project <project>
+
+# 원본 registry/CIM identity, VM UUID와 정규화 결과 전체
+& $wb branch identity --branch <branch> --project <project> --json
+```
+
+실행 중인 branch는 Guest Additions와 LocalSystem `winbranch-agent`를 통해 현재 guest를 직접 조회합니다. 출력에는 Caption, Windows family, DisplayVersion, `build.UBR`, edition, architecture, installation type과 identity consistency가 서로 다른 줄로 표시됩니다. Windows 11에서도 registry의 `ProductName`이 `Windows 10`으로 남을 수 있으므로 family 판정은 `Win32_OperatingSystem.Caption`과 build를 우선하며, 이 호환성 값은 warning으로만 보고합니다.
+
+이 명령은 VM을 암묵적으로 시작하지 않습니다. PoweredOff branch에서는 마지막 branch identity 또는 sealed base identity를 반환하고 `stored, not live` 경고를 명확히 표시합니다. 현재 값을 확인하려면 `branch start` 후 다시 실행하십시오. `--json` 출력의 `source`는 `live_agent`, `stored_branch`, `stored_sealed_base` 중 하나입니다.
+
+### KB 후보 선택과 안전한 거부
+
+KB 선택기는 카탈로그의 첫 항목을 선택하지 않습니다. guest identity를 Windows 10, Windows 11 또는 연도별 Windows Server family, release, build/UBR, x64/arm64/x86 profile로 정규화한 뒤 각 후보에 다음 gate를 모두 적용합니다.
+
+- 요청 KB 번호와 package type(일반 update 또는 Servicing Stack Update)
+- 정확한 OS family와 catalog `Products`
+- Windows client의 정확한 `Version <release>` 일치
+- guest와 candidate architecture의 정확한 일치
+- preview, Dynamic Update, .NET 및 암묵적 enablement package 제외
+- 유효하고 중복되지 않은 catalog GUID
+
+후보가 정확히 하나일 때만 다운로드로 진행합니다. 0개 또는 여러 개이면 `NEEDS_USER_ACTION`으로 멈추며, catalog가 반환한 원본 후보를 버리지 않습니다. SQLite `kb_state.diagnostics.evaluations`에는 각 후보의 `eligible` 값과 `release mismatch`, `architecture mismatch`, family/product/GUID 문제 등의 탈락 사유가 저장됩니다. 따라서 “필터 결과 0개”만 남는 블랙박스 거부가 발생하지 않습니다.
+
+### 제한된 branch PowerShell
+
+```powershell
+& $wb branch powershell --script .\diagnostics\inspect.ps1 `
+  --branch control --project <project> --timeout-seconds 120
+```
+
+스크립트는 SHA-256 검증 후 LocalSystem agent가 실행하고 stdout/stderr event를 실시간 전달합니다. 상태를 망가뜨릴 수 있는 reboot/shutdown/service control, nested shell, dynamic invocation, `bcdedit`, WinBranch/Guest Additions control resource 변경은 차단합니다. 커널 디버깅 변경은 반드시 전용 `debug` 명령을 사용합니다.
+
+## Classic serial kernel debugging
+
+시리얼 파이프 기능은 다음의 평평한 명령 구조만 제공합니다.
+
+```powershell
+& $wb debug enable     --project <project> --branch <branch>
+& $wb debug status     --project <project> --branch <branch>
+& $wb debug connection --project <project> --branch <branch>
+& $wb debug start      --project <project> --branch <branch>
+& $wb debug stop       --project <project> --branch <branch>
+& $wb debug disable    --project <project> --branch <branch>
+```
+
+### Base가 준비하는 것과 branch가 추가로 준비하는 것
+
+Base sealing 직전에 LocalSystem agent가 guest에서 다음을 실행하고 `debug Yes`를 검증합니다.
+
+```bat
+bcdedit /debug on
+bcdedit /dbgsettings serial debugport:1 baudrate:115200
+```
+
+그 상태로 Windows를 정상 종료하고 cold snapshot을 만들기 때문에 모든 linked clone은 guest BCD의 kernel-debug target 설정을 상속합니다. 하지만 base 생성 경로는 VirtualBox UART1이나 named pipe를 구성하지 않습니다. 같은 pipe를 base snapshot에 넣으면 모든 branch가 같은 이름을 상속해 충돌하기 때문입니다.
 
 ```text
-{current} recoveryenabled No
-{current} bootstatuspolicy IgnoreAllFailures
-{bootmgr} displaybootmenu No
-{bootmgr} timeout 0
+base create
+└─ guest BCD: debug on + serial COM1/115200
+
+branch debug enable
+├─ guest BCD를 다시 멱등 검증
+├─ VirtualBox UART1 활성화
+├─ branch 고유 named pipe 구성
+└─ SQLite branch debug marker 저장
+
+debug connection/start
+└─ host debugger 연결 정보 또는 kd.exe process
 ```
 
-WinRE 파일을 삭제하지는 않습니다. failed-boot 판단이 키 입력을 기다리는 Recovery/boot menu로 진입하지 않고 정상 부팅을 우선하게 합니다. snapshot 전 live BCD 결과가 네 값을 모두 증명하지 못하면 base 생성은 실패합니다.
+따라서 문서에서 말하는 base의 `serial kernel debug boot 설정`은 **guest BCD target 준비**를 뜻합니다. Branch에서 host debugger를 실제로 연결할 수 있는 완성된 serial pipeline을 뜻하지 않습니다.
 
-Automatic Updates는 `NoAutoUpdate=1`, `wuauserv=Manual/Stopped`로 동결합니다. 수동 DISM/MSU servicing은 허용합니다.
+| 계층 | Base snapshot에 포함 | `debug enable` 성공 후 |
+|---|---:|---:|
+| Guest BCD `debug on` | 예 | 예, 재검증 |
+| Guest serial dbgsettings | 예 | 예, 재검증 |
+| VirtualBox UART1 | 아니요 | 예 |
+| Branch 고유 named pipe | 아니요 | 예 |
+| DB `guest_debug_enabled` marker | 아니요 | 예 |
+| Host KD/WinDbg process | 아니요 | 별도 실행 필요 |
+| 실제 debugger 연결 확인 | 아니요 | 현재 자동 확인하지 않음 |
 
-### `base resume <base-id> [--spec <yaml>] [--project <id>]`
+새 branch의 DB는 `guest_debug_enabled=false`, `host_debugger_state=STOPPED`, `debug_pipe=null`, `windbg_pid=null`로 시작합니다. 따라서 새 branch에서는 live BCD가 `debug Yes`이면서 DB marker는 false이고 UART는 disabled인 상태가 가능합니다. 이 marker는 단순 BCD 값이 아니라 “WinBranch가 branch별 BCD+UART pipeline을 끝까지 검증했다”는 의미입니다.
 
-중단된 base를 마지막 검증 checkpoint에서 이어갑니다.
+### `debug enable`을 실행할 때 VM을 미리 꺼야 하는가
+
+아닙니다. 사용자가 branch guest VM을 미리 종료할 필요가 없습니다. `debug enable`은 **Running과 cold PoweredOff를 모두 입력 상태로 지원**하고, 필요한 부팅·정상 종료·UART 변경·재부팅을 WinBranch가 직접 순서대로 수행합니다. 명령이 성공하면 branch guest VM은 최종적으로 **Running** 상태입니다.
+
+| 명령 시작 시 VM 상태 | WinBranch 동작 | 성공 시 상태 |
+|---|---|---|
+| `Running` | 현재 agent로 BCD를 설정하고 정상 종료한 뒤 UART1을 구성하고 다시 부팅 | `Running` |
+| `PoweredOff` | VM을 먼저 부팅해 Guest Additions와 agent를 준비한 뒤 BCD 설정 → 정상 종료 → UART1 구성 → 재부팅 | `Running` |
+| `Saved` | saved state를 암묵적으로 버리지 않고 오류로 중단 | 변경하지 않음 |
+| Paused, Stuck 등 Running/PoweredOff 이외 | 안전하게 자동 처리할 수 없으므로 오류로 중단 | 가능한 한 기존 상태 보존 |
+
+여기서 VM power state와 WinBranch branch lifecycle state는 구분해야 합니다. 전원 측면에서는 Running/PoweredOff를 모두 지원하지만, update install·reboot·collect 같은 다른 operation이 실행 중일 때 `debug enable`을 동시에 실행해서는 안 됩니다. 일반적으로 KB 검증이 끝난 안정된 branch에서 실행합니다. `NEEDS_USER_ACTION` branch라면 먼저 해당 KB 후보·prerequisite 문제를 해결하십시오. `debug enable`은 KB 작업을 재개하거나 해결하는 명령이 아닙니다.
+
+PoweredOff VM을 한 번 부팅하는 이유는 guest BCD를 offline disk 편집이나 보안 우회로 변경하지 않고, 인증된 Guest Control과 LocalSystem `winbranch-agent`의 allowlist `debug.enable` operation으로 적용하기 위해서입니다. VirtualBox UART hardware 설정은 반대로 write session이 가능한 **cold PoweredOff 구간에서만** 변경합니다.
+
+실제 내부 순서는 다음과 같습니다.
+
+1. project ownership, branch record와 VM UUID를 확인합니다.
+2. VM이 PoweredOff이면 한 VM 제한과 해석된 recipe/`--safe` 메모리 정책을 확인한 뒤 시작합니다.
+3. Guest Additions와 LocalSystem agent가 준비될 때까지 기다립니다.
+4. 저장된 branch 관리자 credential로 agent operation을 인증합니다.
+5. guest에서 `bcdedit /debug on`과 serial debugport 1, 115200 baud 정책을 적용합니다.
+6. `debug.status`로 재부팅 전 BCD 상태를 읽습니다.
+7. agent를 통해 Windows 정상 종료를 요청하고 cold `PoweredOff`를 기다립니다. Saved state는 성공으로 간주하지 않습니다.
+8. VirtualBox UART1을 IRQ 4, I/O `0x3F8`, branch 전용 `\\.\pipe\<branch-id>-kd`, server mode로 구성합니다.
+9. VM을 다시 시작하고 Guest Additions와 agent readiness를 재검증합니다.
+10. guest BCD의 `debug Yes`를 다시 확인한 뒤에만 SQLite debug state를 성공으로 기록합니다.
+
+base 생성 단계에서도 BCD kernel debugging을 켜므로 linked clone이 `debug Yes`를 상속할 수 있습니다. 그래도 branch별 고유 UART named pipe와 VirtualBox hardware 상태는 snapshot에서 자동으로 완성된 것으로 간주하지 않습니다. 각 branch에서 `debug enable`을 실행해 BCD와 UART를 함께 멱등 검증해야 합니다.
+
+이 명령은 host의 `kd.exe`, `windbg.exe`를 실행하지 않으며 guest에도 debugger를 설치하지 않습니다. Host debugger process 제어와 수동 연결은 별도 단계입니다.
+
+권장 실행 순서:
 
 ```powershell
-& $wb base resume winbranch-it-base --project winbranch-integration
+# 일반 사용자, Medium-integrity PowerShell
+& $wb debug enable --branch <branch> --safe 2048
+& $wb debug status --branch <branch>
+& $wb debug connection --branch <branch>
+
+# 여기서부터 별도의 관리자 PowerShell에서 사용자가 classic KD/WinDbg를 연결
 ```
 
-DB에 spec source가 없거나 이동됐다면 `--spec`을 지정합니다. UUID/hash/state drift가 있으면 삭제·재생성하지 않고 중단합니다.
-
-정상 종료 직후 VirtualBox가 잠금 해제를 마치는 짧은 구간에는 cold `PoweredOff`를 매번 재검증하면서 `IMachine::LockMachine / 0x80BB0007`만 최대 30초 재시도합니다. 다른 HRESULT, Saved state, UUID drift는 재시도하지 않습니다.
-
-### `base status <base-id> [--project <id>]`
-
-spec/hash, VM/medium/snapshot UUID, ownership, OS identity, Guest Additions와 마지막 checkpoint를 조회합니다.
-
-### `base destroy <base-id> --confirm [--project <id>]`
-
-모든 project branch가 먼저 삭제되고 base가 cold PoweredOff이며 ownership/UUID가 일치할 때만 VM, snapshot, VDI와 DB 레코드를 삭제합니다.
+project가 하나면 `--project`는 생략할 수 있습니다. 여러 project가 있거나 자동화 호출이면 다음처럼 명시합니다.
 
 ```powershell
-& $wb base destroy winbranch-it-base --confirm --project winbranch-integration
+& $wb debug enable `
+  --explicit `
+  --project <project> `
+  --branch <branch> `
+  --state-db state\winbranch.db `
+  --safe 2048 `
+  --json
 ```
 
-ISO는 삭제하지 않습니다.
+`--safe` 자체는 선택 사항이지만 메모리 검사는 항상 수행됩니다. 옵션을 생략하면 recipe 값 또는 기본 4096 MiB를 사용하고, 지정하면 PoweredOff VM을 시작할 때 guest RAM 외에 override한 host 여유 메모리가 남는지 검사합니다. `debug enable` 도중에는 VM을 VirtualBox GUI, 작업 관리자 또는 다른 WinBranch process로 동시에 종료·일시정지하지 마십시오. write session과 state checkpoint가 경쟁할 수 있습니다.
 
-## Branch 생성과 cursor
-
-### `branch create --base <id> [--kb <KB>] [--name <branch>] [--project <id>]`
+성공 후 VM을 계속 실행하고 싶지 않으면 debugger가 연결되지 않은 것을 확인한 다음 일반 PowerShell에서 다음 순서로 정상 종료합니다.
 
 ```powershell
-& $wb branch create `
-  --base winbranch-it-base `
-  --kb KB5008212 `
-  --name winbranch-it-kb5008212 `
-  --project winbranch-integration
+& $wb debug status --branch <branch>
+& $wb branch stop --branch <branch>
 ```
 
-`--kb`를 생략하면 control branch입니다. clone source는 DB에 저장된 exact snapshot UUID이고 clone mode는 `MachineState + Link`입니다. current base machine state를 clone하지 않습니다. source/clone MAC, root-parent-differencing medium chain, ownership과 recipe hash를 검증합니다.
+`debug enable`이 중간 실패하면 VM을 임의 삭제하거나 VDI를 지우지 않습니다. 먼저 `status --branch <branch> --json`과 `debug status --branch <branch> --json`으로 VM power state, BCD 확인 가능 여부, UART와 마지막 checkpoint를 확인합니다. VM이 정상적인 Running 또는 PoweredOff 상태라면 같은 `debug enable`을 다시 실행해 멱등 검증을 재개할 수 있습니다.
 
-KB branch는 OS family/release/build/architecture/product/title로 Catalog 후보를 필터링하며 첫 결과를 임의 선택하지 않습니다. download는 HTTPS Windows Update domain, size, Catalog SHA-1, SHA-256을 검사하고 Range resume를 지원합니다. DISM 결과만 믿지 않고 hotfix/package/build/UBR를 다시 확인합니다.
-
-### `use <branch-id> --project <id>`
-
-project cursor를 설정합니다.
-
-### `current --project <id>`
-
-현재 cursor branch를 출력합니다.
-
-### `status [--branch <id>] [--project <id>]`
-
-DB 상태와 live VM UUID/name/power/snapshot/medium/MAC/debug/NAT drift를 함께 검사합니다.
-
-## Branch 전원과 화면
-
-### `branch stop [--branch <id>] [--force] [--project <id>]`
-
-기본 경로는 LocalSystem agent의 정상 shutdown을 사용하고, 불가능할 때 Guest Additions ACPI power button으로 제한된 fallback을 수행합니다.
+### `debug status`: 구성 상태 조회
 
 ```powershell
-& $wb branch stop --branch winbranch-it-kb5008212 --project winbranch-integration
+& $wb debug status --project <project> --branch <branch>
 ```
 
-`--force`는 guest가 Recovery/bugcheck/hang으로 응답하지 않을 때만 사용합니다. VM UUID, clone name, project ownership marker를 모두 확인한 후 해당 branch만 즉시 power-off합니다. 정상 종료 성공으로 가장하지 않습니다.
+일반 Medium-integrity PowerShell에서 실행합니다. 다음 값을 서로 구분해 반환합니다.
+
+- DB의 `guest_debug_enabled`와 `debug_pipe`
+- VirtualBox UART enabled/path/server/I/O/IRQ
+- VM power state
+- DB의 host debugger state와 PID
+- Running VM에서 agent로 읽은 live BCD
+
+VM이 Running이면 agent가 `bcdedit /enum {current}`를 실행합니다. PoweredOff이면 상태 조회 때문에 VM을 부팅하지 않으므로 `bcd_state`는 생략되고 DB/UART/power state만 반환합니다.
+
+이 명령은 구성 조회이지 실제 debugger 연결 검증이 아닙니다. 다음 작업은 하지 않습니다.
+
+- 저장된 host debugger PID의 생존 재검사
+- named pipe instance 또는 client 연결 확인
+- `WAITING_FOR_TARGET`을 `CONNECTED`로 변경
+- stored marker와 live BCD/UART drift의 자동 수정
+
+Base 상속 직후에는 `stored_guest_enabled=false`, live BCD `debug Yes`, UART disabled가 함께 보일 수 있습니다. `debug enable` 성공 후에야 DB marker와 UART까지 일치합니다.
+
+### `debug connection`: 수동 연결 정보 출력
 
 ```powershell
-& $wb branch stop --branch winbranch-it-kb5008212 --project winbranch-integration --force
+& $wb debug connection --project <project> --branch <branch>
 ```
 
-### `branch start [--branch <id>] [--project <id>] [--safe <FREE_MIB>]`
+DB에 저장된 pipe, COM port 1, I/O `0x3F8`, 115200 baud와 수동 host command를 반환합니다. VirtualBox를 초기화하거나 VM을 시작하지 않고 debugger도 실행하지 않습니다. Pipe가 아직 DB에 저장되지 않았다면 수동 command도 생성되지 않습니다.
 
-PoweredOff branch를 시작하고 동시 실행 제한, Guest Additions readiness와 agent health를 확인합니다. 기본값은 host 여유 메모리 제한 없음이며, global `--safe <FREE_MIB>`를 지정했을 때만 시작 전 여유 메모리를 검사합니다. 이미 Running이면 새 launch를 만들지 않고 `already_running: true`입니다. Saved state는 묵시적으로 버리지 않습니다.
-
-### `branch screenshot [--branch <id>] [--output <png>] [--project <id>]`
-
-VirtualBox C API framebuffer를 PNG로 저장합니다.
+출력 예시는 다음 형태입니다.
 
 ```powershell
-& $wb branch screenshot `
-  --branch winbranch-it-kb5008212 `
-  --output .\artifacts\manual\branch.png `
-  --project winbranch-integration
+windbg.exe -k "com:pipe,port=\\.\pipe\<branch-id>-kd,resets=0,reconnect"
 ```
 
-Running VM만 지원합니다. `--output`을 생략하면 branch artifact screenshot 디렉터리에 timestamp 이름을 사용합니다. 기존 파일은 덮어쓰지 않으며 size/SHA-256을 반환합니다.
-
-## Branch allowlist PowerShell
-
-### `branch powershell --script <ps1> [--branch <id>] [--timeout-seconds <n>] [--project <id>]`
-
-```powershell
-& $wb branch powershell `
-  --script .\diagnostics\kb-verify.ps1 `
-  --branch winbranch-it-kb5008212 `
-  --timeout-seconds 120 `
-  --project winbranch-integration
-```
-
-base에는 사용할 수 없습니다. script를 content-addressed guest staging path에 복사하고 SHA-256을 다시 확인한 뒤 LocalSystem agent가 PowerShell AST를 검사합니다.
-
-차단 항목에는 shutdown/reboot/suspend, service 변경, BCDEdit, task scheduler, nested PowerShell/cmd, dynamic invocation, `Start-Process`, WinBranch/Guest Additions control resource 변경이 포함됩니다. generic shell endpoint가 아니며 제품 state를 우회하는 용도로 사용할 수 없습니다.
-
-실시간 출력 예:
-
-```text
-[agent:tcp-<request-id>:operation.started] powershell.branch.execute started
-[agent:tcp-<request-id>:process.started] powershell.branch.execute process 1234 started
-[agent:tcp-<request-id>:stdout] [script] downloaded=10485760
-[agent:tcp-<request-id>:operation.completed] powershell.branch.execute completed
-```
-
-## Branch 파일 교환
-
-사용자 파일은 agent의 request/inbox, bootstrap, script, update, artifact 경로와 분리된 다음 branch 전용 root에서만 교환합니다.
-
-```text
-C:\ProgramData\WinBranch\exchange\<project-id>\<branch-id>\
-```
-
-### `file root [--branch <id>] [--project <id>]`
-
-실제 guest exchange root와 디렉터리 생성 정책을 출력합니다. VM을 시작하지 않고 SQLite cursor/branch ownership만 조회합니다.
-
-```powershell
-& $wb file root `
-  --branch winbranch-it-kb5008212 `
-  --project winbranch-integration-windbg-v1
-```
-
-### `file put <host-source> <guest-relative-path> [--create-dirs] [--overwrite] [--branch <id>] [--project <id>]`
-
-host의 단일 파일 또는 디렉터리 트리를 guest exchange root 아래로 복사합니다. 상대경로만 받으며 host source가 상대경로이면 `--workspace` 기준으로 해석합니다.
-
-```powershell
-& $wb file put `
-  .\tests\integration\fixtures\file-exchange `
-  acceptance\roundtrip `
-  --create-dirs `
-  --branch winbranch-it-kb5008212 `
-  --project winbranch-integration-windbg-v1
-```
-
-`--create-dirs`는 고정 exchange root 아래의 누락된 하위 디렉터리만 만듭니다. 옵션이 없으면 존재하지 않는 parent 또는 destination directory에서 실패합니다. `--overwrite`가 없으면 기존 파일을 변경하지 않습니다. 업로드는 숨겨진 임시 파일로 전송하고 size/SHA-256를 검증한 뒤 같은 디렉터리에서 commit합니다. 명시적 overwrite 시 기존 파일은 임시 backup으로 이동되며 commit 실패 시 복구합니다. 디렉터리 재귀 삭제는 하지 않습니다.
-
-### `file get <guest-relative-path> <host-destination> [--create-dirs] [--overwrite] [--branch <id>] [--project <id>]`
-
-guest의 단일 파일 또는 디렉터리 트리를 host로 복사합니다. agent가 reparse point 없는 manifest와 파일별 size/SHA-256를 만들고, host는 각 파일을 임시 경로에 받은 후 hash가 일치할 때만 destination으로 교체합니다.
-
-```powershell
-& $wb file get `
-  acceptance\roundtrip `
-  .\artifacts\_acceptance\file-exchange-roundtrip `
-  --create-dirs `
-  --branch winbranch-it-kb5008212 `
-  --project winbranch-integration-windbg-v1
-```
-
-안전 경계:
-
-- 생성 가능: 해당 branch의 고정 exchange root와, 사용자가 `--create-dirs`로 명시한 그 아래의 정상 디렉터리
-- 생성 금지: `C:\Windows`, 다른 `C:\ProgramData\WinBranch` subtree, 다른 project/branch root, 임의 절대 guest 경로
-- 항상 거부: drive/UNC/절대경로, `.`/`..`, 빈 component, Windows reserved device name, 금지 문자, trailing dot/space, symlink/junction/reparse point
-- 기본 거부: 기존 host/guest 파일 덮어쓰기와 누락 디렉터리 생성
-- 제한: 한 요청당 최대 10,000 file/directory entries, 합계 16 GiB, 최대 path depth 32
-- 실행 대상: `READY`, `FAILED`, `NEEDS_USER_ACTION` branch만 허용하며 `max_running_branches=1`은 항상 적용하고 host memory admission은 `--safe <FREE_MIB>` 실행에서만 적용
-
-제품 경로는 Guest Control file copy를 byte transport로 쓰고, 승인·manifest·hash·commit/abort 정책은 LocalSystem agent의 전용 allowlist operation으로 집행합니다. 사용자에게 임의 Guest Control 경로나 generic shell을 노출하지 않습니다.
-
-## Agent mTLS 명령
-
-### `agent tcp enable [--branch <id>] [--host-port <p>] [--guest-port <p>] [--project <id>]`
-
-```powershell
-& $wb agent tcp enable `
-  --branch winbranch-it-kb5008212 `
-  --host-port 24921 `
-  --guest-port 49821 `
-  --project winbranch-integration
-```
-
-기본 host port는 24921, guest port는 49821입니다. host port는 1024 이상, guest port는 49152..65535여야 합니다.
-
-보안과 ownership:
-
-- VirtualBox NAT rule은 host `127.0.0.1`에만 bind
-- guest firewall은 NAT gateway `10.0.2.2`에서 오는 project-owned port만 허용
-- branch 전용 CA, server cert, client cert 생성
-- guest는 CA/server cert/server key만, host는 client cert/client key 보유
-- server certificate 이름은 `agent.winbranch.internal`
-- server가 host client certificate를, host가 guest server certificate를 상호 검증
-- CA와 client certificate SHA-256을 SQLite transport ownership에 기록
-- token 원문은 SQLite 평문, guest에는 SHA-256 verifier만 보존
-
-### `agent tcp status [--branch <id>] [--project <id>]`
-
-DB ownership, endpoint, NAT/firewall 이름, mTLS server name와 certificate fingerprint, guest live status를 조회합니다.
-
-### `agent tcp active [--branch <id>] [--project <id>]`
-
-현재 장기 작업의 request ID, child PID와 persistent journal state를 조회합니다.
-
-### `agent tcp cancel <request-id> [--branch <id>] [--project <id>]`
-
-정확한 `tcp-...` request의 고정 PowerShell/DISM process tree만 취소합니다. journal은 `CANCEL_REQUESTED → CANCELED`를 기록하고 원 작업은 `OPERATION_CANCELED`로 끝납니다.
-
-### `agent tcp journal <request-id> [--branch <id>] [--project <id>]`
-
-완료·실패·취소된 TCP 작업의 영속 journal을 조회합니다. `exists`, event 수, `state.json`과 `result.json`의 구조화된 상태를 반환합니다.
-
-```powershell
-& $wb agent tcp journal tcp-0123456789abcdef `
-  --branch winbranch-it-kb5008212 `
-  --project winbranch-integration-windbg-v1
-```
-
-### `agent diagnostics [--branch <id>] [--project <id>]`
-
-TCP/TLS 자체가 고장 난 경우에도 Guest Control 파일 채널로 agent의 allowlisted 진단 정보와 최근 service log를 읽습니다. 임의 shell을 열지 않으며 TCP 수리 경로가 TCP 데이터 경로에 의존하지 않게 합니다.
-
-```powershell
-& $wb agent diagnostics `
-  --branch winbranch-it-kb5008212 `
-  --project winbranch-integration-windbg-v1
-```
-
-### `agent tcp disable [--branch <id>] [--project <id>]`
-
-guest listener/firewall/server key와 owned NAT rule만 제거합니다. 정상 종료한 PoweredOff 상태에서 NAT를 변경한 뒤 branch를 다시 시작합니다. Host certificate material과 SQLite token은 idempotent re-enable을 위해 남습니다.
-
-### reconnect/replay와 persistent journal
-
-각 TCP 작업은 guest의 다음 경로에 기록됩니다.
-
-```text
-C:\ProgramData\WinBranch\journal\<request-id>\
-├── request.json
-├── events.jsonl
-├── state.json
-└── result.json
-```
-
-연결이 끊기면 host는 원 operation을 다시 전송하지 않습니다. 동일 request ID와 마지막 event sequence로 `control.replay`만 요청합니다. journal이 없으면 중복 실행 위험을 피하기 위해 실패합니다. agent service restart 시 완료되지 않은 journal은 `SESSION_LOST_AGENT_RESTART`로 기록합니다.
-
-## Classic kernel debugging
-
-### `debug enable|disable|status [--branch <id>] [--project <id>]`
-
-`enable`은 branch를 정상 종료하고 UART1을 I/O `0x3F8`, IRQ 4, 115200 baud, branch 고유 named pipe로 설정한 뒤 guest BCD를 적용·검증합니다. `disable`은 BCD debug off 후 UART를 끕니다. `status`는 DB, live UART, BCD와 host debugger 상태를 구분해 출력합니다.
-
-### `debug connection [--branch <id>] [--show-credential] [--project <id>]`
-
-named pipe, COM port, baud, 수동 classic debugger command, guest credential ID를 출력합니다.
-
-```powershell
-& $wb debug connection --branch winbranch-it-kb5008212 --project winbranch-integration
-```
-
-`--show-credential`은 SQLite의 실제 guest administrator 암호도 출력하므로 필요할 때만 사용합니다. Serial kernel debugger 자체에는 TCP port나 guest password가 필요하지 않습니다.
-
-외부 classic KD 예:
+실제 classic KD를 수동으로 사용할 수도 있습니다.
 
 ```powershell
 & "C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\kd.exe" `
-  -k "com:pipe,port=\\.\pipe\winbranch-it-kb5008212-kd,baud=115200,resets=0,reconnect"
+  -k "com:pipe,port=\\.\pipe\<branch-id>-kd,baud=115200,resets=0,reconnect"
 ```
 
-debugger 실행은 관리자 권한이 필요할 수 있습니다. WinBranch 인수 테스트는 권한을 우회하거나 사용자 승인 없이 host debugger 연결을 시도하지 않습니다. debugger 창이 기다리는 것은 연결 협상 중 정상일 수도 있으므로 동시에 `debug status`와 `branch screenshot`으로 guest boot 상태를 확인하십시오.
+수동 debugger 연결은 관리자 PowerShell에서 사용자가 명시적으로 실행합니다. `debug connection` 자체는 host executable 존재, VM Running, live UART, pipe instance 또는 연결 성공을 검사하지 않으므로 먼저 `debug status`를 확인합니다.
 
-### `debug start|stop`
+`--show-credential`은 guest 관리자 비밀번호를 추가 출력하지만 serial named-pipe 인증에는 비밀번호가 필요하지 않습니다. Guest Control 문제 해결을 위한 민감 정보이므로 터미널 로그, CI artifact나 redirect 파일에 남기지 마십시오.
 
-기존 legacy 호환 명령입니다. local host의 classic debugger process를 제품이 관리하는 경로이므로 외부 호스팅 정책에서는 사용하지 말고 `debug connection`의 수동 command를 별도 elevated terminal에서 실행하십시오.
+### `debug start`: host `kd.exe` process 시작
+
+```powershell
+& $wb debug start --project <project> --branch <branch>
+```
+
+관리자 PowerShell에서만 허용됩니다. 이 명령은 VM이나 guest debugging을 활성화하는 명령이 아니라 host의 classic `kd.exe` process를 시작하는 명령입니다. Elevated 경로는 VirtualBox backend를 초기화하거나 VM을 시작·조회하지 않습니다.
+
+사전조건은 DB의 `guest_debug_enabled=true`와 non-null `debug_pipe`입니다. 실행 파일은 다음 canonical path만 사용합니다.
+
+```text
+C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\kd.exe
+```
+
+실제 process 의미는 다음과 같습니다.
+
+```text
+kd.exe
+  -k com:pipe,port=<pipe>,resets=0,reconnect
+  -c g
+  -loga <artifacts/<branch>/debug/windbg.log>
+```
+
+- hidden process, null stdin/stdout/stderr로 실행합니다.
+- 기존 DB PID의 `kd.exe`가 살아 있으면 재사용합니다.
+- 다른 `kd.exe`가 하나라도 실행 중이면 소유하지 않은 process로 보고 거부합니다.
+- 시작 2초 뒤 PID가 살아 있는지만 확인합니다.
+- DB에는 `WAITING_FOR_TARGET`과 PID를 기록합니다.
+
+PID 생존은 kernel debugger 연결 성공 증거가 아닙니다. VM 상태와 pipe 연결을 확인하지 않고 `CONNECTED`로 전환하는 monitor도 없습니다. Target이 없으면 hidden `kd.exe`가 장시간 `Waiting to reconnect` 상태로 남을 수 있습니다. 대화형 조작과 정확한 연결 진단이 필요하면 `debug connection`으로 명령만 받고 관리자가 직접 debugger를 실행하는 방식을 권장합니다.
+
+### `debug stop`: WinBranch 기록 host `kd.exe` 종료
+
+```powershell
+& $wb debug stop --project <project> --branch <branch>
+```
+
+관리자 PowerShell에서만 허용되며 VirtualBox와 guest는 변경하지 않습니다. DB에 저장된 PID가 현재 `kd.exe` 목록에 있으면 PID 한정 `taskkill /PID <pid> /T /F`를 실행하고, DB를 `host_debugger_state=STOPPED`, `windbg_pid=null`로 정리합니다.
+
+수동으로 실행한 `windbg.exe`, `cdb.exe` 또는 WinBranch가 기록하지 않은 `kd.exe`는 종료하지 않습니다. 저장 PID가 이미 사라졌다면 process 작업 없이 DB만 정리합니다. 현재 소유권 확인은 PID와 `kd.exe` image name 기준이며 process creation time이나 command line까지 검증하지 않는다는 제한이 있습니다.
+
+### `debug disable`: guest BCD와 UART pipeline 해제
+
+```powershell
+& $wb debug disable --project <project> --branch <branch>
+```
+
+일반 Medium-integrity PowerShell에서 실행하며 `debug enable`과 같은 전원 순환을 수행합니다.
+
+1. PoweredOff VM이면 agent operation을 위해 부팅합니다.
+2. Guest에서 `bcdedit /debug off`를 실행합니다.
+3. BCD 상태를 조회하고 Windows를 정상 종료합니다.
+4. cold PoweredOff에서 VirtualBox UART1을 비활성화합니다.
+5. VM을 다시 시작하고 live BCD의 `debug No`를 검증합니다.
+6. DB를 `guest_debug_enabled=false`, `debug_pipe=null`로 갱신합니다.
+
+성공 후 VM은 Running입니다. UART 설정은 `Enabled=false`가 되지만 과거 path/server/host-mode 값이 VirtualBox config에 비활성 residue로 남을 수 있습니다. 이 명령은 host debugger를 자동 종료하지 않으므로 다음 순서를 사용합니다.
+
+```powershell
+# 관리자 PowerShell: host debugger process만 정리
+& $wb debug stop --project <project> --branch <branch>
+
+# 일반 PowerShell: guest BCD/UART 해제 후 VM 정상 종료
+& $wb debug disable --project <project> --branch <branch>
+& $wb branch stop --project <project> --branch <branch>
+```
+
+### 권한과 변경 범위 요약
+
+| 명령 | 실행 권한 | VM/Guest 변경 | Host debugger 변경 | 성공 시 VM |
+|---|---|---:|---:|---|
+| `debug enable` | 일반 Medium | BCD, 정상 종료/시작, UART/pipe | 없음 | Running |
+| `debug status` | 일반 Medium | 없음, Running이면 BCD 조회 | 없음 | 기존 상태 유지 |
+| `debug connection` | 일반/관리자 | 없음 | 없음, 문자열만 출력 | 조회하지 않음 |
+| `debug start` | 관리자 | 없음, VM도 조회하지 않음 | hidden `kd.exe` 시작 | 조회하지 않음 |
+| `debug stop` | 관리자 | 없음 | 기록된 `kd.exe` PID 종료 | 조회하지 않음 |
+| `debug disable` | 일반 Medium | BCD, 정상 종료/시작, UART disable | 없음 | Running |
+
+VM 화면이 recovery 또는 입력 대기 상태인지 확인하려면 `branch screenshot`을 사용합니다. Debugger가 `Waiting to reconnect`이면 VM Running, `debug status`의 BCD/UART, DB pipe 이름을 함께 점검합니다.
+
+Classic debugger는 branch guest VM에 설치하지 않습니다. Serial target에는 guest-side WinDbg가 필요하지 않으며, host 또는 별도 debugger 환경의 Windows SDK classic debugging tools가 named-pipe client 역할을 합니다.
+
+### 현재 구현상 주의할 상태 모델
+
+- `debug enable/disable`은 이미 원하는 상태여도 항상 guest 확인, 정상 종료, UART write session과 재부팅을 수행합니다. 빠른 no-op 경로는 없습니다.
+- `NEEDS_USER_ACTION`인 KB branch에서 debug 설정을 완료하면 KB 세부 상태는 남지만 상위 branch lifecycle이 `AGENT_READY`로 바뀔 수 있습니다. KB 문제를 먼저 해결한 안정된 branch에서 실행합니다.
+- `debug status`의 host state/PID는 DB 값이며 live process/connection monitor가 아닙니다.
+- `debug start`는 이름과 달리 branch VM을 시작하지 않습니다. VM 시작은 일반 PowerShell의 `branch start`로 별도 수행합니다.
+- `debug disable`은 host debugger를 멈추지 않습니다. `debug stop`을 먼저 실행합니다.
+
+최종적으로 각 단계의 책임은 다음과 같습니다.
+
+```text
+base create
+= guest BCD serial kernel-debug target을 frozen snapshot에 준비
+
+debug enable
+= branch별 BCD + VirtualBox UART + named-pipe pipeline 완성
+
+debug status
+= 저장 설정, live UART/power와 가능한 경우 guest BCD 조회
+
+debug connection
+= 사용자가 실행할 수동 연결 정보 출력
+
+debug start / stop
+= host kd.exe process 관리; VM이나 guest는 제어하지 않음
+
+debug disable
+= guest BCD debug off + VirtualBox UART 비활성화
+```
+
+KDNET/UDP command는 존재하지 않습니다. 다음 명령군은 의도적으로 거부됩니다.
+
+```text
+winbranch debug kdnet ...
+winbranch host-network ...
+```
+
+## Agent control channel
+
+agent TCP는 kernel debugging transport가 아닙니다. Guest Control의 긴 작업 진행률·cancel·journal 병목을 줄이기 위한 optional mTLS control channel이며, 기존 NAT NIC1에 project-owned TCP redirect를 추가합니다.
+
+```powershell
+& $wb agent tcp enable --branch <branch> --project <project>
+& $wb agent tcp status --branch <branch> --project <project>
+& $wb agent tcp active --branch <branch> --project <project>
+& $wb agent tcp journal <request-id> --branch <branch> --project <project>
+& $wb agent tcp cancel <request-id> --branch <branch> --project <project>
+& $wb agent tcp disable --branch <branch> --project <project>
+& $wb agent diagnostics --branch <branch> --project <project>
+```
+
+disable은 project-owned firewall/NAT rule과 agent listener만 정리합니다. orchestration NIC1 자체를 제거하거나 교체하지 않습니다.
+
+## 안전한 파일 교환
+
+```powershell
+& $wb file root --branch <branch> --project <project>
+& $wb file put .\fixture.bin fixtures\fixture.bin `
+  --branch <branch> --project <project> --create-dirs
+& $wb file get results\output.bin .\downloads\output.bin `
+  --branch <branch> --project <project> --create-dirs
+```
+
+guest 경로는 `C:\ProgramData\WinBranch\exchange` 아래의 상대 경로만 허용합니다. absolute path, `..`, device name, reparse point, WinBranch control directory 탈출을 거부합니다. 기존 파일 교체는 `--overwrite`, 새 parent 생성은 `--create-dirs`를 명시해야 합니다. Windows system, Driver Store, service directory에 임의 폴더를 만들지 않습니다.
 
 ## Driver와 artifact
 
-### `driver inventory [--branch <id>] [--project <id>]`
+```powershell
+& $wb driver inventory --branch <branch> --project <project>
+& $wb driver collect --service <service-name> --branch <branch> --project <project>
+& $wb collect --branch <branch> --project <project>
+```
 
-service, running state, device, OEM INF, provider, class, version, signer, resolved SYS path와 SHA-256을 구조화해 저장합니다.
-
-### `driver collect --service <name> [--branch <id>] [--project <id>]`
-
-정확한 service에 연결된 Driver Store package와 active SYS binary를 수집합니다. INF/CAT/SYS/DLL, Authenticode, size/hash, VM/snapshot/KB/recipe provenance를 기록합니다.
-
-### `collect [--branch <id>] [--project <id>]`
-
-Windows identity, hotfix/package 목록, BCD, setupapi log와 기존 driver/debug 결과를 branch manifest로 수집합니다.
+driver collect는 service/device/OEM INF, Driver Store export, active SYS, Authenticode와 SHA-256 provenance를 수집합니다. artifact는 기본적으로 다음 구조를 사용합니다.
 
 ```text
-artifacts/<branch-id>/
-├── manifest.json
-├── system/
-├── drivers/
-├── debug/
-├── logs/
-└── screenshots/
+artifacts/<branch-instance-id>/
+└── materializations/<materialization-id>/
+    └── operations/<operation-id>/
+        ├── manifest.json
+        ├── system/
+        ├── drivers/
+        └── screenshots/
 ```
 
-## 안전 삭제
+각 operation namespace는 immutable이며 같은 relative path라도 다른 materialization이나 operation의 결과를 덮어쓰지 않습니다. manifest에는 branch instance, snapshot(해당되는 경우), materialization과 provenance namespace가 함께 기록됩니다. 장시간 실행되는 classic debugger log는 runtime 호환 경로인 `artifacts/<branch-id>/debug/windbg.log`를 계속 사용하며 완료된 수집 artifact DB row와는 구분됩니다.
 
-### `destroy <branch-id> --confirm [--project <id>]`
+## Branch snapshot tree, clone, test, backup
 
-branch가 cold PoweredOff이고 debugger process가 중지됐으며 UUID/name/ownership이 일치할 때만 VM과 differencing VDI를 삭제합니다.
+첫 release의 branch snapshot은 `PoweredOff`, non-Saved cold point만 지원합니다. 저장된 상태만 빠르게 조회하거나 `--live`로 VirtualBox UUID/parent/current pointer와 attachment chain을 대조할 수 있습니다.
 
 ```powershell
-& $wb destroy winbranch-it-kb5008212 --confirm --project winbranch-integration
+& $wb snapshot list --branch <branch> --project <project>
+& $wb snapshot tree --branch <branch> --project <project> --live
+& $wb snapshot current --branch <branch> --project <project> --live
+& $wb snapshot show <name-or-uuid> --branch <branch> --project <project> --live
+
+& $wb snapshot create <name> --branch <branch> --project <project> --stop
+& $wb snapshot checkout <ref> --branch <branch> --project <project> `
+  --preserve-current-as <name>
+& $wb snapshot verify --branch <branch> --project <project> --start-and-return
+& $wb snapshot reconcile --branch <branch> --project <project>
 ```
 
-실패한 provisioning 자원도 자동 삭제하지 않습니다. 상태와 screenshot을 검토한 후 정확한 project/id로 명시적으로 삭제합니다. Snapshot과 linked clone은 backup이 아니므로 중요한 base에는 별도 full clone/golden backup을 보관하십시오.
+checkout은 변경된 working state를 자동 폐기하지 않습니다. `--preserve-current-as`로 보존하거나 dry-run에서 얻은 fingerprint-bound plan을 확인한 뒤 `--discard-working-state --confirm-plan <hash>`를 함께 지정해야 합니다. checkout/clone 직후 materialization은 `PENDING`이며, `snapshot verify`가 cold 구조와 선택적으로 guest identity·정상 종료를 검증하기 전에는 start, KB, debug, agent, file, collect와 추가 snapshot mutation이 공통 gate에서 차단됩니다.
 
-## 권장 실제 인수 순서
+과거 snapshot에서 새 branch를 만들 때는 source UUID가 고정됩니다. linked clone은 source dependency와 medium-chain depth를 기록하고, full clone은 source medium UUID/path 독립성을 확인합니다.
 
 ```powershell
-cargo build --release --workspace --jobs 1
-$wb = ".\target\release\winbranch.exe"
+& $wb branch clone --source-branch <branch> --source-snapshot <ref> `
+  --name <target> --mode linked --stop --project <project>
 
-& $wb iso scan
-& $wb base create --spec .\recipes\integration-windbg-v1-base.yaml
-
-& $wb branch create `
-  --base winbranch-it-windbg-v1-base `
-  --kb KB5008212 `
-  --name winbranch-it-kb5008212 `
-  --project winbranch-integration-windbg-v1
-
-& $wb debug enable --branch winbranch-it-kb5008212 --project winbranch-integration-windbg-v1
-& $wb debug status --branch winbranch-it-kb5008212 --project winbranch-integration-windbg-v1
-& $wb branch screenshot --branch winbranch-it-kb5008212 --project winbranch-integration-windbg-v1
-
-& $wb agent tcp enable --branch winbranch-it-kb5008212 --project winbranch-integration-windbg-v1
-& $wb agent tcp status --branch winbranch-it-kb5008212 --project winbranch-integration-windbg-v1
-& $wb agent tcp active --branch winbranch-it-kb5008212 --project winbranch-integration-windbg-v1
-
-& $wb file put .\tests\integration\fixtures\file-exchange acceptance\roundtrip --create-dirs --branch winbranch-it-kb5008212 --project winbranch-integration-windbg-v1
-& $wb file get acceptance\roundtrip .\artifacts\_acceptance\file-exchange-roundtrip --create-dirs --branch winbranch-it-kb5008212 --project winbranch-integration-windbg-v1
-
-& $wb driver inventory --branch winbranch-it-kb5008212 --project winbranch-integration-windbg-v1
-& $wb driver collect --service VBoxGuest --branch winbranch-it-kb5008212 --project winbranch-integration-windbg-v1
-& $wb collect --branch winbranch-it-kb5008212 --project winbranch-integration-windbg-v1
-
-& $wb branch stop  --branch winbranch-it-kb5008212 --project winbranch-integration-windbg-v1
-& $wb branch start --branch winbranch-it-kb5008212 --project winbranch-integration-windbg-v1
-& $wb branch stop  --branch winbranch-it-kb5008212 --project winbranch-integration-windbg-v1
+& $wb snapshot delete <ref> --branch <branch> --project <project> --dry-run
+& $wb snapshot delete <ref> --branch <branch> --project <project> `
+  --confirm-plan <hash>
+& $wb snapshot protect <ref> --branch <branch> --project <project>
 ```
 
-각 단계에서 `--json` 결과의 UUID, state, checkpoint, hash를 보관하십시오. VM을 동시에 둘 이상 시작하지 않습니다.
+자동 test는 source VM이 아니라 snapshot-derived ephemeral linked clone에서만 실행됩니다. 결과는 revert 전에 외부 root에서 temp → hash → flush/sync → atomic rename 순서로 확정되고, 성공과 test 실패 모두 target return point를 검증한 뒤 disposable VM을 삭제합니다. 중단 후 운영자가 target을 검증·삭제했다면 `test-recover`는 durable instance가 실제 `DESTROYED`인 경우에만 quarantined run을 terminal failure로 닫습니다.
 
-## 현재 실VM 상태
+```powershell
+& $wb snapshot test <ref> --branch <branch> --profile .\profile.ps1 `
+  --results D:\winbranch-results --project <project>
+& $wb snapshot test-recover <test-run-id> --project <project>
+```
 
-2026-08-03에 이전 KB branch와 sealed base는 새 Recovery 억제 정책을 base부터 검증하기 위해 WinBranch ownership 보호 경로로 삭제했습니다.
+같은 volume의 clone은 backup이 아닙니다. backup destination은 source와 다른 filesystem failure domain이어야 하며, 중요 snapshot 보호에 연결하려면 payload hash 검증과 isolated restore drill을 모두 완료해야 합니다.
 
-- 삭제 branch UUID: `a729842d-a56c-4c40-b499-b3f5cb6cc234`
-- branch 회수: `14,129,747,536` bytes
-- 삭제 base UUID: `0f51dd40-0af3-4912-947c-ab36499bda11`
-- 삭제 snapshot UUID: `02fc89f0-1fad-4717-a204-5f9914c54d38`
-- 삭제 root medium UUID: `15766ba2-5b87-4a78-a01a-456917974902`
-- base 회수: `12,590,008,704` bytes
-- 삭제 전 Recovery screenshot: `artifacts/_diagnostics/pre-cleanup-current.png`
+```powershell
+& $wb snapshot backup create <ref> --branch <branch> `
+  --destination D:\winbranch-backups --project <project>
+& $wb snapshot backup verify <backup-id> --restore-drill --project <project>
+& $wb snapshot protect <ref> --branch <branch> `
+  --require-backup <backup-id> --project <project>
+```
 
-새 Recovery 억제 정책으로 다시 만든 실제 자원:
+## 삭제와 정리
 
-- ISO: `19041.1.191206-1406.VB_RELEASE_CLIENTPRO_OEMRET_X64FRE_EN-US.ISO`
-- ISO size: `4,171,507,712` bytes
-- ISO SHA-256: `2deea81eed9cf424d9993f2e2eb75befa9cf092d840ef95739f28c2d02875411`
-- detected image: `Windows10_64`, build `10.0.19041.1`, Professional, `en-US`, image index 1
-- sealed base UUID: `6a64adc5-6aab-44d9-8cc0-29a34d3e1679`
-- root Normal medium UUID: `63f65855-3e78-4238-93b5-c1acbc0b60f3`
-- cold snapshot UUID: `e6858342-d39b-4fce-bae1-482cfa068ae0`
-- base final state: `SEALED`, `PoweredOff`, non-Saved, snapshot count 1
-- base identity: Windows 10 Pro build 19041, UBR 1, Guest Additions 7.2.6
-- linked branch UUID: `b5850cb0-ae01-4aa7-86f9-cbab377a3b74`
-- differencing medium UUID: `bfb89b4d-d0ed-4e46-9465-858c27ef4cd2`
-- clone medium chain: `bfb89b4d-... → 63f65855-...`
-- source/clone MAC: `080027A64F3B` / `0800279C9568`
-- KB: KB5008212, UBR 1415, HotFix verified after reboot and after explicit stop/start
-- KB MSU size: `680,937,695` bytes
-- KB MSU SHA-256: `AAAD355273276D2F3074BF72FDD63D587E287D48DE571D6FCF132F42C10CD300`
-- classic debug: BCD `debug Yes`, UART1 `0x3F8`/IRQ4/115200, pipe `\\.\pipe\winbranch-it-kb5008212-kd`
-- host debugger state: `STOPPED`; WinBranch did not start or connect a host debugger
-- mTLS endpoint: `127.0.0.1:24921 → guest:49821`, `mutual_tls=true`
-- agent CA SHA-256: `999b41b63c04002234fb7488c7e5406e7f08dc633ec5710ed006bffb014bd826`
-- client certificate SHA-256: `c0d912c4edbc5d2143717d821fc2800252f6ce2bdc2ca9e5d09720082fee643f`
-- final release/guest agent SHA-256: `782C0D4EA361CB26DD0B54DD2B0A8C1BB77A9DA00523687A3ABAFB6554E250C3`
-- agent execution evidence: guest PID 408, SID `S-1-5-18`, host/guest release hash match
-- safe file exchange: nested 2 files, 137 bytes, host→guest→host file별 SHA-256 일치
-- exchange negative gates: path traversal, missing parent without `--create-dirs`, overwrite without `--overwrite` 모두 거부; failed overwrite staging은 `file.exchange.abort`로 회수
-- driver inventory: 365 system drivers, artifact SHA-256 `B464DF921276DC1DC42FE084C051C3B85E4BA468B35A87D24B7AD76A99992C6E`
-- actual driver fixture: running `VBoxGuest`, `oem2.inf`, active SYS SHA-256 `6A5248D80AC6B9BF2CD44B1CB4EC55F121D1953D52C1908AA032A6431D5ECD66`, Authenticode `Valid`
-- driver export: `VBoxControl.exe`, `VBoxGuest.cat`, `vboxguest.inf`, `VBoxGuest.sys`, `VBoxTray.exe`의 guest/host hash 검증 완료
-- artifact manifest: 13 files, SHA-256 `B247458F6E2A36DE20D8841E4DB9B7A5A84E6863129C149954249973AF3517EB`, 전 항목 재검증 일치
-- large-download cancel request: `tcp-3eda3076914e4e4e87536cb41fa984ce`
-- cancel evidence: guest PID 5536, `OPERATION_CANCELED`, journal `CANCELED`, event count 4
-- final power acceptance: normal stop → start/agent ready → KB/debug/mTLS/screenshot verify → normal stop
-- final branch state: `PoweredOff`, non-Saved; base도 `PoweredOff`
+```powershell
+& $wb branch stop --branch <branch-id>
+& $wb branch destroy <branch-id> --confirm
+& $wb base destroy <base-id> --project <project> --confirm
+```
 
-화면 증거:
+`branch destroy`가 branch 삭제의 표준 명령입니다. 이전 버전의 `winbranch destroy <branch-id> --confirm`도 스크립트 호환성을 위한 alias로 계속 동작하지만 새 문서와 자동화에서는 `branch destroy`를 사용합니다.
 
-- `artifacts/_diagnostics/branch-ready.png`, SHA-256 `712b2a8f78fc4b48e4821ee9426b23ca35a53b2c77894368b1d49dcfc01167ae`
-- `artifacts/_diagnostics/branch-debug-enabled.png`, SHA-256 `e015333395d7a713309ca7973b3f2e87a7e6bf91fd440b4866ab9ca1ee0edc75`
-- `artifacts/_diagnostics/branch-post-start.png`, SHA-256 `59e2e20f8eb56f00739a49a5685503dd93677e4e33d317ad6843d7bb61d66ba3`
+삭제는 현재 cursor를 암묵적으로 사용하지 않습니다. 실수로 다른 branch를 지우지 않도록 `<branch-id>` 위치 인자를 반드시 지정해야 하며, `--confirm`이 없으면 VirtualBox나 파일을 변경하기 전에 거부합니다. project가 하나면 `--project`를 생략할 수 있고, 여러 project 또는 자동화 환경에서는 다음처럼 완전히 명시합니다.
 
-세 화면 모두 Windows 바탕화면이며 Recovery/Automatic Repair/boot menu 또는 사용자 선택 화면이 없습니다. 실제 WinBranch journal과 host 측 실시간 log는 `state/staging` 및 `artifacts/_diagnostics/large-cancel-*.log`에 보존됩니다. 테스트하지 않은 항목은 완료로 간주하지 않습니다.
+```powershell
+& $wb branch destroy <branch-id> `
+  --confirm `
+  --explicit `
+  --project <project> `
+  --state-db state\winbranch.db `
+  --json
+```
+
+정상 삭제의 사전조건:
+
+1. branch VM은 cold `PoweredOff`이거나 실패한 `Aborted` 상태여야 합니다. Running/Saved VM은 삭제하지 않습니다.
+2. project-owned host classic debugger 상태가 `STOPPED`이고 기록된 debugger PID가 없어야 합니다.
+3. DB의 VM UUID, clone 이름, VirtualBox group과 `WinBranch/Ownership` marker가 모두 일치해야 합니다.
+4. branch resource directory가 해당 workspace의 `state/vms/<project>/branches/<branch-id>` 아래인지 canonical path로 검증돼야 합니다.
+
+Running branch의 권장 삭제 순서:
+
+```powershell
+# 일반 Medium-integrity PowerShell
+& $wb branch stop --branch <branch-id>
+& $wb status --branch <branch-id>
+& $wb branch destroy <branch-id> --confirm
+```
+
+host debugger가 실행 중이라고 보고되면 관리자 PowerShell에서 먼저 `debug stop`을 실행하고, 일반 PowerShell로 돌아와 branch를 삭제합니다. `branch destroy` 자체는 VirtualBox 제어 명령이므로 관리자 PowerShell에서 실행하면 안 됩니다.
+
+검증을 통과하면 project-owned VM 등록과 differencing media를 VirtualBox progress/result code까지 확인하며 삭제하고 branch VM directory와 active branch/cursor만 정리합니다. durable branch instance, managed snapshot tombstone, materialization, clone edge, artifact provenance, journal과 receipt는 감사를 위해 보존합니다. 이미 host로 수집된 instance/materialization별 immutable artifact와 runtime 호환 경로의 파일도 암묵적으로 지우지 않습니다.
+
+삭제는 project marker, UUID, snapshot/branch 관계와 power state를 검사합니다. VM이나 media를 암묵적으로 재생성하지 않으며 실패한 VDI도 ownership 검증 후 제품 명령으로 회수합니다. unrelated VM과 기본 VirtualBox host-only adapter는 WinBranch 정리 대상이 아닙니다.
+
+base를 삭제하려면 먼저 그 base의 모든 branch를 삭제해야 합니다. 실제 VM·VDI를 성공적으로 제거한 후에만 workspace의 해당 state directory와 SQLite record를 제거합니다.
+
+## 현재 검증 범위와 향후 확장
+
+unit/contract 검증은 recipe/state transition, SQLite migration, Guest Control, agent policy, file exchange, classic serial CLI/privilege boundary, raw VirtualBox façade를 포함합니다. 실제 VM 인수는 별도로 ISO fingerprint → unattended base → sealed snapshot → linked clone → branch reboot → serial enable/status/connection → driver/artifact 순서로 수행합니다.
+
+### Windows 11 / KB5073455 실제 fixture
+
+`recipes/integration-windows11-kb5073455.yaml`은 workspace에서 실제 감지된 `10.0.22621.1` Windows 11 Pro ISO를 사용하는 인수 recipe입니다. 제공된 [UUP Dump 선택 페이지](https://uupdump.net/selectedition.php?id=8e35062d-100e-4662-872e-a60e9e778aa2&pack=en-us)는 23H2 `22631.5413`을 가리키지만, 현재 로컬 ISO와 설치된 guest는 registry/CIM/package 증거상 Windows 11 22H2 `22621.1`입니다. 즉 URL의 원본 선택 정보와 workspace에 놓인 실제 ISO가 동일하다고 가정해서는 안 됩니다.
+
+과거 실행의 후보 0개 결과에는 Windows 11 family를 인식하지 못한 선택기 결함도 포함되어 있었습니다. 현재 선택기는 이 결함을 수정했으며, 동일한 22H2 guest와 KB5073455의 23H2 후보를 평가하면 `release mismatch: guest is 22H2, candidate is 23h2`를 후보별 diagnostics에 남기고 `NEEDS_USER_ACTION`으로 중단합니다. x64 package를 억지로 설치하지 않으며, KB 설치 완료 인수를 위해서는 Windows 11 23H2 base ISO 또는 명시적으로 설계·검증된 23H2 enablement prerequisite가 필요합니다.
+
+현재 보존된 fixture는 다음처럼 조회합니다.
+
+```powershell
+& $wb status
+& $wb base status winbranch-w11-22621-base
+& $wb status --branch winbranch-w11-kb5073455
+& $wb branch identity --branch kb5073455 --project winbranch-integration-w11-kb5073455
+```
+
+현재 인수 시점의 실제 branch는 Running이며 `branch identity`가 live agent를 통해 Windows 11 Pro 22H2, build `22621.1`, Professional/x64를 반환했습니다. VM UUID는 `0021912f-bf3a-4568-b603-385fbf20d170`입니다. 이 조회는 VM을 재부팅하거나 전원 상태를 바꾸지 않았고 base cold snapshot과 linked-clone ancestry도 변경하지 않았습니다.
+
+향후 다른 kernel debugging transport를 추가할 경우 `HypervisorBackend` 바깥의 독립 transport capability로 추가해야 합니다. 현재 serial DTO/상태/명령을 변경하거나 NIC1 orchestration을 재사용해 UDP relay를 암묵적으로 활성화해서는 안 됩니다.

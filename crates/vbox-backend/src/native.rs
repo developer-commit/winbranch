@@ -1,11 +1,14 @@
 use crate::{
     AbiGateReport, AcpiPowerButtonReport, BackendKind, BaseFinalizeReport, BaseMachineResources,
-    BaseMachineSpec, DetectedImage, GuestAdditionsInfo, GuestFileCopyRequest, GuestProcessReport,
-    GuestProcessRequest, GuestShutdownReport, HostOnlyAttachmentReport, HostOnlyNetworkSpec,
-    HostOnlyNetworkState, IsoDetection, LinkedCloneResult, LinkedCloneSpec, MachineResetReport,
-    MachineStateInfo, MachineSummary, NatRedirectRule, NetworkAdapterState, OwnedMachineDeleteSpec,
-    ProgressReport, RuntimeVersion, ScreenCapture, SerialPortState, SnapshotResult,
-    UnattendedInstallRequest, VBoxBackend,
+    BaseMachineSpec, BranchCloneMode, BranchCloneResult, BranchSnapshotNode, BranchSnapshotResult,
+    CloneBranchSnapshotSpec, DeleteBranchSnapshotSpec, DetectedImage, GuestAdditionsInfo,
+    GuestFileCopyRequest, GuestProcessReport, GuestProcessRequest, GuestShutdownReport,
+    IsoDetection, LinkedCloneResult, LinkedCloneSpec, MachineResetReport, MachineStateInfo,
+    MachineSummary, NatRedirectRule, OwnedMachineDeleteSpec, ProgressReport,
+    RestoreBranchSnapshotSpec, RuntimeVersion, ScreenCapture, SerialPortState,
+    SnapshotDeleteResult, SnapshotRestoreResult, SnapshotResult, SnapshotTreeReport,
+    StorageAttachment, StorageMedium, TakeBranchSnapshotSpec, UnattendedInstallRequest,
+    VBoxBackend,
 };
 use anyhow::{Context, Result};
 use std::path::Path;
@@ -189,6 +192,90 @@ impl VBoxBackend for NativeVBoxBackend {
             .context("native cold snapshot failed")
     }
 
+    fn branch_snapshot_tree(&self, machine_id: &str) -> Result<SnapshotTreeReport> {
+        self.inner
+            .branch_snapshot_tree(machine_id)
+            .map(map_snapshot_tree)
+            .context("native branch snapshot tree query failed")
+    }
+
+    fn take_branch_snapshot(&self, spec: &TakeBranchSnapshotSpec) -> Result<BranchSnapshotResult> {
+        self.inner
+            .take_branch_snapshot(&winbranch_vbox::TakeBranchSnapshotSpec {
+                machine_id: spec.machine_id.clone(),
+                name: spec.name.clone(),
+                description_marker: spec.description_marker.clone(),
+            })
+            .map(|value| BranchSnapshotResult {
+                snapshot_id: value.snapshot_id,
+                progress: map_progress(value.progress),
+                before: map_snapshot_tree(value.before),
+                after: map_snapshot_tree(value.after),
+            })
+            .context("native branch snapshot creation failed")
+    }
+
+    fn restore_branch_snapshot(
+        &self,
+        spec: &RestoreBranchSnapshotSpec,
+    ) -> Result<SnapshotRestoreResult> {
+        self.inner
+            .restore_branch_snapshot(&winbranch_vbox::RestoreBranchSnapshotSpec {
+                machine_id: spec.machine_id.clone(),
+                snapshot_id: spec.snapshot_id.clone(),
+            })
+            .map(|value| SnapshotRestoreResult {
+                snapshot_id: value.snapshot_id,
+                progress: map_progress(value.progress),
+                before: map_snapshot_tree(value.before),
+                after: map_snapshot_tree(value.after),
+            })
+            .context("native branch snapshot restore failed")
+    }
+
+    fn delete_branch_snapshot(
+        &self,
+        spec: &DeleteBranchSnapshotSpec,
+    ) -> Result<SnapshotDeleteResult> {
+        self.inner
+            .delete_branch_snapshot(&winbranch_vbox::DeleteBranchSnapshotSpec {
+                machine_id: spec.machine_id.clone(),
+                snapshot_id: spec.snapshot_id.clone(),
+            })
+            .map(|value| SnapshotDeleteResult {
+                snapshot_id: value.snapshot_id,
+                progress: map_progress(value.progress),
+                before: map_snapshot_tree(value.before),
+                after: map_snapshot_tree(value.after),
+            })
+            .context("native branch snapshot deletion failed")
+    }
+
+    fn clone_branch_from_snapshot(
+        &self,
+        spec: &CloneBranchSnapshotSpec,
+    ) -> Result<BranchCloneResult> {
+        self.inner
+            .clone_branch_from_snapshot(&winbranch_vbox::CloneBranchSnapshotSpec {
+                source_machine_id: spec.source_machine_id.clone(),
+                snapshot_id: spec.snapshot_id.clone(),
+                expected_source_ownership_key: spec.expected_source_ownership_key.clone(),
+                expected_source_ownership_value: spec.expected_source_ownership_value.clone(),
+                target_name: spec.target_name.clone(),
+                target_settings_file: spec.target_settings_file.clone(),
+                target_group: spec.target_group.clone(),
+                target_ownership_key: spec.target_ownership_key.clone(),
+                target_ownership_value: spec.target_ownership_value.clone(),
+                mode: match spec.mode {
+                    BranchCloneMode::Linked => winbranch_vbox::BranchCloneMode::Linked,
+                    BranchCloneMode::Full => winbranch_vbox::BranchCloneMode::Full,
+                },
+                max_chain_depth: spec.max_chain_depth,
+            })
+            .map(map_branch_clone)
+            .context("native branch snapshot clone failed")
+    }
+
     fn create_linked_clone(&self, spec: &LinkedCloneSpec) -> Result<LinkedCloneResult> {
         self.inner
             .create_linked_clone(&winbranch_vbox::LinkedCloneSpec {
@@ -254,69 +341,6 @@ impl VBoxBackend for NativeVBoxBackend {
             )
             .map(|rules| rules.into_iter().map(map_nat_redirect).collect())
             .context("native NAT redirect configuration failed")
-    }
-
-    fn network_adapter_state(&self, machine_id: &str, slot: u32) -> Result<NetworkAdapterState> {
-        self.inner
-            .network_adapter_state(machine_id, slot)
-            .map(map_network_adapter)
-            .context("native network adapter query failed")
-    }
-
-    fn host_only_networks(&self) -> Result<Vec<HostOnlyNetworkState>> {
-        self.inner
-            .host_only_networks()
-            .map(|networks| networks.into_iter().map(map_host_only_network).collect())
-            .context("native host-only network enumeration failed")
-    }
-
-    fn remove_host_only_network(&self, interface_id: &str) -> Result<ProgressReport> {
-        self.inner
-            .remove_host_only_network(interface_id)
-            .map(map_progress)
-            .context("native host-only network removal failed")
-    }
-
-    fn ensure_host_only_network(
-        &self,
-        network: &HostOnlyNetworkSpec,
-    ) -> Result<HostOnlyNetworkState> {
-        self.inner
-            .ensure_host_only_network(&winbranch_vbox::HostOnlyNetworkSpec {
-                name: network.name.clone(),
-                expected_interface_id: network.expected_interface_id.clone(),
-                host_ip: network.host_ip.clone(),
-                dhcp_server_ip: network.dhcp_server_ip.clone(),
-                network_mask: network.network_mask.clone(),
-                lower_ip: network.lower_ip.clone(),
-                upper_ip: network.upper_ip.clone(),
-            })
-            .map(map_host_only_network)
-            .context("native host-only network creation failed")
-    }
-
-    fn configure_host_only_adapter(
-        &self,
-        machine_id: &str,
-        slot: u32,
-        network: &HostOnlyNetworkSpec,
-    ) -> Result<HostOnlyAttachmentReport> {
-        self.inner
-            .configure_host_only_adapter(
-                machine_id,
-                slot,
-                &winbranch_vbox::HostOnlyNetworkSpec {
-                    name: network.name.clone(),
-                    expected_interface_id: network.expected_interface_id.clone(),
-                    host_ip: network.host_ip.clone(),
-                    dhcp_server_ip: network.dhcp_server_ip.clone(),
-                    network_mask: network.network_mask.clone(),
-                    lower_ip: network.lower_ip.clone(),
-                    upper_ip: network.upper_ip.clone(),
-                },
-            )
-            .map(map_host_only_attachment)
-            .context("native host-only NIC2 configuration failed")
     }
 
     fn finalize_base_machine(&self, machine_id: &str) -> Result<BaseFinalizeReport> {
@@ -503,6 +527,60 @@ fn map_snapshot(value: winbranch_vbox::SnapshotResult) -> SnapshotResult {
     }
 }
 
+fn map_snapshot_tree(value: winbranch_vbox::SnapshotTreeReport) -> SnapshotTreeReport {
+    SnapshotTreeReport {
+        machine: map_machine(value.machine),
+        machine_state: map_machine_state(value.machine_state),
+        session_state_code: value.session_state_code,
+        current_snapshot_id: value.current_snapshot_id,
+        current_state_modified: value.current_state_modified,
+        nodes: value
+            .nodes
+            .into_iter()
+            .map(|node| BranchSnapshotNode {
+                snapshot_id: node.snapshot_id,
+                name: node.name,
+                description: node.description,
+                timestamp_ms: node.timestamp_ms,
+                online: node.online,
+                parent_snapshot_id: node.parent_snapshot_id,
+                child_snapshot_ids: node.child_snapshot_ids,
+                attachments: node
+                    .attachments
+                    .into_iter()
+                    .map(map_storage_attachment)
+                    .collect(),
+            })
+            .collect(),
+        working_attachments: value
+            .working_attachments
+            .into_iter()
+            .map(map_storage_attachment)
+            .collect(),
+    }
+}
+
+fn map_storage_attachment(value: winbranch_vbox::StorageAttachment) -> StorageAttachment {
+    StorageAttachment {
+        controller: value.controller,
+        port: value.port,
+        device: value.device,
+        device_type: value.device_type,
+        medium_chain: value
+            .medium_chain
+            .into_iter()
+            .map(|medium| StorageMedium {
+                id: medium.id,
+                location: medium.location,
+                format: medium.format,
+                medium_type: medium.medium_type,
+                device_type: medium.device_type,
+                logical_size: medium.logical_size,
+            })
+            .collect(),
+    }
+}
+
 fn map_linked_clone(value: winbranch_vbox::LinkedCloneResult) -> LinkedCloneResult {
     LinkedCloneResult {
         machine: map_machine(value.machine),
@@ -515,6 +593,34 @@ fn map_linked_clone(value: winbranch_vbox::LinkedCloneResult) -> LinkedCloneResu
         parent_medium_id: value.parent_medium_id,
         root_medium_id: value.root_medium_id,
         progress: map_progress(value.progress),
+    }
+}
+
+fn map_branch_clone(value: winbranch_vbox::BranchCloneResult) -> BranchCloneResult {
+    BranchCloneResult {
+        machine: map_machine(value.machine),
+        source_machine_id: value.source_machine_id,
+        source_snapshot_id: value.source_snapshot_id,
+        mode: match value.mode {
+            winbranch_vbox::BranchCloneMode::Linked => BranchCloneMode::Linked,
+            winbranch_vbox::BranchCloneMode::Full => BranchCloneMode::Full,
+        },
+        source_mac_address: value.source_mac_address,
+        target_mac_address: value.target_mac_address,
+        source_attachments: value
+            .source_attachments
+            .into_iter()
+            .map(map_storage_attachment)
+            .collect(),
+        target_attachments: value
+            .target_attachments
+            .into_iter()
+            .map(map_storage_attachment)
+            .collect(),
+        progress: map_progress(value.progress),
+        source_before: map_snapshot_tree(value.source_before),
+        source_after: map_snapshot_tree(value.source_after),
+        target_after: map_snapshot_tree(value.target_after),
     }
 }
 
@@ -539,46 +645,6 @@ fn map_nat_redirect(value: winbranch_vbox::NatRedirectRule) -> NatRedirectRule {
         host_port: value.host_port,
         guest_ip: value.guest_ip,
         guest_port: value.guest_port,
-    }
-}
-
-fn map_network_adapter(value: winbranch_vbox::NetworkAdapterState) -> NetworkAdapterState {
-    NetworkAdapterState {
-        machine: map_machine(value.machine),
-        slot: value.slot,
-        enabled: value.enabled,
-        attachment_type: value.attachment_type,
-        adapter_type: value.adapter_type,
-        mac_address: value.mac_address,
-        cable_connected: value.cable_connected,
-        host_only_network: value.host_only_network,
-    }
-}
-
-fn map_host_only_network(value: winbranch_vbox::HostOnlyNetworkState) -> HostOnlyNetworkState {
-    HostOnlyNetworkState {
-        id: value.id,
-        name: value.name,
-        network_name: value.network_name,
-        interface_status: value.interface_status,
-        dhcp_enabled: value.dhcp_enabled,
-        network_mask: value.network_mask,
-        host_ip: value.host_ip,
-        dhcp_server_ip: value.dhcp_server_ip,
-        lower_ip: value.lower_ip,
-        upper_ip: value.upper_ip,
-    }
-}
-
-fn map_host_only_attachment(
-    value: winbranch_vbox::HostOnlyAttachmentReport,
-) -> HostOnlyAttachmentReport {
-    HostOnlyAttachmentReport {
-        network: map_host_only_network(value.network),
-        primary_before: map_network_adapter(value.primary_before),
-        primary_after: map_network_adapter(value.primary_after),
-        secondary: map_network_adapter(value.secondary),
-        primary_unchanged: value.primary_unchanged,
     }
 }
 

@@ -1,0 +1,40 @@
+schema_version: 2
+project: winbranch-integration-w11-23h2-kb-tests
+base_id: winbranch-w11-22631-base
+snapshot_name: frozen-base
+
+iso:
+  path: ../22631.6276.251120-0437.23H2_NI_RELEASE_SVC_PROD3_CLIENTPRO_OEMRET_X64FRE_EN-US.ISO
+
+vm:
+  name: "[SEALED] winbranch-w11-22631-base"
+  cpu: 4
+  memory_mb: 4096
+  disk_gb: 32
+  firmware: bios
+  group: /WinBranch/Templates
+
+windows:
+  edition: Professional
+  image_index: 1
+  locale: en-US
+  language: en-US
+  country: US
+  keyboard_layout: en-US
+  time_zone: Korea Standard Time
+  hostname: wb-w11-22631
+  username: winbranch
+  credential_id: winbranch-integration-w11-admin
+  install_guest_additions: true
+
+guest_agent:
+  host_binary: ../target/release/winbranch-agent.exe
+  service_name: WinBranchAgent
+
+timeouts:
+  install_seconds: 7200
+  guest_control_seconds: 1200
+
+resources:
+  max_running_branches: 1
+  min_host_free_after_start_mb: 4096

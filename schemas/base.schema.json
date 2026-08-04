@@ -16,7 +16,7 @@
     "schema_version": { "const": 2 },
     "project": { "$ref": "#/$defs/id" },
     "base_id": { "$ref": "#/$defs/id" },
-    "snapshot_name": { "type": "string", "minLength": 1, "default": "frozen-base" },
+    "snapshot_name": { "const": "frozen-base", "default": "frozen-base" },
     "iso": {
       "type": "object",
       "additionalProperties": false,
@@ -58,7 +58,7 @@
         "username": { "type": "string", "minLength": 1 },
         "credential_id": { "$ref": "#/$defs/id" },
         "product_key": { "type": ["string", "null"] },
-        "install_guest_additions": { "type": "boolean", "default": true }
+        "install_guest_additions": { "const": true, "default": true }
       }
     },
     "guest_agent": {
@@ -66,17 +66,7 @@
       "additionalProperties": false,
       "properties": {
         "host_binary": { "type": ["string", "null"] },
-        "service_name": { "type": "string", "minLength": 1, "default": "WinBranchAgent" }
-      }
-    },
-    "classic_debug_tools": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "enabled": { "type": "boolean", "default": false },
-        "installer_url": {
-          "const": "https://go.microsoft.com/fwlink/?linkid=2372508"
-        }
+        "service_name": { "const": "WinBranchAgent", "default": "WinBranchAgent" }
       }
     },
     "timeouts": {
@@ -91,7 +81,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "max_running_branches": { "type": "integer", "minimum": 1, "default": 1 },
+        "max_running_branches": { "const": 1, "default": 1 },
         "min_host_free_after_start_mb": { "type": "integer", "minimum": 1024, "default": 4096 }
       }
     }
