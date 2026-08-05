@@ -8757,17 +8757,21 @@ mod tests {
             .parent()
             .unwrap();
         let mut parsed = 0_usize;
-        for relative in [
-            "README.md",
-            "docs/UX_GUIDELINES.md",
-            "docs/UX_REFACTORING_PLAN.md",
-        ] {
+        for relative in ["README.md", "docs/USAGE.md", "docs/TESTING.md"] {
             let text = std::fs::read_to_string(workspace.join(relative)).unwrap();
             for command in markdown_winbranch_commands(&text) {
                 let normalized = normalize_documented_command(&command);
                 let arguments = split_documented_command(&normalized);
-                Cli::try_parse_from(arguments)
-                    .unwrap_or_else(|error| panic!("{relative}: {command}\n{error}"));
+                if let Err(error) = Cli::try_parse_from(arguments) {
+                    assert!(
+                        matches!(
+                            error.kind(),
+                            clap::error::ErrorKind::DisplayHelp
+                                | clap::error::ErrorKind::DisplayVersion
+                        ),
+                        "{relative}: {command}\n{error}"
+                    );
+                }
                 parsed += 1;
             }
         }
@@ -8784,7 +8788,7 @@ mod tests {
             .unwrap()
             .parent()
             .unwrap();
-        let plan = std::fs::read_to_string(workspace.join("docs/UX_REFACTORING_PLAN.md")).unwrap();
+        let plan = std::fs::read_to_string(workspace.join("docs/TESTING.md")).unwrap();
         for journey in [
             "첫 실행",
             "branch 선택",
@@ -8811,7 +8815,50 @@ mod tests {
             );
         }
         assert!(plan.contains("cargo test --workspace --all-targets"));
-        assert!(plan.contains("SNAPSHOT_TEST_GUIDE.md"));
+        assert!(plan.contains("## 5. Snapshot 실제 인수 절차"));
+    }
+
+    #[test]
+    fn documentation_has_one_usage_implementation_and_testing_source() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let mut markdown = std::fs::read_dir(workspace.join("docs"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let path = entry.path();
+                (path.extension().and_then(|value| value.to_str()) == Some("md"))
+                    .then(|| entry.file_name().to_string_lossy().into_owned())
+            })
+            .collect::<Vec<_>>();
+        markdown.sort();
+        assert_eq!(
+            markdown,
+            vec!["IMPLEMENTATION.md", "TESTING.md", "USAGE.md"]
+        );
+
+        let readme = std::fs::read_to_string(workspace.join("README.md")).unwrap();
+        assert!(
+            readme.lines().count() <= 40,
+            "README must remain introductory"
+        );
+        for link in ["docs/USAGE.md", "docs/IMPLEMENTATION.md", "docs/TESTING.md"] {
+            assert!(readme.contains(link), "README omitted {link}");
+        }
+        for detailed_heading in [
+            "## 빌드와 검증",
+            "## 공통 옵션",
+            "## Branch snapshot",
+            "## 삭제와 정리",
+        ] {
+            assert!(
+                !readme.contains(detailed_heading),
+                "README regained detailed content: {detailed_heading}"
+            );
+        }
     }
 
     #[test]
@@ -8989,18 +9036,24 @@ mod tests {
             if !fenced || !eligible || trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            if pending.is_empty() {
+            let normalized_line = if pending.is_empty() {
                 let documented_command = trimmed.starts_with("winbranch ")
                     && trimmed
                         .split_whitespace()
                         .nth(1)
                         .is_some_and(|name| name == name.to_ascii_lowercase());
-                if !documented_command {
+                if documented_command {
+                    trimmed.to_owned()
+                } else if let Some(arguments) = trimmed.strip_prefix("& $wb ") {
+                    format!("winbranch {arguments}")
+                } else {
                     continue;
                 }
-            }
-            let continued = trimmed.ends_with('`');
-            let segment = trimmed.trim_end_matches('`').trim();
+            } else {
+                trimmed.to_owned()
+            };
+            let continued = normalized_line.ends_with('`');
+            let segment = normalized_line.trim_end_matches('`').trim();
             if !pending.is_empty() {
                 pending.push(' ');
             }

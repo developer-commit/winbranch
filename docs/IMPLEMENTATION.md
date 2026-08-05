@@ -1,177 +1,235 @@
-# WinBranch 구현 상태
+# WinBranch 구현 문서
 
-기준일: 2026-08-04
+기준: 2026-08-06 현재 작업 트리
+상태: branch snapshot 완료 계획 75/75, 장기 CLI/UX 계획 완료
 
-## 제품 결정
+이 문서는 현재 구현의 단일 기술 기준이다. 사용자 절차는 [USAGE.md](USAGE.md), 자동·실환경 검증 절차와 최신 결과는 [TESTING.md](TESTING.md)를 참고한다. 과거 계획의 체크리스트와 완료 판정은 이 문서의 현행 상태로 통합했다.
 
-현재 kernel debugging transport는 classic WinDbg/KD와 VirtualBox UART1 serial named pipe만 지원한다. Store/AppX WinDbg와 guest-hosted debugger 기능은 제거돼 있으며, KDNET·UDP relay·project-owned host-only NIC 기능도 코드, CLI, raw façade와 active SQLite schema에서 제거했다.
+## 1. 제품 범위와 결정
 
-향후 network kernel debugging을 추가할 수 있도록 hypervisor-neutral `HypervisorBackend`와 transport별 DTO 경계는 유지한다. 현재 제품에는 network transport를 암시적으로 활성화하는 fallback이나 hidden command가 없다.
+WinBranch는 sealed Windows base VM의 cold snapshot에서 격리 branch를 만들고, Windows Update, classic serial kernel debugging, driver와 artifact 실험을 durable operation으로 실행한다.
 
-## 구현된 구성
+현재 제품 결정:
 
-- 전역 `--workspace`, `--state-db`, `--project`와 단일-project/cursor 자동 선택을 제공하는 간편 CLI
-- 자동 선택을 금지하고 `--project`를 요구하는 `--explicit` 자동화 CLI 계약
-- Rust CLI, domain, orchestrator, SQLite state/task/artifact store
-- pinned `vbox_raw` 기반 Windows-only `winbranch-vbox` safe façade
-- VirtualBox 7.2 runtime/binding version gate와 COM thread lifecycle 고정
-- BSTR, SAFEARRAY, out array, interface pointer RAII와 `IProgress` result/error 검사
-- ISO scan/register/fingerprint와 `IUnattended::detectIsoOS`
-- unattended base VM provisioning, Guest Additions, LocalSystem agent, cold snapshot
-- stored snapshot UUID에서만 `MachineState + Link` linked clone 생성
-- branch start/normal stop/explicit force stop/screenshot
-- canonical `branch destroy <branch-id> --confirm`과 기존 top-level compatibility alias
-- KB search/download/install/reboot/verify와 resume 상태
-- branch cursor와 제한된 PowerShell 실행
-- optional mTLS agent TCP progress/cancel/replay/journal
-- safe file put/get exchange root
-- driver inventory/export/active binary와 artifact manifest
-- classic serial debug guest enable/disable/status와 external connection handoff
-- 항상 적용되는 recipe host memory admission과 `--safe <FREE_MIB>` invocation override
+- Host와 guest orchestration은 Windows x86_64와 VirtualBox 7.2 API 7002를 기준으로 한다.
+- Snapshot은 `PoweredOff`, non-Saved cold point만 지원한다.
+- Kernel-debug transport는 UART1 serial named pipe만 지원한다.
+- Guest BCD, VirtualBox UART/pipe와 connection guidance는 제품 책임이다.
+- Host KD/WinDbg 설치·실행·연결 검증·종료는 사용자 책임이다.
+- KDNET, UDP relay, project-owned kernel-debug network와 Store/AppX WinDbg는 active 코드·CLI·state에 없다.
+- Network debugging을 다시 도입하려면 기존 serial 계약과 NIC1/agent transport를 재사용하지 않는 독립 capability와 security review가 필요하다.
 
-## Serial debugging 계약
+## 2. 구성과 계층
 
-`debug guest enable`은 guest BCD에 serial debugport 1, 115200 baud를 적용하고 UART1을 IRQ 4, I/O `0x3F8`, named-pipe server mode로 구성한다. `debug status`는 guest debug flag, UART와 VM state를 반환하지만 외부 host debugger process나 연결 상태를 관찰했다고 주장하지 않는다. `debug connection`은 branch별 named pipe에 맞춘 수동 KD/WinDbg 명령을 항상 출력하고, 구성이 미완료면 `ready_to_connect=false`와 exact enable next action으로 preview임을 명시한다.
+```text
+winbranch CLI
+├── domain / recipe validation
+├── orchestrator / ownership / journal / recovery / drift
+├── SQLite state / operation / snapshot / artifact / credential
+├── hypervisor-neutral HypervisorBackend
+│   └── VirtualBox backend
+│       └── winbranch-vbox safe façade
+│           └── pinned vbox_raw + VirtualBox 7.2 C API
+└── VirtualBox Guest Control
+    └── LocalSystem winbranch-agent
+```
 
-VM/Guest Control/UART 작업은 Medium-integrity 사용자에 고정된다. Host KD/WinDbg 설치·실행·제어·종료는 사용자 책임이며, WinBranch는 관리자 host-debugger 실행 경로를 제공하지 않는다. 관리 권한이 필요하다면 사용자가 `debug connection`이 출력한 명령을 적절한 host context에서 직접 실행한다.
+| 계층 | 책임 |
+|---|---|
+| `crates/cli` | command surface, target selection, privilege/read semantics, human/JSON/error/progress contract |
+| `crates/domain` | recipe와 입력 정책 검증 |
+| `crates/orchestrator` | operation, ownership, VM/guest 흐름, snapshot/materialization/recovery |
+| `crates/state` | SQLite migration, durable state, append-only evidence와 transaction |
+| `crates/hypervisor` | backend-neutral DTO/trait |
+| `crates/vbox-backend` | VirtualBox backend 구현 |
+| `crates/vbox` | BSTR/SAFEARRAY/interface/progress의 safe façade와 COM lifecycle |
+| `crates/guest-agent` | LocalSystem allowlist 작업, journal, update/debug/file 정책 |
 
-## KDNET 제거 내용
+Raw pointer, BSTR, SAFEARRAY와 `unsafe`는 VirtualBox façade 경계에 둔다. Orchestrator와 CLI는 raw COM object나 CLI text scraping에 의존하지 않는다. `VBoxManage`, VDI/XML 직접 편집과 VirtualBox registry 조작은 구현 경로에 없다.
 
-- `debug kdnet ...`와 `host-network ...` CLI 제거
-- orchestrator UDP relay, script generator, fixed-point 상태와 cleanup 경로 제거
-- `HypervisorBackend`와 VBox backend의 host-only network/NIC2 API 제거
-- `winbranch-vbox`의 `IHostNetworkInterface`, `IDHCPServer` façade 제거
-- `ctrlc` relay dependency 제거
-- generated KDNET script와 key resource 제거
-- guest base classic-debug-tools 설치 상태 테이블 제거; classic debugger는 host 외부 도구로만 취급
-- branch PowerShell의 KDNET용 BCDEdit 예외 제거; `bcdedit`는 전부 차단
-- SQLite migration 11에서 과거 `base_classic_debug_tools`, `branch_kdnet_relays`, `host_network_resources` table 제거
-- CLI contract test는 제거된 command가 parse되지 않음을 검증
+## 3. 상태 모델
 
-historical table 이름은 migration 11의 `DROP TABLE IF EXISTS`와 해당 migration test에만 남아 있다. 이는 기존 DB를 안전하게 열기 위한 호환 코드이며 active 기능이 아니다.
+### 3.1 Lifecycle, capability와 operation
 
-## 리소스 정리 결과
+서로 다른 시간축의 상태를 분리한다.
 
-전환 전에 WinBranch 소유 VM과 media를 제품 destroy 경로로 정리했다.
+- lifecycle: branch의 장기 update 실험 상태 (`READY`, `NEEDS_USER_ACTION`, `FAILED`, `DRIFTED`)
+- capability: guest debug, optional agent TCP처럼 lifecycle과 독립적인 기능 상태
+- operation: 일시 mutation의 owner, lock, checkpoint, heartbeat, error와 receipt
+- materialization: snapshot checkout/clone 결과가 현재 branch instance에 구체화된 상태
 
-- branch `winbranch-it-kb5008212`: 16,281,762,529 bytes 회수
-- branch `winbranch-it-kb5008212-remote`: 11,605,729,108 bytes 회수
-- sealed base와 snapshot/VDI: 11,550,850,406 bytes 회수
-- project-owned 추가 host-only adapter/DHCP: elevated cleanup 완료
-- old `state`, `artifacts`, `target`: 제거 후 release를 단일 job으로 재빌드
+Debug, collect, driver, file 또는 power 작업 성공은 기존 `NEEDS_USER_ACTION`, `FAILED`, `DRIFTED` lifecycle을 `READY`로 승격하지 않는다.
 
-추가 실제 인수 전에는 남아 있던 Windows 10 serial fixture도 제품 destroy 경로로 정리했다.
+모든 mutation은 부수효과 전에 persistent operation을 만들고 필요한 resource key를 한 transaction에서 lock한다. Operation은 다음을 보존한다.
 
-- branch VDI: 2,642,675,815 bytes 회수
-- sealed base/snapshot VDI: 10,572,527,437 bytes 회수
-- 해당 project의 state/artifact directory 제거
+- owner PID, process creation time과 user SID
+- attempt, request, previous lifecycle
+- checkpoint, heartbeat, cancellable과 safe state
+- error code/message/retryable/next action
+- terminal response와 receipt payload hash
 
-unrelated Kali VM과 VirtualBox 기본 host-only adapter는 보존했다. ISO와 YAML recipe도 보존했다.
+Heartbeat는 별도 DB connection으로 갱신한다. Stale recovery는 PID와 creation time, SID와 heartbeat를 모두 검증하며 live 또는 inaccessible owner의 lock을 회수하지 않는다.
 
-## 검증 상태
+### 3.2 Snapshot과 provenance
 
-- `cargo fmt --all -- --check`: 통과
-- `cargo test --workspace --all-targets --offline --jobs 1`: 66 passed
-- `cargo clippy --workspace --all-targets --all-features --offline --jobs 1 -- -D warnings`: 통과
-- `cargo build --release --workspace --offline --jobs 1`: 통과
+현재 active schema는 v15 snapshot 모델을 포함한다.
 
-실제 ISO/base/branch serial 인수 결과:
+- durable `branch_instance_id`
+- case-insensitive managed snapshot name과 삭제 tombstone
+- append-only materialization, verification, observation과 head
+- operation event와 checkpoint-bound receipt
+- clone dependency, protection reason, test run과 backup manifest
+- immutable artifact namespace
 
-- VirtualBox runtime 7.2.6, API 7002
-- ISO SHA-256 `2deea81eed9cf424d9993f2e2eb75befa9cf092d840ef95739f28c2d02875411`
-- detected `Windows10_64`, `10.0.19041.1`, Professional, en-US, image index 1
-- base UUID `2c2ed762-89f9-4fdf-a1cf-34a7fb45e64f`
-- base medium UUID `cdf2f183-25ab-4ccd-80ff-f103b1d48143`
-- cold snapshot UUID `d96ba753-104f-4386-bbdd-9fea4bffe1e0`
-- branch UUID `7ede211b-095c-47ee-8e2c-9fba0af7ec27`
-- differencing medium UUID `6feee24f-7b13-405e-800b-10c386380962`
-- linked-clone parent/root medium이 base medium과 일치
-- source MAC `0800271DAB70`, clone MAC `080027F926D1`
-- Guest Additions 7.2.6와 LocalSystem agent health 통과
-- normal stop/start 후 branch READY와 agent readiness 유지
-- UART1 enabled, server, host-pipe, IRQ 4, I/O `0x3F8`
-- pipe `\\.\pipe\winbranch-it-serial-control-kd` instance 1개
-- guest BCD `debug Yes`, `recoveryenabled No`, `bootstatuspolicy IgnoreAllFailures`
-- host `windbg/windbgx/kd/cdb` process 0개; 관리자 debugger 연결은 시도하지 않음
-- screenshot은 정상 Windows desktop이며 recovery/user-input 화면이 아님
-- screenshot SHA-256 `55c3b6a8446a70854be01a189bf1d2bff370713904d7a13413f3dd91cc63b712`
+Snapshot topology의 물리적 진실은 VirtualBox UUID, parent/current pointer, modified bit, controller/attachment와 complete medium chain이다. DB는 ownership, logical name, captured lifecycle, materialization, dependency와 감사 이력을 소유한다.
 
-이 Windows 10 serial fixture는 이후 새 Windows 11 인수를 시작하기 전에 제품 destroy 경로로 정리했다. 수동 debugger 연결은 관리자 터미널에서 사용자가 명시적으로 수행하는 계약만 유지한다.
+새 artifact는 다음 provenance를 필수로 가진다.
 
-## Windows 11 / KB5073455 실제 인수
+```text
+branch_instance_id
+materialization_id
+optional snapshot_uuid
+operation_id
+provenance_namespace
+```
 
-2026-08-04에 새 ISO와 새 state DB로 다시 수행했다.
+파일은 같은 filesystem의 unique partial에 기록한 뒤 hash, flush/sync와 atomic rename을 완료하고 index를 갱신한다. Checkout, snapshot delete와 branch destroy는 host artifact를 rewind/delete하지 않는다. Legacy unscoped artifact는 추정 migration하지 않고 read-only provenance로 남긴다.
 
-- ISO SHA-256 `9b71572820c828c7a8afea1cebf54f0a17ac5fa896d12ccb03b4e28322aba017`
-- detected `Windows11_64`, `10.0.22621.1`, Professional, en-US, image index 1
-- 실제 guest identity: Windows 11 Pro 22H2, build 22621, UBR 1, x64
-- base UUID `436c7324-cf13-4cc0-9313-eee12a9ec56a`
-- base medium UUID `c892ab69-3c12-4140-ae70-55065aa95ec4`
-- cold snapshot UUID `c93a25c2-3ddd-4977-96ac-57a6c289aaa9`
-- Guest Additions 7.2.6와 LocalSystem agent/elevation/update freeze/recovery suppression 검증 통과
-- branch UUID `e20f5142-db02-455f-a959-233d9293019e`
-- differencing medium UUID `319f825f-03f9-46e0-b39a-b861d1185037`
-- source MAC `080027A5CBC3`, clone MAC `080027AB0474`
-- clone parent/root medium과 stored snapshot UUID 일치, drift 0개
-- `status --state-db ...` 후행 global option과 단일 project 자동 선택 실제 통과
-- `status --explicit --project ...` 자동화 계약 실제 통과
+### 3.3 Migration과 compatibility
 
-KB5073455 검색은 MSCatalogLTS 2.1.0.2로 실제 Microsoft Update Catalog를 조회해 Windows 11 23H2 x64와 arm64 두 항목을 찾았다. 이 당시 selector에는 Windows 11 family case가 없어 적용 후보가 0개가 되는 결함이 있었다. 별도 `branch powershell` 진단으로 registry, CIM, DISM과 package evidence를 다시 읽은 결과 현재 guest는 `Microsoft Windows 11 Pro`, DisplayVersion `22H2`, build `22621.1`, x64이고 KB5027397/22631/23H2 package match가 0개임을 확인했다.
+- 기존 migration을 수정하지 않고 새 version으로 forward migrate한다.
+- v15 migration은 시작 전 SQLite backup과 `integrity_check`, transaction rollback, FK/CHECK/unique를 검증한다.
+- 과거 KDNET/network state table은 migration의 `DROP TABLE IF EXISTS`와 migration test에만 남는다.
+- 과거 `host_debugger_state`, `windbg_pid` column은 destructive migration을 피하기 위한 inert compatibility data다. 현재 판단·출력·mutation·snapshot/destroy gate에 사용하지 않는다.
+- 숨김 CLI alias는 기존 input을 parse할 수 있지만 canonical command로 안내하거나 안전한 structured error를 반환한다.
 
-선택기는 이후 범용 Windows identity profile 기반으로 교체했다. Windows 10, Windows 11, 연도별 Windows Server family와 client release, build/UBR, x64/arm64/x86을 정규화하며 각 catalog candidate별 거부 사유를 `kb_state.diagnostics.evaluations`에 보존한다. Windows 11 23H2/22631 x64 fixture는 KB5073455 x64 후보 하나를 선택하고, 현재 22H2/22621 fixture는 `release mismatch: guest is 22H2, candidate is 23h2`로 거부하는 contract test를 통과했다. MSU download/install은 수행하지 않았으며 KB 적용 완료로 표시하지 않는다. 23H2 base ISO 또는 별도로 설계한 23H2 enablement prerequisite가 필요하다.
+## 4. Provisioning, update와 guest control
 
-`branch identity [--branch <id>]`를 추가했다. Running branch는 LocalSystem agent의 `identity` operation을 live 조회하고 DB identity를 갱신한다. PoweredOff branch는 VM을 시작하지 않고 persisted branch/base identity를 `stored, not live`로 명시한다. 기본 출력은 Caption, release, build.UBR, edition, architecture, installation type과 consistency를 구분해 표시하며 `--json`은 원본 identity와 정규화 profile을 함께 반환한다.
+Base 생성은 ISO fingerprint/detection, VM resource, unattended Windows, Guest Additions, LocalSystem agent, elevation evidence, recovery prompt 억제, Automatic Updates freeze, guest BCD debug target, cold `frozen-base` snapshot과 ownership 저장을 단계별 checkpoint로 수행한다.
 
-release CLI로 보존 branch UUID `0021912f-bf3a-4568-b603-385fbf20d170`을 실제 조회했다. `source=live_agent`, `live=true`, VM state `Running`, Windows 11 Pro 22H2, build `22621.1`, Professional, x64, Client, consistency `CONSISTENT`가 반환됐다. registry `ProductName=Windows 10 Pro`는 Windows 11의 알려진 legacy 호환 값으로 별도 warning 처리했다. 이 검증은 VM 전원 상태를 바꾸지 않았다.
+Branch는 저장된 base snapshot UUID에서만 `MachineState + Link` linked clone을 만든다. 새 UUID/MAC/ownership과 differencing-medium ancestry를 검증한다. Incomplete base/branch는 저장된 recipe/resource를 사용하는 resume 경로로만 재개한다.
 
-## Branch snapshot tree 구현 상태
+모든 VM start 경로는 다음 memory admission을 사용한다.
 
-2026-08-05 작업 트리에는 base의 단일 `frozen-base` snapshot과 분리된 branch snapshot tree가 구현돼 있다. 첫 release는 `PoweredOff`, non-Saved cold snapshot만 지원하며, VirtualBox UUID/parent/current pointer를 물리적 진실로 사용하고 SQLite에는 ownership, logical name, captured lifecycle, materialization, dependency와 감사 이력을 저장한다.
+```text
+available_memory_mb >= vm.memory_mb + resolved_reserve_mb
+```
 
-구현된 범위:
+Reserve 우선순위는 invocation `--safe`, recipe `min_host_free_after_start_mb`, 기본 4096 MiB다. Branch start뿐 아니라 create/resume, debug/agent reboot, snapshot verify/test/restore drill에도 동일하게 적용한다.
 
-- schema v15 migration 전 SQLite backup/audit와 `integrity_check`, 명시적 transaction rollback, 실제 FK/constraint 검증
-- durable `branch_instance_id`, managed snapshot tree와 tombstone, append-only materialization/verification/observation/head
-- append-only operation event, transactional task checkpoint와 terminal receipt payload hash
-- snapshot/clone dependency, protection reason, test run과 backup manifest 관계
-- VirtualBox snapshot tree/current/modified/power/session, snapshot별 attachment와 full medium chain 조회
-- normalized topology/metadata/working fingerprint와 stable double-read guard
-- stored `snapshot list|tree|current|show`와 DB를 변경하지 않는 `--live` 비교
-- managed snapshot create, checkout, verify, reconcile, protected leaf delete
-- modified working state의 preserve snapshot 또는 fingerprint-bound explicit discard
-- checkout/clone 직후 `PENDING` materialization과 start/KB/debug/agent/file/collect 등 공통 gate
-- immutable snapshot 또는 visible `CLONE_ANCHOR`에서 linked/full branch clone
-- linked chain depth와 source pin, full clone source medium UUID/path 독립성 검증
-- clone target UART/NAT 격리, 새 VM/MAC/ownership과 `PENDING` 검증
-- snapshot-aware branch destroy의 read-only plan/hash, side-effect 직전 freshness 재검증과 durable instance/snapshot/materialization/artifact/clone edge/journal/receipt 보존
-- snapshot-derived ephemeral test, external result atomic commit, return-point restore/verify, disposable destroy와 quarantined-run recovery
-- 사용자 지정 경로 failure-domain backup의 full-clone export, manifest/hash 재검증과 isolated restore-drill 구현
+KB selector는 Windows 10, Windows 11과 연도별 Windows Server family, release, build/UBR, x64/arm64/x86을 정규화한다. Candidate별 package type, product, release, architecture, preview/dynamic/.NET 제외와 GUID 유효성을 평가한다. 정확히 하나가 아니면 후보 원문과 거부 사유를 durable diagnostics에 남기고 `NEEDS_USER_ACTION`으로 중단한다.
 
-## Branch snapshot tree 자동 검증
+Guest agent는 LocalSystem allowlist operation만 수행한다. 제한된 branch PowerShell은 AST를 검사해 power/service control, nested shell, dynamic invocation과 WinBranch/Guest Additions control resource 변경을 차단한다.
 
-snapshot 구현 반영 후 기록된 release gate는 다음과 같다.
+## 5. Debug 구현과 책임 경계
 
-- `cargo fmt --all -- --check`: 통과
-- `cargo test --workspace --all-targets`: 133 passed, 0 failed (debug/release 각각)
-- `cargo clippy --workspace --all-targets -- -D warnings`: 통과
-- state 계층에서 migration, case-insensitive name/tombstone, append-only materialization/head, journal idempotency/receipt hash, 실제 child process abort 후 durable event/lock, clone dependency release, backup hash binding, test-run terminal manifest와 destroy audit 검증
-- orchestrator에서 backend unavailable 반복 reconcile, stable double-read, 200-node 한도, clone/backup journal 경계와 비중복 recovery, secret canary 검증
-- CLI에서 snapshot tree/clone/test/backup 명령 계약, full topology human/JSON 출력과 global project/state-db 배치 검증
+Base sealing은 guest BCD의 serial target을 준비하지만 UART/pipe를 snapshot에 넣지 않는다. Branch별 `debug guest enable`이 다음 pipeline을 완성한다.
 
-실제 VirtualBox 7.2.6 인수 fixture:
+1. Materialization/ownership과 memory policy 검증
+2. Guest Additions/agent 준비
+3. agent의 allowlisted BCD `debug on`, COM1/115200 설정과 확인
+4. 정상 shutdown
+5. cold UART1 IRQ 4, I/O `0x3F8`, server named pipe 설정
+6. 재시작 후 BCD/UART 확인
+7. `guest_debug_enabled`와 pipe 저장
 
-- project `winbranch-integration-w11-23h2-kb-tests`
-- base VM `ca511e40-bec9-4a9f-b831-2ed506df383b`, frozen snapshot `62409411-93ea-42b9-ae29-59bad77f22bb`
-- canonical branch instance `branch-instance-bc4541dd-2939-47ab-ab39-724be00661d0`, VM `6241c8a6-986d-4421-8cd3-2b6b94591582`
-- `PreTest` 아래 `Branch-A`, `Branch-B` sibling과 `Branch-B-PostClone` child UUID/parent/current 검증
-- checkout 후 `PENDING` gate와 start-and-return `VERIFIED`, sibling별 file/registry marker 격리 검증
-- historical `Branch-A`의 linked/full clone, source 불변, linked dependency 차단/해제와 full media 독립성 검증
-- linked depth 8 허용/9 거부, managed leaf medium merge와 plan-bound branch destroy receipt 검증
-- ephemeral test 성공과 의도적 실패 모두 외부 결과 확정 후 return point 복귀 및 disposable target destroy
-- 최종 canonical branch는 cold `PreTest`, materialization `VERIFIED`; disposable VM과 active clone dependency는 0이며 검증용 full backup 두 개는 사용자 지정 backup root에 보존
+`debug guest disable`은 반대 순서로 BCD off와 UART disable을 검증한다. Saved state는 암묵적으로 폐기하지 않는다.
 
-현재 canonical DB는 v15 migration과 `integrity_check=ok`, FK 위반 0을 통과했다. 최종 live 감사에는 project-owned base/canonical VM과 보존된 full backup 두 개만 남고 disposable VM/path, 실행 VM, active operation·resource lock과 active clone dependency는 0이다.
+`debug connection`은 backend/process를 호출하지 않는 pure state read다. 저장 pipe가 없으면 branch ID로 예정 pipe를 결정하고 WinDbg/KD command를 항상 생성한다. Stored guest/UART 구성이 미완료면 `ready_to_connect=false`, exact enable next action과 preview warning을 반환한다. `true`도 외부 debugger 연결을 주장하지 않으며 verification은 `USER_VERIFIES_IN_KD_OR_WINDBG`다.
 
-## Branch snapshot tree 완료 상태
+Host process lifecycle 구현은 제거됐다.
 
-`SNAPSHOT_IMPLEMENTATION_PLAN.md`의 75개 항목을 모두 구현·검증했다. 실제 VirtualBox process-kill, 외부 mutation, 사용자 지정 경로 full backup/hash/restore drill, mutation별 disk/working-set 계측과 임시 리소스 회수를 포함한다. 단일 C: 환경에서는 `physical_volume_separation=false`를 기록해 장치 장애 격리를 주장하지 않는다.
+- debugger executable spawn 없음
+- process 열거, PID 저장과 liveness 추정 없음
+- `WAITING_FOR_TARGET` 같은 연결 상태 추정 없음
+- debugger `taskkill` 없음
+- stale host state 기반 snapshot/destroy blocker 없음
+
+Legacy `debug start|stop`, `debug host start|stop|status`는 operation이나 backend 초기화 없이 `HOST_DEBUGGER_EXTERNAL`과 canonical `debug connection` next action을 반환한다.
+
+## 6. Snapshot 구현 완료 범위
+
+Snapshot 완료 계획의 R1~R5 75개 항목은 모두 구현됐다.
+
+### R1 — durable state와 artifact
+
+- v15 backup/transaction/FK/constraint migration
+- durable branch instance와 managed tree/tombstone
+- append-only materialization/head/verification/observation
+- immutable artifact provenance와 branch ID 재사용 분리
+
+### R2 — recovery와 reconcile
+
+- create/checkout/verify/reconcile/delete/clone/backup recovery dispatcher
+- requested/observed/committed journal 경계
+- durable/live evidence 기반 commit, retry 또는 quarantine
+- managed match/drift/missing, recoverable, orphaned marker, foreign, external drift와 backend unknown 분류
+- 외부 snapshot 자동 adopt/delete/rename 금지
+
+### R3 — checkout와 materialization
+
+- checkout 직후 UART/NAT/agent transport 재격리
+- current UUID, modified bit, power/session과 full attachment chain 검증
+- start-and-return의 identity, KB, debug, Additions, agent와 정상 종료 증거
+- secret/token/private key의 snapshot bundle 저장 금지
+- `PENDING`/`DRIFTED`에서 guest-dependent mutation 공통 차단
+
+### R4 — clone, delete와 destroy
+
+- immutable snapshot 또는 visible clone anchor 기반 linked/full clone
+- source pin, linked dependency와 chain depth 8 제한
+- full clone source medium UUID/path 독립성
+- managed non-current leaf delete와 medium merge
+- fingerprint-bound destroy plan, freshness 재검증과 audit 보존
+
+### R5 — test, backup과 release
+
+- snapshot-derived disposable test와 외부 result atomic commit
+- return-point restore/verify와 quarantined recovery
+- 사용자 지정 absolute path의 cold full backup
+- 독립 re-hash와 isolated restore drill
+- source/destination volume과 `physical_volume_separation` 분리
+- hash+restore evidence가 있는 backup만 `BACKUP_REQUIRED` protection에 연결
+
+## 7. 안전 불변식
+
+1. Snapshot mutation은 cold PoweredOff/non-Saved에서만 수행한다.
+2. Working state는 preserve 또는 fingerprint-bound discard 승인 없이 폐기하지 않는다.
+3. Checkout/clone 직후 materialization은 `PENDING`이며 검증 전 guest-dependent 작업을 차단한다.
+4. Stable double-read와 plan freshness를 통과하지 않은 live topology는 mutation하지 않는다.
+5. 외부/foreign resource는 자동 소유·rename·delete하지 않는다.
+6. Linked clone dependency가 있으면 source snapshot을 삭제하지 않는다.
+7. Destructive exception은 dry-run plan과 fresh confirmation을 사용한다.
+8. VM/media 삭제가 성공하기 전 durable ownership/audit를 제거하지 않는다.
+9. Host artifact와 receipt는 guest snapshot과 함께 되감거나 암묵적으로 삭제하지 않는다.
+10. 사용자 backup path와 실제 physical volume 분리를 별도 표시해 보장 범위를 과장하지 않는다.
+11. Host debugger process state는 제품 진실이나 mutation gate로 사용하지 않는다.
+
+## 8. 출력과 UX 구현
+
+- Project/branch cursor를 사용하는 convenience mode와 cursor fallback을 금지하는 `--explicit`
+- 모든 성공 object의 target selection source와 read semantics
+- concise human, `--verbose`, complete `--json` 분리
+- progress stderr JSONL과 final stdout 분리
+- locale message와 stable English machine code/field 분리
+- stable exit category와 structured error envelope
+- 위험 작업의 plan hash, receipt와 exact next action
+- `doctor`, project discovery, operation control, branch abandon, artifact/history 조회
+- 목적별 snapshot list/tree/current/show renderer
+
+공개 도움말과 Markdown 명령 예제는 parser/golden release test에서 함께 검증한다.
+
+## 9. 의도적 비범위
+
+- GUI/TUI
+- online snapshot과 Saved-state snapshot/restore
+- foreign snapshot adopt
+- recursive/range snapshot delete
+- source VM에서의 in-place automated test
+- linked clone의 암묵적 full-clone 전환
+- snapshot checkout에 따른 host artifact rewind
+- KDNET, UDP relay와 host-only kernel-debug network
+- Host debugger process 실행·감시·종료
+- VDI/XML 직접 편집과 VirtualBox registry 조작
+
+이 항목들은 현재 구현 결함이나 미완료 체크리스트가 아니다. 새 기능 승인이 있기 전에는 기존 ownership, operation, plan과 materialization gate를 완화해 구현하지 않는다.
