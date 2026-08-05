@@ -2010,6 +2010,66 @@ impl StateStore {
         Ok(())
     }
 
+    pub fn protect_snapshot_for_user(
+        &self,
+        snapshot_uuid: &str,
+        backup_id: Option<&str>,
+    ) -> Result<(), StateError> {
+        let snapshot_uuid = normalize_uuid(snapshot_uuid)?;
+        let transaction = self.connection.unchecked_transaction()?;
+        let now = Utc::now().to_rfc3339();
+        transaction.execute(
+            "INSERT OR IGNORE INTO snapshot_protection_reasons(snapshot_uuid,reason,reference_id,created_at) VALUES(?1,'USER','',?2)",
+            params![snapshot_uuid, now],
+        )?;
+        if let Some(backup_id) = backup_id {
+            transaction.execute(
+                "INSERT OR IGNORE INTO snapshot_protection_reasons(snapshot_uuid,reason,reference_id,created_at) VALUES(?1,'BACKUP_REQUIRED',?2,?3)",
+                params![snapshot_uuid, backup_id, now],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn remove_user_snapshot_protection(
+        &self,
+        snapshot_uuid: &str,
+        expected_blockers: &SnapshotDeleteBlockers,
+    ) -> Result<bool, StateError> {
+        let snapshot_uuid = normalize_uuid(snapshot_uuid)?;
+        let transaction = self.connection.unchecked_transaction()?;
+        let protection_reasons = {
+            let mut protections = transaction.prepare(
+                "SELECT reason || CASE WHEN reference_id='' THEN '' ELSE ':' || reference_id END FROM snapshot_protection_reasons WHERE snapshot_uuid=?1 ORDER BY reason,reference_id",
+            )?;
+            protections
+                .query_map([&snapshot_uuid], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?
+        };
+        let active_linked_clone_edges = {
+            let mut edges = transaction.prepare(
+                "SELECT clone_edge_id FROM branch_clone_edges WHERE source_snapshot_uuid=?1 AND clone_mode='LINKED' AND dependency_state='ACTIVE' ORDER BY clone_edge_id",
+            )?;
+            edges
+                .query_map([&snapshot_uuid], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?
+        };
+        let current_blockers = SnapshotDeleteBlockers {
+            protection_reasons,
+            active_linked_clone_edges,
+        };
+        if &current_blockers != expected_blockers {
+            return Ok(false);
+        }
+        let removed = transaction.execute(
+            "DELETE FROM snapshot_protection_reasons WHERE snapshot_uuid=?1 AND reason='USER' AND reference_id=''",
+            [&snapshot_uuid],
+        )?;
+        transaction.commit()?;
+        Ok(removed == 1)
+    }
+
     pub fn materialize_verified_branch_lifecycle(
         &self,
         branch_instance_id: &str,
@@ -2894,6 +2954,72 @@ mod tests {
             })
             .unwrap_err();
         assert!(duplicate.to_string().contains("UNIQUE"));
+    }
+
+    #[test]
+    fn user_unprotect_removes_only_the_unscoped_user_reason() {
+        let (store, instance, operation) = fixture();
+        let snapshot_id = "11111111-1111-1111-1111-111111111111";
+        store
+            .insert_managed_snapshot(NewManagedSnapshot {
+                snapshot_uuid: snapshot_id,
+                branch_instance_id: &instance,
+                vm_uuid: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                parent_snapshot_uuid: None,
+                name: "Protected",
+                vbox_name_at_create: "Protected",
+                user_description: None,
+                role: SnapshotRole::Normal,
+                state_bundle: &serde_json::json!({}),
+                attachment_chains: &serde_json::json!([]),
+                created_operation_id: &operation,
+            })
+            .unwrap();
+
+        store
+            .protect_snapshot_for_user(snapshot_id, Some("backup-1"))
+            .unwrap();
+        store
+            .protect_snapshot(snapshot_id, "ROLE", Some("policy-baseline"))
+            .unwrap();
+        store
+            .protect_snapshot(snapshot_id, "USER", Some("legacy-scoped-user"))
+            .unwrap();
+        assert_eq!(
+            store
+                .snapshot_delete_blockers(snapshot_id)
+                .unwrap()
+                .protection_reasons,
+            vec![
+                "BACKUP_REQUIRED:backup-1",
+                "ROLE:policy-baseline",
+                "USER",
+                "USER:legacy-scoped-user",
+            ]
+        );
+
+        let expected = store.snapshot_delete_blockers(snapshot_id).unwrap();
+        assert!(
+            store
+                .remove_user_snapshot_protection(snapshot_id, &expected)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .remove_user_snapshot_protection(snapshot_id, &expected)
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .snapshot_delete_blockers(snapshot_id)
+                .unwrap()
+                .protection_reasons,
+            vec![
+                "BACKUP_REQUIRED:backup-1",
+                "ROLE:policy-baseline",
+                "USER:legacy-scoped-user",
+            ]
+        );
     }
 
     #[test]

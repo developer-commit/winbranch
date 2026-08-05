@@ -35,8 +35,9 @@ use winbranch_hypervisor::{
     UnattendedInstallRequest, discover_isos,
 };
 use winbranch_state::{
-    BranchDestroyAudit, IsoFingerprint, IsoResource, NewNativeBase, NewNativeBranch,
-    NewOperationReceipt, OperationReceiptRecord, StateStore,
+    BranchDestroyAudit, IsoFingerprint, IsoResource, MaterializationOrigin, MaterializationRecord,
+    NewNativeBase, NewNativeBranch, NewOperationReceipt, OperationReceiptRecord, StateStore,
+    VerificationState,
 };
 
 const GUEST_CREDENTIAL_KIND: &str = "guest-admin";
@@ -971,10 +972,30 @@ impl NativeOrchestrator {
             {
                 drift.push("registered VM name differs from stored branch name");
             }
+            let materialization = self
+                .store
+                .active_branch_instance(project, &branch.branch_id)?
+                .map(|instance| {
+                    self.store
+                        .current_materialization(&instance.branch_instance_id)
+                })
+                .transpose()?
+                .flatten()
+                .map(|record| {
+                    let assurance = materialization_assurance(&record);
+                    let next_actions =
+                        materialization_next_actions(project, &branch.branch_id, &record);
+                    json!({
+                        "record": record,
+                        "assurance": assurance,
+                        "next_actions": next_actions,
+                    })
+                });
             branch_status.push(json!({
                 "record": branch,
                 "lifecycle": lifecycle,
                 "capabilities": capabilities,
+                "materialization": materialization,
                 "memory_policy": memory_policy,
                 "live": live,
                 "drift": drift,
@@ -7199,6 +7220,87 @@ fn branch_destroy_preserved_rows(audit: &BranchDestroyAudit) -> BranchDestroyPre
     }
 }
 
+fn materialization_assurance(materialization: &MaterializationRecord) -> &'static str {
+    match materialization.verification_state {
+        VerificationState::Pending => "UNVERIFIED",
+        VerificationState::Drifted => "DRIFTED",
+        VerificationState::Verified => materialization
+            .latest_verification_evidence
+            .as_ref()
+            .and_then(verified_assurance_from_evidence)
+            .unwrap_or(
+                if materialization.origin == MaterializationOrigin::Capture {
+                    "CAPTURED_CURRENT_STATE"
+                } else {
+                    "VERIFIED_UNSPECIFIED"
+                },
+            ),
+    }
+}
+
+fn verified_assurance_from_evidence(evidence: &Value) -> Option<&'static str> {
+    match evidence.get("assurance").and_then(Value::as_str) {
+        Some("GUEST_START_AND_RETURN") => return Some("GUEST_START_AND_RETURN"),
+        Some("COLD_STRUCTURAL") => return Some("COLD_STRUCTURAL"),
+        _ => {}
+    }
+    match evidence
+        .get("guest")
+        .and_then(|guest| guest.get("mode"))
+        .and_then(Value::as_str)
+    {
+        Some("start-and-return") => return Some("GUEST_START_AND_RETURN"),
+        Some("cold-structural") | Some("not-requested") => return Some("COLD_STRUCTURAL"),
+        Some(_) => return Some("VERIFIED_OTHER"),
+        None => {}
+    }
+    let identity = evidence.get("identity_verification");
+    if identity
+        .and_then(|value| value.get("matched"))
+        .and_then(Value::as_bool)
+        == Some(true)
+        || evidence
+            .get("expected_state_verification")
+            .and_then(|value| value.get("matched"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        return Some("GUEST_START_AND_RETURN");
+    }
+    if identity
+        .and_then(|value| value.get("mode"))
+        .and_then(Value::as_str)
+        == Some("not-requested")
+    {
+        return Some("COLD_STRUCTURAL");
+    }
+    None
+}
+
+fn materialization_next_actions(
+    project: &str,
+    branch_id: &str,
+    materialization: &MaterializationRecord,
+) -> Vec<String> {
+    match materialization.verification_state {
+        VerificationState::Pending => {
+            let guest_verify = if materialization.origin == MaterializationOrigin::Clone {
+                " --start-and-return"
+            } else {
+                ""
+            };
+            vec![format!(
+                "winbranch snapshot verify --branch {branch_id}{guest_verify} --project {project}"
+            )]
+        }
+        VerificationState::Drifted => vec![
+            format!("winbranch snapshot current --branch {branch_id} --project {project} --live"),
+            format!("winbranch snapshot reconcile --branch {branch_id} --project {project}"),
+        ],
+        VerificationState::Verified => Vec::new(),
+    }
+}
+
 fn directory_size(directory: &Path) -> Result<u64> {
     let mut size = 0_u64;
     for entry in fs::read_dir(directory)? {
@@ -9543,6 +9645,79 @@ fn base64_standard(input: &[u8]) -> String {
 mod tests {
     use super::*;
     use winbranch_state::NewOperation;
+
+    fn test_materialization(
+        origin: MaterializationOrigin,
+        verification_state: VerificationState,
+        evidence: Option<Value>,
+    ) -> MaterializationRecord {
+        MaterializationRecord {
+            materialization_id: "materialization-1".to_owned(),
+            branch_instance_id: "instance-1".to_owned(),
+            snapshot_uuid: Some("snapshot-1".to_owned()),
+            source_snapshot_uuid: None,
+            origin,
+            initial_verification_state: verification_state,
+            verification_state,
+            captured_lifecycle: Some("READY".to_owned()),
+            restored_by_operation_id: Some("operation-1".to_owned()),
+            working_fingerprint: "working-1".to_owned(),
+            created_at: Utc::now(),
+            latest_verification_evidence: evidence,
+        }
+    }
+
+    #[test]
+    fn status_materialization_assurance_and_actions_are_explicit() {
+        let pending = test_materialization(
+            MaterializationOrigin::Clone,
+            VerificationState::Pending,
+            None,
+        );
+        assert_eq!(materialization_assurance(&pending), "UNVERIFIED");
+        assert_eq!(
+            materialization_next_actions("lab", "branch", &pending),
+            vec!["winbranch snapshot verify --branch branch --start-and-return --project lab"]
+        );
+
+        let structural = test_materialization(
+            MaterializationOrigin::Checkout,
+            VerificationState::Verified,
+            Some(json!({"guest":{"mode":"cold-structural"}})),
+        );
+        assert_eq!(materialization_assurance(&structural), "COLD_STRUCTURAL");
+        assert!(materialization_next_actions("lab", "branch", &structural).is_empty());
+
+        let legacy_delete = test_materialization(
+            MaterializationOrigin::Checkout,
+            VerificationState::Verified,
+            Some(json!({
+                "kind":"MANAGED_NON_CURRENT_LEAF_DELETE",
+                "identity_verification":{"mode":"not-requested"},
+                "expected_state_verification":{"mode":"not-requested"}
+            })),
+        );
+        assert_eq!(materialization_assurance(&legacy_delete), "COLD_STRUCTURAL");
+
+        let guest = test_materialization(
+            MaterializationOrigin::Clone,
+            VerificationState::Verified,
+            Some(json!({"guest":{"mode":"start-and-return"}})),
+        );
+        assert_eq!(materialization_assurance(&guest), "GUEST_START_AND_RETURN");
+        let legacy_guest_delete = test_materialization(
+            MaterializationOrigin::Checkout,
+            VerificationState::Verified,
+            Some(json!({
+                "kind":"MANAGED_NON_CURRENT_LEAF_DELETE",
+                "identity_verification":{"matched":true}
+            })),
+        );
+        assert_eq!(
+            materialization_assurance(&legacy_guest_delete),
+            "GUEST_START_AND_RETURN"
+        );
+    }
 
     #[test]
     fn backup_drill_start_retry_is_limited_to_pre_power_on_session_failures() {

@@ -4,6 +4,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     env,
     path::{Path, PathBuf},
     process::Command as ProcessCommand,
@@ -345,99 +346,160 @@ impl From<BranchCloneModeArg> for BranchCloneMode {
 enum SnapshotCommand {
     /// List managed snapshots from SQLite, optionally comparing VirtualBox live state.
     List {
+        /// Target branch; defaults to the current project cursor when unambiguous.
         #[arg(long)]
         branch: Option<String>,
+        /// Probe VirtualBox twice and include live drift evidence; does not persist reconciliation.
         #[arg(long)]
         live: bool,
     },
     /// Render the managed snapshot tree and the separate working-state node.
     Tree {
+        /// Target branch; defaults to the current project cursor when unambiguous.
         #[arg(long)]
         branch: Option<String>,
+        /// Probe VirtualBox twice and include live drift evidence; does not persist reconciliation.
         #[arg(long)]
         live: bool,
     },
     /// Show the current materialization and working-state node.
     Current {
+        /// Target branch; defaults to the current project cursor when unambiguous.
         #[arg(long)]
         branch: Option<String>,
+        /// Probe VirtualBox twice and include live drift evidence; does not persist reconciliation.
         #[arg(long)]
         live: bool,
     },
     /// Show one managed snapshot resolved by exact name, UUID, or unique UUID prefix.
     Show {
+        /// Exact snapshot name, UUID, or unique UUID prefix.
         reference: String,
+        /// Target branch; defaults to the current project cursor when unambiguous.
         #[arg(long)]
         branch: Option<String>,
+        /// Probe VirtualBox twice and include live context; does not persist reconciliation.
         #[arg(long)]
         live: bool,
     },
     /// Create a PoweredOff/non-Saved managed snapshot.
     Create {
+        /// New branch-local snapshot name; names remain reserved after deletion.
         name: String,
+        /// Target branch; defaults to the current project cursor when unambiguous.
         #[arg(long)]
         branch: Option<String>,
+        /// User-facing description stored with the managed snapshot.
         #[arg(long)]
         description: Option<String>,
+        /// Stop a running owned VM before taking the required cold snapshot.
         #[arg(long)]
         stop: bool,
     },
     /// Restore a managed snapshot; modified working state requires preserve or explicit discard.
     Checkout {
+        /// Exact snapshot name, UUID, or unique UUID prefix to restore.
         reference: String,
+        /// Target branch; defaults to the current project cursor when unambiguous.
         #[arg(long)]
         branch: Option<String>,
+        /// Stop a running owned VM before execution; unavailable with --dry-run.
         #[arg(long)]
         stop: bool,
-        #[arg(long)]
+        /// Capture modified working state under this snapshot name before restoring.
+        #[arg(long, value_name = "NAME", conflicts_with = "discard_working_state")]
         preserve_current_as: Option<String>,
+        /// Explicitly allow modified working state to be discarded with a matching plan hash.
         #[arg(long)]
         discard_working_state: bool,
-        #[arg(long)]
+        /// Print a fingerprint-bound checkout plan without stopping or restoring the VM.
+        #[arg(long, conflicts_with_all = ["stop", "confirm_plan"])]
+        dry_run: bool,
+        /// Fingerprint-bound hash returned by --dry-run or a precondition error.
+        #[arg(long, value_name = "HASH", conflicts_with = "dry_run")]
         confirm_plan: Option<String>,
     },
     /// Verify the current pending materialization and restore its captured stable lifecycle.
     Verify {
+        /// Target branch; defaults to the current project cursor when unambiguous.
         #[arg(long)]
         branch: Option<String>,
+        /// Boot, verify guest identity/policy/transports, then restore the captured stable power state.
         #[arg(long)]
         start_and_return: bool,
     },
     /// Compare stored and live state, persisting only an append-only observation and safe drift state.
     Reconcile {
+        /// Target branch; defaults to the current project cursor when unambiguous.
         #[arg(long)]
         branch: Option<String>,
     },
     /// Plan or execute deletion of one managed non-current leaf.
     Delete {
+        /// Exact snapshot name, UUID, or unique UUID prefix to delete.
         reference: String,
+        /// Target branch; defaults to the current project cursor when unambiguous.
         #[arg(long)]
         branch: Option<String>,
-        #[arg(long)]
+        /// Print blockers and a fingerprint-bound plan without deleting anything.
+        #[arg(long, conflicts_with = "confirm_plan")]
         dry_run: bool,
-        #[arg(long)]
+        /// Fresh plan hash required to delete an available non-current leaf.
+        #[arg(long, value_name = "HASH", conflicts_with = "dry_run")]
         confirm_plan: Option<String>,
     },
     /// Add user and optional backup-required protection reasons.
     Protect {
+        /// Exact snapshot name, UUID, or unique UUID prefix to protect.
         reference: String,
+        /// Target branch; defaults to the current project cursor when unambiguous.
         #[arg(long)]
         branch: Option<String>,
-        #[arg(long)]
+        /// Also bind a verified, restore-drilled backup as BACKUP_REQUIRED protection.
+        #[arg(long, value_name = "BACKUP_ID")]
         require_backup: Option<String>,
+    },
+    /// Show protection reasons and active linked-clone dependencies for one snapshot.
+    Protections {
+        /// Exact snapshot name, UUID, or unique UUID prefix to inspect.
+        reference: String,
+        /// Target branch; defaults to the current project cursor when unambiguous.
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// Remove only the unscoped USER protection after a fingerprint-bound confirmation.
+    Unprotect {
+        /// Exact snapshot name, UUID, or unique UUID prefix whose USER reason may be removed.
+        reference: String,
+        /// Target branch; defaults to the current project cursor when unambiguous.
+        #[arg(long)]
+        branch: Option<String>,
+        /// Print the exact protection-removal plan without changing SQLite state.
+        #[arg(long, conflicts_with = "confirm_plan")]
+        dry_run: bool,
+        /// Fresh plan hash authorizing removal of only the unscoped USER reason.
+        #[arg(long, value_name = "HASH", conflicts_with = "dry_run")]
+        confirm_plan: Option<String>,
     },
     /// Run a profile on a snapshot-derived ephemeral branch, commit results, revert, and destroy it.
     Test {
+        /// Exact snapshot name, UUID, or unique UUID prefix used as the disposable test source.
         reference: String,
+        /// Source branch; defaults to the current project cursor when unambiguous.
         #[arg(long)]
         branch: Option<String>,
+        /// PowerShell test profile copied to and executed in the ephemeral branch.
         #[arg(long)]
         profile: PathBuf,
+        /// Existing or creatable host directory for immutable test results.
         #[arg(long)]
         results: PathBuf,
     },
     /// Terminalize a quarantined test run after its ephemeral instance is verifiably destroyed.
-    TestRecover { test_run_id: String },
+    TestRecover {
+        /// Quarantined snapshot test-run identifier to inspect and terminalize.
+        test_run_id: String,
+    },
     /// Create or verify a user-selected-path snapshot backup.
     Backup {
         #[command(subcommand)]
@@ -449,15 +511,20 @@ enum SnapshotCommand {
 enum SnapshotBackupCommand {
     /// Export an immutable snapshot as a full copy under a user-selected storage root.
     Create {
+        /// Exact snapshot name, UUID, or unique UUID prefix to copy.
         reference: String,
+        /// Source branch; defaults to the current project cursor when unambiguous.
         #[arg(long)]
         branch: Option<String>,
+        /// User-selected existing or creatable absolute backup root.
         #[arg(long)]
         destination: PathBuf,
     },
     /// Re-hash a backup and optionally boot its isolated restore copy.
     Verify {
+        /// Backup identifier returned by snapshot backup create.
         backup_id: String,
+        /// Boot an isolated disposable full-copy target, verify it, stop it, and remove it.
         #[arg(long)]
         restore_drill: bool,
     },
@@ -897,11 +964,18 @@ fn run() -> Result<()> {
                 confirm_plan.as_deref(),
             ),
             Command::Snapshot { command } => match command {
-                SnapshotCommand::List { branch, live }
-                | SnapshotCommand::Tree { branch, live }
-                | SnapshotCommand::Current { branch, live } => {
-                    print(&orchestrator.snapshot_view(project, branch.as_deref(), live)?)
-                }
+                SnapshotCommand::List { branch, live } => print_snapshot_view(
+                    &orchestrator.snapshot_view(project, branch.as_deref(), live)?,
+                    SnapshotViewKind::List,
+                ),
+                SnapshotCommand::Tree { branch, live } => print_snapshot_view(
+                    &orchestrator.snapshot_view(project, branch.as_deref(), live)?,
+                    SnapshotViewKind::Tree,
+                ),
+                SnapshotCommand::Current { branch, live } => print_snapshot_view(
+                    &orchestrator.snapshot_view(project, branch.as_deref(), live)?,
+                    SnapshotViewKind::Current,
+                ),
                 SnapshotCommand::Show {
                     reference,
                     branch,
@@ -911,7 +985,14 @@ fn run() -> Result<()> {
                     let snapshot = orchestrator
                         .store()
                         .resolve_snapshot_ref(&view.branch_instance_id, &reference)?;
-                    print(&json!({"snapshot":snapshot,"context":view}))
+                    let blockers = orchestrator
+                        .store()
+                        .snapshot_delete_blockers(&snapshot.snapshot_uuid)?;
+                    print_snapshot_show(&json!({
+                        "snapshot": snapshot,
+                        "blockers": blockers,
+                        "context": view,
+                    }))
                 }
                 SnapshotCommand::Create {
                     name,
@@ -935,19 +1016,30 @@ fn run() -> Result<()> {
                     stop,
                     preserve_current_as,
                     discard_working_state,
+                    dry_run,
                     confirm_plan,
                 } => {
-                    if stop {
-                        orchestrator.stop_branch(project, branch.as_deref(), false)?;
+                    if dry_run {
+                        print(&orchestrator.snapshot_checkout_plan(
+                            project,
+                            branch.as_deref(),
+                            &reference,
+                            preserve_current_as.as_deref(),
+                            discard_working_state,
+                        )?)
+                    } else {
+                        if stop {
+                            orchestrator.stop_branch(project, branch.as_deref(), false)?;
+                        }
+                        print(&orchestrator.snapshot_checkout(
+                            project,
+                            branch.as_deref(),
+                            &reference,
+                            preserve_current_as.as_deref(),
+                            discard_working_state,
+                            confirm_plan.as_deref(),
+                        )?)
                     }
-                    print(&orchestrator.snapshot_checkout(
-                        project,
-                        branch.as_deref(),
-                        &reference,
-                        preserve_current_as.as_deref(),
-                        discard_working_state,
-                        confirm_plan.as_deref(),
-                    )?)
                 }
                 SnapshotCommand::Verify {
                     branch,
@@ -1001,6 +1093,35 @@ fn run() -> Result<()> {
                     &reference,
                     require_backup.as_deref(),
                 )?),
+                SnapshotCommand::Protections { reference, branch } => print(
+                    &orchestrator.snapshot_protections(project, branch.as_deref(), &reference)?,
+                ),
+                SnapshotCommand::Unprotect {
+                    reference,
+                    branch,
+                    dry_run,
+                    confirm_plan,
+                } => {
+                    if dry_run {
+                        print(&orchestrator.snapshot_unprotect_plan(
+                            project,
+                            branch.as_deref(),
+                            &reference,
+                        )?)
+                    } else {
+                        let confirm_plan = confirm_plan.as_deref().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "snapshot unprotect requires --dry-run or --confirm-plan HASH"
+                            )
+                        })?;
+                        print(&orchestrator.snapshot_unprotect(
+                            project,
+                            branch.as_deref(),
+                            &reference,
+                            confirm_plan,
+                        )?)
+                    }
+                }
                 SnapshotCommand::Test {
                     reference,
                     branch,
@@ -1547,7 +1668,10 @@ fn tracked_operation_spec(
             | SnapshotCommand::Tree { .. }
             | SnapshotCommand::Current { .. }
             | SnapshotCommand::Show { .. }
-            | SnapshotCommand::Delete { dry_run: true, .. } => return Ok(None),
+            | SnapshotCommand::Checkout { dry_run: true, .. }
+            | SnapshotCommand::Delete { dry_run: true, .. }
+            | SnapshotCommand::Protections { .. }
+            | SnapshotCommand::Unprotect { dry_run: true, .. } => return Ok(None),
             SnapshotCommand::Create {
                 name,
                 branch,
@@ -1567,6 +1691,7 @@ fn tracked_operation_spec(
                 stop,
                 preserve_current_as,
                 discard_working_state,
+                dry_run: false,
                 confirm_plan,
             } => tracked_branch_operation_spec(
                 store,
@@ -1579,6 +1704,7 @@ fn tracked_operation_spec(
                     "stop":stop,
                     "preserve_current_as":preserve_current_as,
                     "discard_working_state":discard_working_state,
+                    "dry_run":false,
                     "confirm_plan":confirm_plan,
                 }),
                 true,
@@ -1625,6 +1751,19 @@ fn tracked_operation_spec(
                 branch.as_deref(),
                 "snapshot.protect",
                 json!({"branch":branch,"reference":reference,"require_backup":require_backup}),
+                false,
+            )?,
+            SnapshotCommand::Unprotect {
+                reference,
+                branch,
+                dry_run: false,
+                confirm_plan,
+            } => tracked_branch_operation_spec(
+                store,
+                project,
+                branch.as_deref(),
+                "snapshot.unprotect",
+                json!({"branch":branch,"reference":reference,"confirm_plan":confirm_plan}),
                 false,
             )?,
             SnapshotCommand::Test {
@@ -2485,7 +2624,6 @@ fn command_uses_virtualbox(command: &Command) -> bool {
                 | SnapshotCommand::Verify { .. }
                 | SnapshotCommand::Reconcile { .. }
                 | SnapshotCommand::Delete { .. }
-                | SnapshotCommand::Protect { .. }
                 | SnapshotCommand::Test { .. }
                 | SnapshotCommand::Backup { .. },
         }
@@ -2527,6 +2665,9 @@ fn command_uses_virtualbox(command: &Command) -> bool {
                 | SnapshotCommand::Tree { live: false, .. }
                 | SnapshotCommand::Current { live: false, .. }
                 | SnapshotCommand::Show { live: false, .. }
+                | SnapshotCommand::Protect { .. }
+                | SnapshotCommand::Protections { .. }
+                | SnapshotCommand::Unprotect { .. }
                 | SnapshotCommand::TestRecover { .. },
         }
         | Command::Use { .. }
@@ -2706,6 +2847,862 @@ fn print<T: Serialize>(value: &T) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+enum SnapshotViewKind {
+    List,
+    Tree,
+    Current,
+}
+
+fn print_snapshot_view<T: Serialize>(value: &T, kind: SnapshotViewKind) -> Result<()> {
+    let value = serde_json::to_value(value)?;
+    if JSON_OUTPUT.load(Ordering::Relaxed) {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!("{}", snapshot_view_summary(&value, kind)?);
+    }
+    Ok(())
+}
+
+fn print_snapshot_show(value: &Value) -> Result<()> {
+    if JSON_OUTPUT.load(Ordering::Relaxed) {
+        println!("{}", serde_json::to_string_pretty(value)?);
+    } else {
+        println!("{}", snapshot_show_summary(value)?);
+    }
+    Ok(())
+}
+
+fn snapshot_view_summary(value: &Value, kind: SnapshotViewKind) -> Result<String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("snapshot view is not an object"))?;
+    let snapshots = object
+        .get("stored_snapshots")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("snapshot view omitted stored_snapshots"))?;
+    let active_snapshots = snapshots
+        .iter()
+        .filter(|snapshot| string_at(snapshot.get("availability"), "AVAILABLE") != "DELETED")
+        .cloned()
+        .collect::<Vec<_>>();
+    let deleted_tombstones = snapshots.len().saturating_sub(active_snapshots.len());
+    let project = string_at(object.get("project"), "-");
+    let branch = string_at(object.get("branch_id"), "-");
+    let source = string_at(object.get("source"), "unknown");
+    let classification = string_at(object.get("classification"), "UNKNOWN");
+    let working = object.get("working_node").and_then(Value::as_object);
+    let current = working
+        .and_then(|value| value.get("current_snapshot_uuid"))
+        .and_then(Value::as_str);
+    let mut lines = vec![format!(
+        "Snapshot {}  project={}  branch={}  source={}  classification={}",
+        match kind {
+            SnapshotViewKind::List => "list",
+            SnapshotViewKind::Tree => "tree",
+            SnapshotViewKind::Current => "current",
+        },
+        project,
+        branch,
+        source,
+        classification,
+    )];
+
+    match kind {
+        SnapshotViewKind::List => {
+            lines.push(format!("Available snapshots: {}", active_snapshots.len()));
+            if active_snapshots.is_empty() {
+                lines.push("  (none)".to_owned());
+            }
+            for snapshot in &active_snapshots {
+                let uuid = string_at(snapshot.get("snapshot_uuid"), "?");
+                let marker = if Some(uuid) == current { "*" } else { " " };
+                lines.push(format!(
+                    "{marker} {:12}  {:<24} role={:<17} state={}",
+                    short_id(uuid),
+                    string_at(snapshot.get("name"), "?"),
+                    string_at(snapshot.get("role"), "?"),
+                    string_at(snapshot.get("availability"), "?"),
+                ));
+            }
+            lines.push("* current snapshot".to_owned());
+            if deleted_tombstones > 0 {
+                lines.push(format!(
+                    "Deleted tombstones: {deleted_tombstones} (audit-only; inspect with --json or snapshot show)"
+                ));
+            }
+        }
+        SnapshotViewKind::Tree => {
+            lines.push("Topology:".to_owned());
+            render_snapshot_tree(&active_snapshots, current, &mut lines);
+            lines.push(format!(
+                "Working: current={} modified={} power={} fingerprint={}",
+                current.map(short_id).unwrap_or("-"),
+                working
+                    .and_then(|value| value.get("modified"))
+                    .and_then(Value::as_bool)
+                    .map_or("unknown", |value| if value { "true" } else { "false" }),
+                working
+                    .and_then(|value| value.get("power_state"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+                working
+                    .and_then(|value| value.get("working_fingerprint"))
+                    .and_then(Value::as_str)
+                    .map(short_id)
+                    .unwrap_or("-"),
+            ));
+            if deleted_tombstones > 0 {
+                lines.push(format!(
+                    "Audit-only deleted tombstones: {deleted_tombstones}"
+                ));
+            }
+        }
+        SnapshotViewKind::Current => {
+            let current_snapshot = current.and_then(|uuid| {
+                active_snapshots.iter().find(|snapshot| {
+                    snapshot.get("snapshot_uuid").and_then(Value::as_str) == Some(uuid)
+                })
+            });
+            lines.push(format!(
+                "Current snapshot: {}  name={}  working-modified={}  power={}",
+                current.map(short_id).unwrap_or("-"),
+                current_snapshot
+                    .map(|snapshot| string_at(snapshot.get("name"), "?"))
+                    .unwrap_or("-"),
+                working
+                    .and_then(|value| value.get("modified"))
+                    .and_then(Value::as_bool)
+                    .map_or("unknown", |value| if value { "true" } else { "false" }),
+                working
+                    .and_then(|value| value.get("power_state"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+            ));
+            if let Some(materialization) = object
+                .get("current_materialization")
+                .and_then(Value::as_object)
+            {
+                let assurance = materialization_assurance_value(materialization);
+                lines.push(format!(
+                    "Materialization: {}  origin={}  state={}  assurance={}  age={}",
+                    short_id(string_at(materialization.get("materialization_id"), "?")),
+                    string_at(materialization.get("origin"), "?"),
+                    string_at(materialization.get("verification_state"), "?"),
+                    assurance,
+                    operation_age_summary(materialization.get("created_at")),
+                ));
+                for action in materialization_next_actions_value(project, branch, materialization) {
+                    lines.push(format!("Next: {action}"));
+                }
+            } else {
+                lines.push("Materialization: (none)".to_owned());
+            }
+        }
+    }
+    lines.push("Use --json for complete UUIDs, topology, evidence and receipts.".to_owned());
+    Ok(lines.join("\n"))
+}
+
+fn snapshot_show_summary(value: &Value) -> Result<String> {
+    let snapshot = value
+        .get("snapshot")
+        .and_then(Value::as_object)
+        .ok_or_else(|| anyhow::anyhow!("snapshot show response omitted snapshot"))?;
+    let context = value
+        .get("context")
+        .and_then(Value::as_object)
+        .ok_or_else(|| anyhow::anyhow!("snapshot show response omitted context"))?;
+    let blockers = value.get("blockers").and_then(Value::as_object);
+    let working = context.get("working_node").and_then(Value::as_object);
+    let current = working
+        .and_then(|value| value.get("current_snapshot_uuid"))
+        .and_then(Value::as_str);
+    let uuid = string_at(snapshot.get("snapshot_uuid"), "?");
+    let mut lines = vec![
+        format!(
+            "Snapshot  project={}  branch={}",
+            string_at(context.get("project"), "-"),
+            string_at(context.get("branch_id"), "-"),
+        ),
+        format!("Name: {}", string_at(snapshot.get("name"), "?")),
+        format!("UUID: {uuid}"),
+        format!(
+            "Parent: {}",
+            string_at(snapshot.get("parent_snapshot_uuid"), "root")
+        ),
+        format!(
+            "Role / availability: {} / {}",
+            string_at(snapshot.get("role"), "?"),
+            string_at(snapshot.get("availability"), "?"),
+        ),
+        format!(
+            "Current: {}",
+            if current == Some(uuid) { "yes" } else { "no" }
+        ),
+        format!(
+            "Created: {}  operation={}",
+            string_at(snapshot.get("created_at"), "?"),
+            string_at(snapshot.get("created_operation_id"), "?"),
+        ),
+    ];
+    let protections = blockers
+        .and_then(|value| value.get("protection_reasons"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let edges = blockers
+        .and_then(|value| value.get("active_linked_clone_edges"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    lines.push(format!(
+        "Delete blockers: protections={} linked-clones={}",
+        protections.len(),
+        edges.len()
+    ));
+    for blocker in protections.iter().filter_map(Value::as_str) {
+        lines.push(format!("  Protection: {blocker}"));
+    }
+    for edge in edges.iter().filter_map(Value::as_str) {
+        lines.push(format!("  Linked clone: {edge}"));
+    }
+    lines.push("Use --json for captured state, attachment chains and full context.".to_owned());
+    Ok(lines.join("\n"))
+}
+
+fn render_snapshot_tree(snapshots: &[Value], current: Option<&str>, lines: &mut Vec<String>) {
+    if snapshots.is_empty() {
+        lines.push("  (none)".to_owned());
+        return;
+    }
+    let known = snapshots
+        .iter()
+        .filter_map(|snapshot| {
+            snapshot
+                .get("snapshot_uuid")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect::<HashSet<_>>();
+    let mut roots = snapshots
+        .iter()
+        .filter(|snapshot| {
+            snapshot
+                .get("parent_snapshot_uuid")
+                .and_then(Value::as_str)
+                .is_none_or(|parent| !known.contains(parent))
+        })
+        .collect::<Vec<_>>();
+    roots.sort_by_key(|snapshot| string_at(snapshot.get("name"), "").to_owned());
+    let mut visited = HashSet::new();
+    let root_count = roots.len();
+    for (index, root) in roots.into_iter().enumerate() {
+        render_snapshot_tree_node(
+            root,
+            snapshots,
+            current,
+            "",
+            index + 1 == root_count,
+            &mut visited,
+            lines,
+        );
+    }
+    for snapshot in snapshots {
+        let uuid = string_at(snapshot.get("snapshot_uuid"), "?");
+        if !visited.contains(uuid) {
+            lines.push(format!(
+                "  ! {} ({}) [cycle/orphan]",
+                string_at(snapshot.get("name"), "?"),
+                short_id(uuid)
+            ));
+        }
+    }
+}
+
+fn render_snapshot_tree_node(
+    snapshot: &Value,
+    snapshots: &[Value],
+    current: Option<&str>,
+    prefix: &str,
+    last: bool,
+    visited: &mut HashSet<String>,
+    lines: &mut Vec<String>,
+) {
+    let uuid = string_at(snapshot.get("snapshot_uuid"), "?");
+    if !visited.insert(uuid.to_owned()) {
+        return;
+    }
+    let connector = if last { "\\--" } else { "|--" };
+    let marker = if current == Some(uuid) {
+        " *current"
+    } else {
+        ""
+    };
+    lines.push(format!(
+        "{prefix}{connector} {} ({}) [{}]{}",
+        string_at(snapshot.get("name"), "?"),
+        short_id(uuid),
+        string_at(snapshot.get("availability"), "?"),
+        marker,
+    ));
+    let mut children = snapshots
+        .iter()
+        .filter(|candidate| {
+            candidate
+                .get("parent_snapshot_uuid")
+                .and_then(Value::as_str)
+                == Some(uuid)
+        })
+        .collect::<Vec<_>>();
+    children.sort_by_key(|child| string_at(child.get("name"), "").to_owned());
+    let child_prefix = format!("{prefix}{}", if last { "   " } else { "|  " });
+    let child_count = children.len();
+    for (index, child) in children.into_iter().enumerate() {
+        render_snapshot_tree_node(
+            child,
+            snapshots,
+            current,
+            &child_prefix,
+            index + 1 == child_count,
+            visited,
+            lines,
+        );
+    }
+}
+
+fn materialization_assurance_value(
+    materialization: &serde_json::Map<String, Value>,
+) -> &'static str {
+    match string_at(materialization.get("verification_state"), "UNKNOWN") {
+        "PENDING" => "UNVERIFIED",
+        "DRIFTED" => "DRIFTED",
+        "VERIFIED" => materialization
+            .get("latest_verification_evidence")
+            .and_then(verified_assurance_from_evidence_value)
+            .unwrap_or(
+                if string_at(materialization.get("origin"), "") == "CAPTURE" {
+                    "CAPTURED_CURRENT_STATE"
+                } else {
+                    "VERIFIED_UNSPECIFIED"
+                },
+            ),
+        _ => "UNKNOWN",
+    }
+}
+
+fn verified_assurance_from_evidence_value(evidence: &Value) -> Option<&'static str> {
+    match evidence.get("assurance").and_then(Value::as_str) {
+        Some("GUEST_START_AND_RETURN") => return Some("GUEST_START_AND_RETURN"),
+        Some("COLD_STRUCTURAL") => return Some("COLD_STRUCTURAL"),
+        _ => {}
+    }
+    match evidence
+        .get("guest")
+        .and_then(|guest| guest.get("mode"))
+        .and_then(Value::as_str)
+    {
+        Some("start-and-return") => return Some("GUEST_START_AND_RETURN"),
+        Some("cold-structural") | Some("not-requested") => return Some("COLD_STRUCTURAL"),
+        Some(_) => return Some("VERIFIED_OTHER"),
+        None => {}
+    }
+    let identity = evidence.get("identity_verification");
+    if identity
+        .and_then(|value| value.get("matched"))
+        .and_then(Value::as_bool)
+        == Some(true)
+        || evidence
+            .get("expected_state_verification")
+            .and_then(|value| value.get("matched"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        return Some("GUEST_START_AND_RETURN");
+    }
+    if identity
+        .and_then(|value| value.get("mode"))
+        .and_then(Value::as_str)
+        == Some("not-requested")
+    {
+        return Some("COLD_STRUCTURAL");
+    }
+    None
+}
+
+fn materialization_next_actions_value(
+    project: &str,
+    branch: &str,
+    materialization: &serde_json::Map<String, Value>,
+) -> Vec<String> {
+    match string_at(materialization.get("verification_state"), "UNKNOWN") {
+        "PENDING" => vec![format!(
+            "winbranch snapshot verify --branch {branch}{} --project {project}",
+            if string_at(materialization.get("origin"), "") == "CLONE" {
+                " --start-and-return"
+            } else {
+                ""
+            }
+        )],
+        "DRIFTED" => vec![
+            format!("winbranch snapshot current --branch {branch} --project {project} --live"),
+            format!("winbranch snapshot reconcile --branch {branch} --project {project}"),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn short_id(value: &str) -> &str {
+    value.get(..value.len().min(12)).unwrap_or(value)
+}
+
+fn snapshot_operation_summary(object: &serde_json::Map<String, Value>) -> Option<String> {
+    if object.contains_key("target_snapshot_uuid")
+        && object.contains_key("working_state_modified")
+        && object.contains_key("plan_hash")
+    {
+        let modified = object
+            .get("working_state_modified")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut lines = vec![
+            "Snapshot checkout plan (no changes made)".to_owned(),
+            format!(
+                "Project / branch: {} / {}",
+                string_at(object.get("project"), "-"),
+                string_at(object.get("branch_id"), "-")
+            ),
+            format!(
+                "Target snapshot: {}",
+                string_at(object.get("target_snapshot_uuid"), "-")
+            ),
+            format!(
+                "Current snapshot: {}",
+                string_at(object.get("current_snapshot_uuid"), "-")
+            ),
+            format!("Working state modified: {modified}"),
+            format!(
+                "Preserve as: {}",
+                string_at(object.get("preserve_current_as"), "-")
+            ),
+            format!(
+                "Discard working state: {}",
+                object
+                    .get("discard_working_state")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            ),
+            format!("Plan hash: {}", string_at(object.get("plan_hash"), "-")),
+        ];
+        if modified
+            && object.get("preserve_current_as").is_none_or(Value::is_null)
+            && !object
+                .get("discard_working_state")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            lines.push(
+                "Blocked: choose --preserve-current-as NAME or --discard-working-state.".to_owned(),
+            );
+        } else {
+            let checkout_choice = object
+                .get("preserve_current_as")
+                .and_then(Value::as_str)
+                .map(|name| format!(" --preserve-current-as {name}"))
+                .unwrap_or_else(|| {
+                    if object
+                        .get("discard_working_state")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        " --discard-working-state".to_owned()
+                    } else {
+                        String::new()
+                    }
+                });
+            lines.push(format!(
+                "Next: winbranch snapshot checkout {} --branch {}{} --confirm-plan {} --project {}",
+                string_at(object.get("target_snapshot_uuid"), "<SNAPSHOT>"),
+                string_at(object.get("branch_id"), "<BRANCH>"),
+                checkout_choice,
+                string_at(object.get("plan_hash"), "<HASH>"),
+                string_at(object.get("project"), "<PROJECT>")
+            ));
+        }
+        lines.push("Use --json for disk headroom and the complete fingerprint binding.".to_owned());
+        return Some(lines.join("\n"));
+    }
+
+    if object.contains_key("snapshot_uuid")
+        && object.contains_key("user_protection_present")
+        && object.contains_key("plan_hash")
+    {
+        let present = object
+            .get("user_protection_present")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut lines = vec![
+            "Snapshot unprotect plan (no changes made)".to_owned(),
+            format!(
+                "Project / branch: {} / {}",
+                string_at(object.get("project"), "-"),
+                string_at(object.get("branch_id"), "-")
+            ),
+            format!("Snapshot: {}", string_at(object.get("snapshot_uuid"), "-")),
+            format!("USER protection present: {present}"),
+            format!("Plan hash: {}", string_at(object.get("plan_hash"), "-")),
+        ];
+        append_snapshot_blockers(&mut lines, object.get("blockers"));
+        if present {
+            lines.push(format!(
+                "Next: winbranch snapshot unprotect {} --branch {} --confirm-plan {} --project {}",
+                string_at(object.get("snapshot_uuid"), "<SNAPSHOT>"),
+                string_at(object.get("branch_id"), "<BRANCH>"),
+                string_at(object.get("plan_hash"), "<HASH>"),
+                string_at(object.get("project"), "<PROJECT>")
+            ));
+        } else {
+            lines.push(
+                "No change is authorized: this snapshot has no unscoped USER protection."
+                    .to_owned(),
+            );
+        }
+        lines.push(
+            "ROLE, CLONE_DEPENDENCY and BACKUP_REQUIRED protections are never removed here."
+                .to_owned(),
+        );
+        return Some(lines.join("\n"));
+    }
+
+    if object.contains_key("target")
+        && object.contains_key("blockers")
+        && object.contains_key("working_fingerprint")
+        && object.contains_key("plan_hash")
+        && !object.contains_key("receipt")
+    {
+        let target = object.get("target").and_then(Value::as_object)?;
+        let mut lines = vec![
+            "Snapshot delete plan (no changes made)".to_owned(),
+            format!(
+                "Project / branch: {} / {}",
+                string_at(object.get("project"), "-"),
+                string_at(object.get("branch_id"), "-")
+            ),
+            format!(
+                "Target: {} ({})",
+                string_at(target.get("name"), "?"),
+                string_at(target.get("snapshot_uuid"), "?")
+            ),
+            format!("Plan hash: {}", string_at(object.get("plan_hash"), "-")),
+        ];
+        append_snapshot_blockers(&mut lines, object.get("blockers"));
+        let blocked = object
+            .get("blockers")
+            .and_then(Value::as_object)
+            .is_some_and(|blockers| {
+                blockers
+                    .get("protection_reasons")
+                    .and_then(Value::as_array)
+                    .is_some_and(|values| !values.is_empty())
+                    || blockers
+                        .get("active_linked_clone_edges")
+                        .and_then(Value::as_array)
+                        .is_some_and(|values| !values.is_empty())
+            });
+        if !blocked {
+            lines.push(format!(
+                "Next: winbranch snapshot delete {} --branch {} --confirm-plan {} --project {}",
+                string_at(target.get("snapshot_uuid"), "<SNAPSHOT>"),
+                string_at(object.get("branch_id"), "<BRANCH>"),
+                string_at(object.get("plan_hash"), "<HASH>"),
+                string_at(object.get("project"), "<PROJECT>")
+            ));
+        }
+        lines.push("Use --json for disk headroom and the complete fingerprint binding.".to_owned());
+        return Some(lines.join("\n"));
+    }
+
+    if object.contains_key("snapshot")
+        && object.contains_key("blockers")
+        && !object.contains_key("receipt")
+        && !object.contains_key("context")
+    {
+        let snapshot = object.get("snapshot").and_then(Value::as_object)?;
+        let mut lines = vec![
+            "Snapshot protections".to_owned(),
+            format!(
+                "Project / branch: {} / {}",
+                string_at(object.get("project"), "-"),
+                string_at(object.get("branch_id"), "-")
+            ),
+            format!(
+                "Snapshot: {} ({})",
+                string_at(snapshot.get("name"), "?"),
+                string_at(snapshot.get("snapshot_uuid"), "?")
+            ),
+        ];
+        append_snapshot_blockers(&mut lines, object.get("blockers"));
+        lines.push(
+            "Only an unscoped USER reason can be removed with snapshot unprotect.".to_owned(),
+        );
+        return Some(lines.join("\n"));
+    }
+
+    if object.contains_key("observation")
+        && object.contains_key("classification")
+        && object.contains_key("drift")
+        && !object.contains_key("receipt")
+    {
+        let drift = object.get("drift").and_then(Value::as_array);
+        let mut lines = vec![
+            "Snapshot reconcile result".to_owned(),
+            format!(
+                "Project / branch: {} / {}",
+                string_at(object.get("project"), "-"),
+                string_at(object.get("branch_id"), "-")
+            ),
+            format!(
+                "Classification: {}",
+                string_at(object.get("classification"), "UNKNOWN")
+            ),
+            format!(
+                "Persisted observation: yes  drift entries={}",
+                drift.map_or(0, Vec::len)
+            ),
+            "Automatic adoption, restore and deletion: none".to_owned(),
+        ];
+        if object
+            .get("materialization")
+            .and_then(Value::as_object)
+            .is_some()
+        {
+            lines.push(
+                "Materialization evidence was updated from the persisted observation.".to_owned(),
+            );
+        }
+        if let Some(recovery) = object.get("recovery").filter(|value| !value.is_null()) {
+            lines.push(format!("Recovery: {recovery}"));
+        }
+        lines.push("Use --json for complete drift and observation evidence.".to_owned());
+        return Some(lines.join("\n"));
+    }
+
+    let receipt = object.get("receipt").and_then(Value::as_object)?;
+    let snapshot_related = object.contains_key("snapshot")
+        || object.contains_key("target")
+        || object.contains_key("materialization")
+        || object.contains_key("backup")
+        || object.contains_key("test_run")
+        || object.contains_key("source_snapshot")
+        || object.contains_key("plan");
+    if !snapshot_related {
+        return None;
+    }
+    let plan = object.get("plan").and_then(Value::as_object);
+    let project = string_at(
+        object
+            .get("project")
+            .or_else(|| plan.and_then(|value| value.get("project"))),
+        "-",
+    );
+    let branch = string_at(
+        object
+            .get("branch_id")
+            .or_else(|| object.get("source_branch_id"))
+            .or_else(|| plan.and_then(|value| value.get("branch_id")))
+            .or_else(|| {
+                object
+                    .get("backup")
+                    .and_then(|value| value.get("branch_instance_id"))
+            }),
+        "-",
+    );
+    let operation = if object.contains_key("preserved_snapshot") {
+        "checkout"
+    } else if object.contains_key("materialized_lifecycle") {
+        "verify"
+    } else if object.contains_key("delete") {
+        "delete"
+    } else if object.contains_key("removed_reason") {
+        "unprotect"
+    } else if object.contains_key("blockers") && object.contains_key("snapshot") {
+        "protect"
+    } else if object.contains_key("destination_root") {
+        "backup create"
+    } else if object.contains_key("files_verified") {
+        "backup verify"
+    } else if object.contains_key("test_run") {
+        "test"
+    } else if object.contains_key("source_snapshot") {
+        "clone"
+    } else {
+        "create"
+    };
+    let mut lines = vec![
+        format!("Snapshot {operation} result"),
+        format!("Project / branch: {project} / {branch}"),
+        format!(
+            "Outcome: {}  status={}",
+            string_at(receipt.get("outcome"), "?"),
+            string_at(receipt.get("subject_status"), "?")
+        ),
+        format!(
+            "Operation / receipt: {} / {}",
+            string_at(receipt.get("operation_id"), "?"),
+            string_at(receipt.get("receipt_id"), "?")
+        ),
+    ];
+    if let Some(plan_hash) = receipt.get("plan_hash").and_then(Value::as_str) {
+        lines.push(format!("Plan hash: {plan_hash}"));
+    }
+    if let Some(snapshot) = object.get("snapshot").and_then(Value::as_object) {
+        lines.push(format!(
+            "Snapshot: {} ({})",
+            string_at(snapshot.get("name"), "?"),
+            string_at(snapshot.get("snapshot_uuid"), "?")
+        ));
+    } else if let Some(target) = object.get("target").and_then(Value::as_object) {
+        lines.push(format!(
+            "Target: {} ({})",
+            string_at(target.get("name"), "?"),
+            string_at(target.get("snapshot_uuid"), "?")
+        ));
+    } else if let Some(snapshot_uuid) = object.get("snapshot_uuid").and_then(Value::as_str) {
+        lines.push(format!("Snapshot: {snapshot_uuid}"));
+    }
+    if let Some(source_snapshot) = object.get("source_snapshot").and_then(Value::as_object) {
+        lines.push(format!(
+            "Source snapshot: {} ({})",
+            string_at(source_snapshot.get("name"), "?"),
+            string_at(source_snapshot.get("snapshot_uuid"), "?")
+        ));
+        lines.push(format!(
+            "Target branch: {}  mode={}",
+            string_at(object.get("target_branch_id"), "?"),
+            string_at(object.get("mode"), "?")
+        ));
+    }
+    if let Some(materialization) = object.get("materialization").and_then(Value::as_object) {
+        lines.push(format!(
+            "Materialization: {}  origin={}  state={}  assurance={}",
+            short_id(string_at(materialization.get("materialization_id"), "?")),
+            string_at(materialization.get("origin"), "?"),
+            string_at(materialization.get("verification_state"), "?"),
+            materialization_assurance_value(materialization),
+        ));
+    }
+    if object.contains_key("materialized_lifecycle")
+        && let Some(evidence) = object.get("evidence")
+    {
+        let guest_mode = evidence
+            .get("guest")
+            .and_then(|value| value.get("mode"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let returned = evidence
+            .get("guest")
+            .and_then(|value| value.get("returned_state"));
+        lines.push(format!(
+            "Verification: mode={guest_mode}  final-power={}",
+            returned.map_or("PoweredOff (structural contract)", |value| live_state(
+                Some(value)
+            ))
+        ));
+        lines.push(format!(
+            "Materialized lifecycle: {}",
+            string_at(object.get("materialized_lifecycle"), "?")
+        ));
+    }
+    if let Some(blockers) = object
+        .get("blockers")
+        .or_else(|| object.get("plan").and_then(|value| value.get("blockers")))
+    {
+        append_snapshot_blockers(&mut lines, Some(blockers));
+    }
+    if let Some(backup) = object.get("backup").and_then(Value::as_object) {
+        lines.push(format!(
+            "Backup: {}  verified={}",
+            string_at(backup.get("backup_id"), "?"),
+            backup
+                .get("verified_at")
+                .is_some_and(|value| !value.is_null())
+        ));
+        if let Some(manifest) = backup.get("manifest").and_then(Value::as_object) {
+            lines.push(format!(
+                "Failure domains: path={}  source-volume={}  destination-volume={}",
+                string_at(
+                    manifest.get("destination_failure_domain"),
+                    string_at(backup.get("destination_failure_domain"), "?")
+                ),
+                string_at(manifest.get("source_volume_failure_domain"), "?"),
+                string_at(manifest.get("destination_volume_failure_domain"), "?"),
+            ));
+            let separated = manifest
+                .get("physical_volume_separation")
+                .and_then(Value::as_bool);
+            lines.push(format!(
+                "Physical volume separation: {}",
+                separated.map_or("unknown", |value| if value { "yes" } else { "NO" })
+            ));
+            lines.push(format!(
+                "Preserved cold backup VM: {}",
+                string_at(manifest.get("backup_machine_id"), "?")
+            ));
+            if separated == Some(false) {
+                lines.push(
+                    "Warning: path isolation exists, but device-level failure isolation is not claimed."
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    append_receipt_messages(&mut lines, "Warning", receipt.get("warnings"));
+    if operation == "checkout" {
+        lines.push("Use --json for complete evidence, changes and receipt hashes.".to_owned());
+        lines.push(
+            "Materialization gate: PENDING; guest-dependent commands remain blocked.".to_owned(),
+        );
+        append_receipt_messages(&mut lines, "Next", receipt.get("next_actions"));
+    } else {
+        append_receipt_messages(&mut lines, "Next", receipt.get("next_actions"));
+        lines.push("Use --json for complete evidence, changes and receipt hashes.".to_owned());
+    }
+    Some(lines.join("\n"))
+}
+
+fn append_snapshot_blockers(lines: &mut Vec<String>, blockers: Option<&Value>) {
+    let blockers = blockers.and_then(Value::as_object);
+    let protections = blockers
+        .and_then(|value| value.get("protection_reasons"))
+        .and_then(Value::as_array);
+    let edges = blockers
+        .and_then(|value| value.get("active_linked_clone_edges"))
+        .and_then(Value::as_array);
+    lines.push(format!(
+        "Delete blockers: protections={} linked-clones={}",
+        protections.map_or(0, Vec::len),
+        edges.map_or(0, Vec::len)
+    ));
+    for protection in protections.into_iter().flatten().filter_map(Value::as_str) {
+        lines.push(format!("  Protection: {protection}"));
+    }
+    for edge in edges.into_iter().flatten().filter_map(Value::as_str) {
+        lines.push(format!("  Linked clone: {edge}"));
+    }
+}
+
+fn append_receipt_messages(lines: &mut Vec<String>, label: &str, value: Option<&Value>) {
+    if let Some(values) = value.and_then(Value::as_array) {
+        for value in values {
+            if let Some(message) = value.as_str() {
+                lines.push(format!("{label}: {message}"));
+            } else if !value.is_null() {
+                lines.push(format!("{label}: {value}"));
+            }
+        }
+    }
+}
+
 fn human_summary(value: &serde_json::Value) -> Option<String> {
     let object = value.as_object()?;
     if let Some(windows) = object.get("windows").and_then(serde_json::Value::as_object)
@@ -2761,6 +3758,10 @@ fn human_summary(value: &serde_json::Value) -> Option<String> {
         }
         lines.push("Use --json for the complete raw identity and VM UUID.".to_owned());
         return Some(lines.join("\n"));
+    }
+
+    if let Some(summary) = snapshot_operation_summary(object) {
+        return Some(summary);
     }
 
     if let Some(snapshots) = object
@@ -2962,6 +3963,30 @@ fn human_summary(value: &serde_json::Value) -> Option<String> {
                 drift_count(branch.get("drift"))
             ));
             let branch_id = string_at(record.get("branch_id"), "?");
+            if let Some(materialization) = branch.get("materialization").and_then(Value::as_object)
+                && let Some(materialization_record) =
+                    materialization.get("record").and_then(Value::as_object)
+            {
+                lines.push(format!(
+                    "    Materialization: {}  origin={}  state={}  assurance={}  age={}",
+                    short_id(string_at(
+                        materialization_record.get("materialization_id"),
+                        "?"
+                    )),
+                    string_at(materialization_record.get("origin"), "?"),
+                    string_at(materialization_record.get("verification_state"), "?"),
+                    string_at(materialization.get("assurance"), "?"),
+                    operation_age_summary(materialization_record.get("created_at")),
+                ));
+                if let Some(next_actions) = materialization
+                    .get("next_actions")
+                    .and_then(Value::as_array)
+                {
+                    for action in next_actions.iter().filter_map(Value::as_str) {
+                        lines.push(format!("    Next: {action}"));
+                    }
+                }
+            }
             if kb_status == "NEEDS_USER_ACTION" {
                 lines.push(format!(
                     "    Next: winbranch kb candidates --branch {branch_id}"
@@ -3113,7 +4138,15 @@ fn operation_age_summary(value: Option<&Value>) -> String {
         .signed_duration_since(timestamp.with_timezone(&Utc))
         .num_seconds()
         .max(0);
-    format!("{seconds}s")
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3_600 {
+        format!("{}m{}s", seconds / 60, seconds % 60)
+    } else if seconds < 86_400 {
+        format!("{}h{}m", seconds / 3_600, (seconds % 3_600) / 60)
+    } else {
+        format!("{}d{}h", seconds / 86_400, (seconds % 86_400) / 3_600)
+    }
 }
 
 fn string_at<'a>(value: Option<&'a serde_json::Value>, fallback: &'a str) -> &'a str {
@@ -3517,6 +4550,95 @@ mod tests {
                 command: SnapshotCommand::Tree { live: true, .. }
             }
         ));
+        let checkout_plan = Cli::try_parse_from([
+            "winbranch",
+            "snapshot",
+            "checkout",
+            "PreTest",
+            "--branch",
+            "source",
+            "--discard-working-state",
+            "--dry-run",
+        ])
+        .expect("side-effect-free snapshot checkout plan is accepted");
+        assert!(matches!(
+            checkout_plan.command,
+            Command::Snapshot {
+                command: SnapshotCommand::Checkout {
+                    dry_run: true,
+                    discard_working_state: true,
+                    ..
+                }
+            }
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "winbranch",
+                "snapshot",
+                "checkout",
+                "PreTest",
+                "--dry-run",
+                "--stop",
+            ])
+            .is_err(),
+            "checkout planning must not stop the VM"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "winbranch",
+                "snapshot",
+                "checkout",
+                "PreTest",
+                "--preserve-current-as",
+                "SavedWorking",
+                "--discard-working-state",
+            ])
+            .is_err(),
+            "preserve and discard choices are mutually exclusive"
+        );
+        let protections = Cli::try_parse_from([
+            "winbranch",
+            "snapshot",
+            "protections",
+            "PreTest",
+            "--branch",
+            "source",
+        ])
+        .expect("snapshot protection provenance query is accepted");
+        assert!(matches!(
+            protections.command,
+            Command::Snapshot {
+                command: SnapshotCommand::Protections { .. }
+            }
+        ));
+        let unprotect_plan = Cli::try_parse_from([
+            "winbranch",
+            "snapshot",
+            "unprotect",
+            "PreTest",
+            "--branch",
+            "source",
+            "--dry-run",
+        ])
+        .expect("snapshot USER unprotect plan is accepted");
+        assert!(matches!(
+            unprotect_plan.command,
+            Command::Snapshot {
+                command: SnapshotCommand::Unprotect { dry_run: true, .. }
+            }
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "winbranch",
+                "snapshot",
+                "unprotect",
+                "PreTest",
+                "--dry-run",
+                "--confirm-plan",
+                "hash",
+            ])
+            .is_err()
+        );
         let clone = Cli::try_parse_from([
             "winbranch",
             "branch",
@@ -3704,6 +4826,232 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_list_tree_current_and_show_have_distinct_human_contracts() {
+        let root = "11111111-1111-1111-1111-111111111111";
+        let child = "22222222-2222-2222-2222-222222222222";
+        let value = serde_json::json!({
+            "schema_version":1,
+            "project":"lab",
+            "branch_id":"branch",
+            "branch_instance_id":"instance",
+            "vm_uuid":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            "source":"stored",
+            "classification":"MATCHED",
+            "stored_snapshots":[
+                {"snapshot_uuid":root,"name":"PreTest","parent_snapshot_uuid":null,"role":"BASELINE","availability":"AVAILABLE"},
+                {"snapshot_uuid":child,"name":"Branch-A","parent_snapshot_uuid":root,"role":"NORMAL","availability":"AVAILABLE","created_at":"2026-08-05T00:00:00Z","created_operation_id":"op-create"}
+            ],
+            "current_materialization":{
+                "materialization_id":"materialization-1",
+                "origin":"CLONE",
+                "verification_state":"PENDING"
+            },
+            "working_node":{
+                "current_snapshot_uuid":child,
+                "modified":true,
+                "power_state":"POWERED_OFF",
+                "working_fingerprint":"f".repeat(64)
+            }
+        });
+        let list = snapshot_view_summary(&value, SnapshotViewKind::List).unwrap();
+        let tree = snapshot_view_summary(&value, SnapshotViewKind::Tree).unwrap();
+        let current = snapshot_view_summary(&value, SnapshotViewKind::Current).unwrap();
+        assert!(list.contains("Snapshot list"));
+        assert!(list.contains("Available snapshots: 2"));
+        assert!(tree.contains("Snapshot tree"));
+        assert!(tree.contains("|-- PreTest") || tree.contains("\\-- PreTest"));
+        assert!(tree.contains("Working: current=22222222-222"));
+        assert!(current.contains("Snapshot current"));
+        assert!(current.contains("assurance=UNVERIFIED"));
+        assert!(current.contains("--start-and-return"));
+        assert_ne!(list, tree);
+        assert_ne!(tree, current);
+
+        let show = snapshot_show_summary(&serde_json::json!({
+            "snapshot": value["stored_snapshots"][1],
+            "blockers": {
+                "protection_reasons": ["USER", "BACKUP_REQUIRED:backup-1"],
+                "active_linked_clone_edges": ["edge-1"]
+            },
+            "context": value
+        }))
+        .unwrap();
+        assert!(show.contains("UUID: 22222222-2222-2222-2222-222222222222"));
+        assert!(show.contains("Protection: USER"));
+        assert!(show.contains("Linked clone: edge-1"));
+
+        let legacy_delete_evidence = serde_json::json!({
+            "origin":"CHECKOUT",
+            "verification_state":"VERIFIED",
+            "latest_verification_evidence":{
+                "kind":"MANAGED_NON_CURRENT_LEAF_DELETE",
+                "identity_verification":{"mode":"not-requested"}
+            }
+        });
+        assert_eq!(
+            materialization_assurance_value(legacy_delete_evidence.as_object().unwrap()),
+            "COLD_STRUCTURAL"
+        );
+    }
+
+    #[test]
+    fn snapshot_plan_and_backup_renderers_surface_actions_and_failure_domains() {
+        let checkout = snapshot_operation_summary(
+            serde_json::json!({
+                "project":"lab",
+                "branch_id":"branch",
+                "target_snapshot_uuid":"snapshot-1",
+                "current_snapshot_uuid":"snapshot-2",
+                "working_state_modified":true,
+                "preserve_current_as":null,
+                "discard_working_state":false,
+                "plan_hash":"plan-1"
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(checkout.contains("no changes made"));
+        assert!(checkout.contains("Blocked: choose --preserve-current-as"));
+
+        let checkout_result = snapshot_operation_summary(
+            serde_json::json!({
+                "schema_version":1,
+                "project":"lab",
+                "branch_id":"branch",
+                "target":{"name":"PreTest","snapshot_uuid":"snapshot-1"},
+                "preserved_snapshot":null,
+                "materialization":{
+                    "materialization_id":"materialization-1",
+                    "origin":"CHECKOUT",
+                    "verification_state":"PENDING"
+                },
+                "receipt":{
+                    "outcome":"SUCCEEDED",
+                    "subject_status":"PENDING",
+                    "operation_id":"op-checkout",
+                    "receipt_id":"receipt-checkout",
+                    "plan_hash":"plan-checkout",
+                    "warnings":["guest state is untrusted"],
+                    "next_actions":["winbranch snapshot verify --branch branch --project lab"]
+                }
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        let checkout_lines = checkout_result.lines().collect::<Vec<_>>();
+        assert_eq!(
+            checkout_lines[checkout_lines.len() - 2],
+            "Materialization gate: PENDING; guest-dependent commands remain blocked."
+        );
+        assert_eq!(
+            checkout_lines.last().copied(),
+            Some("Next: winbranch snapshot verify --branch branch --project lab")
+        );
+
+        let verify = snapshot_operation_summary(
+            serde_json::json!({
+                "schema_version":1,
+                "project":"lab",
+                "branch_id":"branch",
+                "materialized_lifecycle":"READY",
+                "materialization":{
+                    "materialization_id":"materialization-1",
+                    "origin":"CLONE",
+                    "verification_state":"VERIFIED",
+                    "latest_verification_evidence":{"guest":{"mode":"start-and-return"}}
+                },
+                "evidence":{
+                    "guest":{
+                        "mode":"start-and-return",
+                        "returned_state":{"powered_off":true}
+                    }
+                },
+                "receipt":{
+                    "outcome":"SUCCEEDED",
+                    "subject_status":"VERIFIED",
+                    "operation_id":"op-verify",
+                    "receipt_id":"receipt-verify",
+                    "warnings":[],
+                    "next_actions":[]
+                }
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(verify.contains("assurance=GUEST_START_AND_RETURN"));
+        assert!(verify.contains("Verification: mode=start-and-return  final-power=PoweredOff"));
+
+        let backup = snapshot_operation_summary(
+            serde_json::json!({
+                "schema_version":1,
+                "project":"lab",
+                "branch_id":"branch",
+                "snapshot_uuid":"snapshot-1",
+                "destination_root":"C:\\backup\\op",
+                "backup":{
+                    "backup_id":"backup-1",
+                    "branch_instance_id":"instance-1",
+                    "destination_failure_domain":"user-path:c:/backup",
+                    "verified_at":null,
+                    "manifest":{
+                        "destination_failure_domain":"user-path:c:/backup",
+                        "source_volume_failure_domain":"volume:c",
+                        "destination_volume_failure_domain":"volume:c",
+                        "physical_volume_separation":false,
+                        "backup_machine_id":"backup-vm"
+                    }
+                },
+                "receipt":{
+                    "outcome":"SUCCEEDED",
+                    "subject_status":"BACKUP_CREATED_UNVERIFIED",
+                    "operation_id":"op-1",
+                    "receipt_id":"receipt-1",
+                    "plan_hash":"plan-1",
+                    "warnings":["verify before relying on this backup"],
+                    "next_actions":["winbranch snapshot backup verify backup-1 --restore-drill"]
+                }
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(backup.contains("Project / branch: lab / branch"));
+        assert!(backup.contains("Physical volume separation: NO"));
+        assert!(backup.contains("device-level failure isolation is not claimed"));
+        assert!(backup.contains("Preserved cold backup VM: backup-vm"));
+        assert!(backup.contains("Next: winbranch snapshot backup verify backup-1"));
+
+        let backup_verify = snapshot_operation_summary(
+            serde_json::json!({
+                "schema_version":1,
+                "project":"lab",
+                "files_verified":[],
+                "backup":{
+                    "backup_id":"backup-1",
+                    "branch_instance_id":"instance-1",
+                    "verified_at":"2026-08-05T00:00:00Z",
+                    "manifest":{}
+                },
+                "receipt":{
+                    "outcome":"SUCCEEDED",
+                    "subject_status":"BACKUP_HASH_VERIFIED",
+                    "operation_id":"op-verify",
+                    "receipt_id":"receipt-verify",
+                    "warnings":[],
+                    "next_actions":[]
+                }
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(backup_verify.contains("Project / branch: lab / instance-1"));
+    }
+
+    #[test]
     fn branch_receipt_distinguishes_create_compatibility_from_resume() {
         let value = serde_json::json!({
             "project": "lab",
@@ -3852,6 +5200,17 @@ mod tests {
                 },
                 "lifecycle": {"warning": null},
                 "capabilities": {"guest_debug": {"enabled": true}},
+                "materialization": {
+                    "record": {
+                        "materialization_id": "materialization-1",
+                        "origin": "CLONE",
+                        "verification_state": "PENDING"
+                    },
+                    "assurance": "UNVERIFIED",
+                    "next_actions": [
+                        "winbranch snapshot verify --branch kb --start-and-return --project lab"
+                    ]
+                },
                 "memory_policy": {
                     "guest_memory_mb": 4096,
                     "reserve_mb": 2048,
@@ -3880,6 +5239,12 @@ mod tests {
         assert!(summary.contains("Next: winbranch kb candidates --branch kb"));
         assert!(summary.contains("Next: winbranch kb select --branch kb --guid <GUID>"));
         assert!(summary.contains("debug=enabled"));
+        assert!(summary.contains("Materialization: materializa"));
+        assert!(summary.contains("origin=CLONE"));
+        assert!(summary.contains("assurance=UNVERIFIED"));
+        assert!(summary.contains(
+            "Next: winbranch snapshot verify --branch kb --start-and-return --project lab"
+        ));
         assert!(summary.contains("memory=4096+2048MiB(command_override)"));
         assert!(summary.contains("Latest operation: op-1  FAILED"));
         assert!(summary.contains("checkpoint=kb_candidate_search"));
@@ -3903,6 +5268,25 @@ mod tests {
             privilege_requirement(&operation_resume.command),
             PrivilegeRequirement::NonElevatedVirtualBox
         );
+
+        for arguments in [
+            vec!["winbranch", "snapshot", "protect", "snapshot-1"],
+            vec!["winbranch", "snapshot", "protections", "snapshot-1"],
+            vec![
+                "winbranch",
+                "snapshot",
+                "unprotect",
+                "snapshot-1",
+                "--dry-run",
+            ],
+        ] {
+            let parsed = Cli::try_parse_from(arguments).unwrap();
+            assert!(!command_uses_virtualbox(&parsed.command));
+            assert_eq!(
+                privilege_requirement(&parsed.command),
+                PrivilegeRequirement::Any
+            );
+        }
 
         for command in ["enable", "disable", "status"] {
             let parsed = Cli::try_parse_from(["winbranch", "debug", command]).unwrap();

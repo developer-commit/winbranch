@@ -165,6 +165,48 @@ pub struct SnapshotDeleteReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct SnapshotProtectionReport {
+    pub schema_version: u32,
+    pub project: String,
+    pub branch_id: String,
+    pub branch_instance_id: String,
+    pub snapshot: ManagedSnapshotRecord,
+    pub blockers: SnapshotDeleteBlockers,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SnapshotProtectReport {
+    pub schema_version: u32,
+    pub project: String,
+    pub branch_id: String,
+    pub branch_instance_id: String,
+    pub snapshot: ManagedSnapshotRecord,
+    pub blockers: SnapshotDeleteBlockers,
+    pub receipt: OperationReceiptRecord,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SnapshotUnprotectPlan {
+    pub schema_version: u32,
+    pub project: String,
+    pub branch_id: String,
+    pub branch_instance_id: String,
+    pub snapshot_uuid: String,
+    pub user_protection_present: bool,
+    pub blockers: SnapshotDeleteBlockers,
+    pub plan_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SnapshotUnprotectReport {
+    pub schema_version: u32,
+    pub plan: SnapshotUnprotectPlan,
+    pub removed_reason: String,
+    pub blockers: SnapshotDeleteBlockers,
+    pub receipt: OperationReceiptRecord,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct BranchSnapshotCloneReport {
     pub schema_version: u32,
     pub project: String,
@@ -267,6 +309,15 @@ struct SnapshotContext {
     vm_uuid: String,
 }
 
+struct SnapshotCheckoutPreparation {
+    context: SnapshotContext,
+    target: ManagedSnapshotRecord,
+    backend: Box<dyn HypervisorBackend>,
+    before: SnapshotTreeReport,
+    before_fingerprints: SnapshotFingerprints,
+    plan: SnapshotCheckoutPlan,
+}
+
 impl NativeOrchestrator {
     pub fn snapshot_view(
         &self,
@@ -294,6 +345,7 @@ impl NativeOrchestrator {
                         .as_ref()
                         .and_then(|value| value.current_snapshot_uuid.clone())
                 });
+            let stored_working_node = stored_working_node(observation.as_ref(), current.as_deref());
             return Ok(SnapshotViewReport {
                 schema_version: 1,
                 project: project.to_owned(),
@@ -313,16 +365,12 @@ impl NativeOrchestrator {
                 live: None,
                 fingerprints: None,
                 drift: Vec::new(),
-                working_node: json!({
-                    "current_snapshot_uuid": current,
-                    "source": "stored",
-                    "freshness": "last_observation",
-                }),
+                working_node: stored_working_node,
             });
         }
 
         let backend = self.connect_backend()?;
-        let live_tree = backend.branch_snapshot_tree(&context.vm_uuid)?;
+        let live_tree = stable_live_tree(backend.as_ref(), &context.vm_uuid)?;
         ensure_snapshot_tree_limit(live_tree.nodes.len(), "live")?;
         let fingerprints = snapshot_fingerprints(&live_tree)?;
         let (classification, drift) = compare_stored_live(
@@ -943,6 +991,26 @@ impl NativeOrchestrator {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn snapshot_checkout_plan(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        reference: &str,
+        preserve_current_as: Option<&str>,
+        discard_working_state: bool,
+    ) -> Result<SnapshotCheckoutPlan> {
+        Ok(self
+            .prepare_snapshot_checkout(
+                project,
+                requested_branch,
+                reference,
+                preserve_current_as,
+                discard_working_state,
+            )?
+            .plan)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn snapshot_checkout(
         &self,
         project: &str,
@@ -953,77 +1021,28 @@ impl NativeOrchestrator {
         confirm_plan: Option<&str>,
     ) -> Result<SnapshotCheckoutReport> {
         let operation_id = self.active_operation_id()?;
-        let context = self.snapshot_context(project, requested_branch)?;
-        self.ensure_snapshot_checkout_allowed(&context)?;
-        let target = self
-            .store()
-            .resolve_snapshot_ref(&context.instance.branch_instance_id, reference)?;
-        if target.availability != SnapshotAvailability::Available {
-            bail!(
-                "SNAPSHOT_UNAVAILABLE: target {} is {}",
-                target.snapshot_uuid,
-                target.availability
-            );
-        }
-        if let Some(name) = preserve_current_as {
-            validate_snapshot_name(name)?;
-            if self
-                .store()
-                .managed_snapshots(&context.instance.branch_instance_id)?
-                .iter()
-                .any(|snapshot| snapshot.name.eq_ignore_ascii_case(name))
-            {
-                bail!("SNAPSHOT_NAME_CONFLICT: preserve name {name:?} is already reserved");
-            }
-        }
-        if preserve_current_as.is_some() && discard_working_state {
-            bail!("checkout cannot preserve and discard working state at the same time");
-        }
-        let backend = self.connect_backend()?;
-        let mut before = stable_live_tree(backend.as_ref(), &context.vm_uuid)?;
-        let before_fingerprints = snapshot_fingerprints(&before)?;
-        self.ensure_live_mutation_safe(&context, &before, &before_fingerprints, true)?;
-        let disk = observe_and_require_disk_headroom(&before.working_attachments)?;
-        let disk_binding = disk_plan_binding(&disk);
-        let plan_hash = content_hash(&json!({
-            "policy": SNAPSHOT_POLICY_VERSION,
-            "branch_instance_id": context.instance.branch_instance_id,
-            "target": target.snapshot_uuid,
-            "working_fingerprint": before_fingerprints.working,
-            "working_modified": before.current_state_modified,
-            "preserve_current_as": preserve_current_as,
-            "discard_working_state": discard_working_state,
-            "disk": disk_binding,
-        }))?;
-        let plan = SnapshotCheckoutPlan {
-            schema_version: 1,
-            project: project.to_owned(),
-            branch_id: context.branch_id.clone(),
-            branch_instance_id: context.instance.branch_instance_id.clone(),
-            vm_uuid: context.vm_uuid.clone(),
-            target_snapshot_uuid: target.snapshot_uuid.clone(),
-            current_snapshot_uuid: before.current_snapshot_id.clone(),
-            working_state_modified: before.current_state_modified,
-            preserve_current_as: preserve_current_as.map(str::to_owned),
+        let SnapshotCheckoutPreparation {
+            context,
+            target,
+            backend,
+            mut before,
+            before_fingerprints,
+            plan,
+        } = self.prepare_snapshot_checkout(
+            project,
+            requested_branch,
+            reference,
+            preserve_current_as,
             discard_working_state,
-            working_fingerprint: before_fingerprints.working.clone(),
-            disk: disk.clone(),
-            plan_hash: plan_hash.clone(),
-        };
-        if before.current_state_modified && preserve_current_as.is_none() {
-            if !discard_working_state {
-                bail!(
-                    "WORKING_STATE_MODIFIED: checkout would discard working state; preserve it with --preserve-current-as NAME or approve --discard-working-state --confirm-plan {plan_hash}"
-                );
-            }
-            if confirm_plan != Some(plan_hash.as_str()) {
-                bail!(
-                    "PLAN_CONFIRMATION_REQUIRED: rerun with --discard-working-state --confirm-plan {plan_hash}"
-                );
-            }
-        } else if discard_working_state && confirm_plan != Some(plan_hash.as_str()) {
-            bail!("PLAN_CONFIRMATION_REQUIRED: expected --confirm-plan {plan_hash}");
-        }
+        )?;
+        let plan_hash = plan.plan_hash.clone();
+        ensure_snapshot_checkout_confirmation(
+            &plan_hash,
+            before.current_state_modified,
+            preserve_current_as,
+            discard_working_state,
+            confirm_plan,
+        )?;
 
         self.store().append_operation_event(
             &operation_id,
@@ -1213,6 +1232,81 @@ impl NativeOrchestrator {
             restore,
             materialization,
             receipt,
+        })
+    }
+
+    fn prepare_snapshot_checkout(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        reference: &str,
+        preserve_current_as: Option<&str>,
+        discard_working_state: bool,
+    ) -> Result<SnapshotCheckoutPreparation> {
+        let context = self.snapshot_context(project, requested_branch)?;
+        self.ensure_snapshot_checkout_allowed(&context)?;
+        let target = self
+            .store()
+            .resolve_snapshot_ref(&context.instance.branch_instance_id, reference)?;
+        if target.availability != SnapshotAvailability::Available {
+            bail!(
+                "SNAPSHOT_UNAVAILABLE: target {} is {}",
+                target.snapshot_uuid,
+                target.availability
+            );
+        }
+        if let Some(name) = preserve_current_as {
+            validate_snapshot_name(name)?;
+            if self
+                .store()
+                .managed_snapshots(&context.instance.branch_instance_id)?
+                .iter()
+                .any(|snapshot| snapshot.name.eq_ignore_ascii_case(name))
+            {
+                bail!("SNAPSHOT_NAME_CONFLICT: preserve name {name:?} is already reserved");
+            }
+        }
+        if preserve_current_as.is_some() && discard_working_state {
+            bail!("checkout cannot preserve and discard working state at the same time");
+        }
+        let backend = self.connect_backend()?;
+        let before = stable_live_tree(backend.as_ref(), &context.vm_uuid)?;
+        let before_fingerprints = snapshot_fingerprints(&before)?;
+        self.ensure_live_mutation_safe(&context, &before, &before_fingerprints, true)?;
+        let disk = observe_and_require_disk_headroom(&before.working_attachments)?;
+        let disk_binding = disk_plan_binding(&disk);
+        let plan_hash = content_hash(&json!({
+            "policy": SNAPSHOT_POLICY_VERSION,
+            "branch_instance_id": context.instance.branch_instance_id,
+            "target": target.snapshot_uuid,
+            "working_fingerprint": before_fingerprints.working,
+            "working_modified": before.current_state_modified,
+            "preserve_current_as": preserve_current_as,
+            "discard_working_state": discard_working_state,
+            "disk": disk_binding,
+        }))?;
+        let plan = SnapshotCheckoutPlan {
+            schema_version: 1,
+            project: project.to_owned(),
+            branch_id: context.branch_id.clone(),
+            branch_instance_id: context.instance.branch_instance_id.clone(),
+            vm_uuid: context.vm_uuid.clone(),
+            target_snapshot_uuid: target.snapshot_uuid.clone(),
+            current_snapshot_uuid: before.current_snapshot_id.clone(),
+            working_state_modified: before.current_state_modified,
+            preserve_current_as: preserve_current_as.map(str::to_owned),
+            discard_working_state,
+            working_fingerprint: before_fingerprints.working.clone(),
+            disk: disk.clone(),
+            plan_hash: plan_hash.clone(),
+        };
+        Ok(SnapshotCheckoutPreparation {
+            context,
+            target,
+            backend,
+            before,
+            before_fingerprints,
+            plan,
         })
     }
 
@@ -1965,6 +2059,7 @@ impl NativeOrchestrator {
                         "deleted_snapshot_uuid":plan.target.snapshot_uuid,
                         "fingerprints":after_fingerprints,
                         "previous_fingerprints":previous.and_then(|value| value.get("fingerprints")),
+                        "guest":previous.and_then(|value| value.get("guest")),
                         "identity_verification":previous.and_then(|value| value.get("identity_verification")),
                         "expected_state_verification":previous.and_then(|value| value.get("expected_state_verification")),
                         "transport_verification":previous.and_then(|value| value.get("transport_verification")),
@@ -2021,19 +2116,44 @@ impl NativeOrchestrator {
         })
     }
 
+    pub fn snapshot_protections(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        reference: &str,
+    ) -> Result<SnapshotProtectionReport> {
+        let context = self.snapshot_context(project, requested_branch)?;
+        let snapshot = self
+            .store()
+            .resolve_snapshot_ref(&context.instance.branch_instance_id, reference)?;
+        let blockers = self
+            .store()
+            .snapshot_delete_blockers(&snapshot.snapshot_uuid)?;
+        Ok(SnapshotProtectionReport {
+            schema_version: 1,
+            project: project.to_owned(),
+            branch_id: context.branch_id,
+            branch_instance_id: context.instance.branch_instance_id,
+            snapshot,
+            blockers,
+        })
+    }
+
     pub fn snapshot_protect(
         &self,
         project: &str,
         requested_branch: Option<&str>,
         reference: &str,
         backup_id: Option<&str>,
-    ) -> Result<Value> {
+    ) -> Result<SnapshotProtectReport> {
+        let operation_id = self.active_operation_id()?;
         let context = self.snapshot_context(project, requested_branch)?;
         let snapshot = self
             .store()
             .resolve_snapshot_ref(&context.instance.branch_instance_id, reference)?;
-        self.store()
-            .protect_snapshot(&snapshot.snapshot_uuid, "USER", None)?;
+        if snapshot.availability != SnapshotAvailability::Available {
+            bail!("SNAPSHOT_UNAVAILABLE: protection target is not available");
+        }
         if let Some(backup_id) = backup_id {
             let backup = self
                 .store()
@@ -2047,19 +2167,181 @@ impl NativeOrchestrator {
                     "BACKUP_NOT_RESTORABLE: backup must belong to this snapshot and have hash verification plus restore-drill evidence"
                 );
             }
-            self.store().protect_snapshot(
-                &snapshot.snapshot_uuid,
-                "BACKUP_REQUIRED",
-                Some(backup_id),
-            )?;
         }
-        Ok(json!({
+        let before = self
+            .store()
+            .snapshot_delete_blockers(&snapshot.snapshot_uuid)?;
+        let request = json!({
             "project":project,
             "branch_id":context.branch_id,
             "branch_instance_id":context.instance.branch_instance_id,
             "snapshot_uuid":snapshot.snapshot_uuid,
-            "blockers":self.store().snapshot_delete_blockers(&snapshot.snapshot_uuid)?,
-        }))
+            "backup_id":backup_id,
+        });
+        let request_hash = content_hash(&request)?;
+        self.store().append_operation_event(
+            &operation_id,
+            "INTENT",
+            "snapshot_protect_intent",
+            &request,
+            None,
+            Some("snapshot-protect-intent"),
+        )?;
+        self.store()
+            .protect_snapshot_for_user(&snapshot.snapshot_uuid, backup_id)?;
+        let blockers = self
+            .store()
+            .snapshot_delete_blockers(&snapshot.snapshot_uuid)?;
+        let receipt = self.store().create_operation_receipt(NewOperationReceipt {
+            operation_id: &operation_id,
+            outcome: "SUCCEEDED",
+            subject_status: "PROTECTED",
+            request_hash: &request_hash,
+            plan_hash: None,
+            before: &serde_json::to_value(&before)?,
+            after: &serde_json::to_value(&blockers)?,
+            changes: &json!({
+                "user_protection":true,
+                "backup_required":backup_id,
+            }),
+            warnings: &json!([
+                "only the unscoped USER protection can be removed by snapshot unprotect"
+            ]),
+            next_actions: &json!([format!(
+                "winbranch snapshot protections {} --branch {} --project {project}",
+                snapshot.snapshot_uuid, context.branch_id
+            )]),
+        })?;
+        self.store().append_operation_event(
+            &operation_id,
+            "DB_COMMITTED",
+            "snapshot_protect_committed",
+            &json!({"snapshot_uuid":snapshot.snapshot_uuid,"blockers":blockers}),
+            None,
+            Some("snapshot-protect-committed"),
+        )?;
+        Ok(SnapshotProtectReport {
+            schema_version: 1,
+            project: project.to_owned(),
+            branch_id: context.branch_id,
+            branch_instance_id: context.instance.branch_instance_id,
+            snapshot,
+            blockers,
+            receipt,
+        })
+    }
+
+    pub fn snapshot_unprotect_plan(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        reference: &str,
+    ) -> Result<SnapshotUnprotectPlan> {
+        let context = self.snapshot_context(project, requested_branch)?;
+        let snapshot = self
+            .store()
+            .resolve_snapshot_ref(&context.instance.branch_instance_id, reference)?;
+        if snapshot.availability != SnapshotAvailability::Available {
+            bail!("SNAPSHOT_UNAVAILABLE: unprotect target is not available");
+        }
+        let blockers = self
+            .store()
+            .snapshot_delete_blockers(&snapshot.snapshot_uuid)?;
+        let user_protection_present = blockers
+            .protection_reasons
+            .iter()
+            .any(|reason| reason == "USER");
+        let plan_hash = content_hash(&json!({
+            "policy":"snapshot-unprotect-user-v1",
+            "branch_instance_id":context.instance.branch_instance_id,
+            "snapshot_uuid":snapshot.snapshot_uuid,
+            "user_protection_present":user_protection_present,
+            "blockers":blockers,
+        }))?;
+        Ok(SnapshotUnprotectPlan {
+            schema_version: 1,
+            project: project.to_owned(),
+            branch_id: context.branch_id,
+            branch_instance_id: context.instance.branch_instance_id,
+            snapshot_uuid: snapshot.snapshot_uuid,
+            user_protection_present,
+            blockers,
+            plan_hash,
+        })
+    }
+
+    pub fn snapshot_unprotect(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        reference: &str,
+        confirm_plan: &str,
+    ) -> Result<SnapshotUnprotectReport> {
+        let operation_id = self.active_operation_id()?;
+        let plan = self.snapshot_unprotect_plan(project, requested_branch, reference)?;
+        if confirm_plan != plan.plan_hash {
+            bail!("PLAN_STALE: expected --confirm-plan {}", plan.plan_hash);
+        }
+        if !plan.user_protection_present {
+            bail!("SNAPSHOT_USER_PROTECTION_ABSENT: no removable USER protection exists");
+        }
+        self.store().append_operation_event(
+            &operation_id,
+            "INTENT",
+            "snapshot_unprotect_plan_verified",
+            &serde_json::to_value(&plan)?,
+            None,
+            Some("snapshot-unprotect-plan-verified"),
+        )?;
+        if !self
+            .store()
+            .remove_user_snapshot_protection(&plan.snapshot_uuid, &plan.blockers)?
+        {
+            bail!("PLAN_STALE: USER protection changed before removal");
+        }
+        let blockers = self.store().snapshot_delete_blockers(&plan.snapshot_uuid)?;
+        let request_hash = content_hash(&json!({
+            "project":project,
+            "branch_id":plan.branch_id,
+            "snapshot_uuid":plan.snapshot_uuid,
+            "confirm_plan":confirm_plan,
+        }))?;
+        let receipt = self.store().create_operation_receipt(NewOperationReceipt {
+            operation_id: &operation_id,
+            outcome: "SUCCEEDED",
+            subject_status: "USER_PROTECTION_REMOVED",
+            request_hash: &request_hash,
+            plan_hash: Some(&plan.plan_hash),
+            before: &serde_json::to_value(&plan.blockers)?,
+            after: &serde_json::to_value(&blockers)?,
+            changes: &json!({"removed_reason":"USER"}),
+            warnings: &json!([
+                "ROLE, CLONE_DEPENDENCY and BACKUP_REQUIRED protections were not changed"
+            ]),
+            next_actions: &json!([format!(
+                "winbranch snapshot protections {} --branch {} --project {project}",
+                plan.snapshot_uuid, plan.branch_id
+            )]),
+        })?;
+        self.store().append_operation_event(
+            &operation_id,
+            "DB_COMMITTED",
+            "snapshot_unprotect_committed",
+            &json!({
+                "snapshot_uuid":plan.snapshot_uuid,
+                "removed_reason":"USER",
+                "blockers":blockers,
+            }),
+            None,
+            Some("snapshot-unprotect-committed"),
+        )?;
+        Ok(SnapshotUnprotectReport {
+            schema_version: 1,
+            plan,
+            removed_reason: "USER".to_owned(),
+            blockers,
+            receipt,
+        })
     }
 
     pub fn snapshot_backup_create(
@@ -5666,6 +5948,56 @@ fn ensure_snapshot_payload_secret_free(value: &Value) -> Result<()> {
     Ok(())
 }
 
+fn stored_working_node(
+    observation: Option<&SnapshotObservationRecord>,
+    current_snapshot_uuid: Option<&str>,
+) -> Value {
+    json!({
+        "kind":"WORKING_STATE",
+        "current_snapshot_uuid":current_snapshot_uuid,
+        "modified":observation.and_then(|value| value.current_state_modified),
+        "power_state":observation.and_then(|value| value.power_state.as_deref()),
+        "session_state_code":observation.and_then(|value| value.session_state.as_deref()),
+        "attachment_chains":observation.and_then(|value| value.attachment_chains.as_ref()),
+        "working_fingerprint":observation.and_then(|value| value.working_fingerprint.as_deref()),
+        "observed_at":observation.map(|value| value.observed_at),
+        "source":"stored",
+        "freshness":if observation.is_some() { "last_observation" } else { "no_observation" },
+    })
+}
+
+fn ensure_snapshot_checkout_confirmation(
+    plan_hash: &str,
+    working_state_modified: bool,
+    preserve_current_as: Option<&str>,
+    discard_working_state: bool,
+    confirm_plan: Option<&str>,
+) -> Result<()> {
+    if preserve_current_as.is_some() && discard_working_state {
+        bail!(
+            "CHECKOUT_CHOICE_CONFLICT: --preserve-current-as and --discard-working-state are mutually exclusive"
+        );
+    }
+    if confirm_plan.is_some() && confirm_plan != Some(plan_hash) {
+        bail!("PLAN_STALE: expected --confirm-plan {plan_hash}");
+    }
+    if working_state_modified && preserve_current_as.is_none() {
+        if !discard_working_state {
+            bail!(
+                "WORKING_STATE_MODIFIED: checkout would discard working state; preserve it with --preserve-current-as NAME or approve --discard-working-state --confirm-plan {plan_hash}"
+            );
+        }
+        if confirm_plan != Some(plan_hash) {
+            bail!(
+                "PLAN_CONFIRMATION_REQUIRED: rerun with --discard-working-state --confirm-plan {plan_hash}"
+            );
+        }
+    } else if discard_working_state && confirm_plan != Some(plan_hash) {
+        bail!("PLAN_CONFIRMATION_REQUIRED: expected --confirm-plan {plan_hash}");
+    }
+    Ok(())
+}
+
 fn working_node(report: &SnapshotTreeReport, fingerprints: &SnapshotFingerprints) -> Value {
     json!({
         "kind":"WORKING_STATE",
@@ -6615,6 +6947,42 @@ mod tests {
     }
 
     #[test]
+    fn stored_working_node_surfaces_last_observation_without_claiming_live_freshness() {
+        let observation = SnapshotObservationRecord {
+            observation_id: "observation-1".to_owned(),
+            branch_instance_id: "instance".to_owned(),
+            observed_at: Utc::now(),
+            topology_fingerprint: Some("topology".to_owned()),
+            metadata_fingerprint: Some("metadata".to_owned()),
+            working_fingerprint: Some("working".to_owned()),
+            current_snapshot_uuid: Some("snapshot-1".to_owned()),
+            current_state_modified: Some(true),
+            power_state: Some("POWERED_OFF".to_owned()),
+            session_state: Some("1".to_owned()),
+            attachment_chains: Some(json!(["disk-chain"])),
+            live_tree: None,
+            backend_version: Some("test".to_owned()),
+            classification: ReconcileClassification::Matched,
+            error: None,
+        };
+        let node = stored_working_node(Some(&observation), Some("snapshot-1"));
+        assert_eq!(node.get("modified"), Some(&Value::Bool(true)));
+        assert_eq!(
+            node.get("power_state").and_then(Value::as_str),
+            Some("POWERED_OFF")
+        );
+        assert_eq!(
+            node.get("working_fingerprint").and_then(Value::as_str),
+            Some("working")
+        );
+        assert_eq!(
+            node.get("freshness").and_then(Value::as_str),
+            Some("last_observation")
+        );
+        assert_eq!(node.get("source").and_then(Value::as_str), Some("stored"));
+    }
+
+    #[test]
     fn backend_unavailable_reconcile_is_unknown_repeatable_and_non_destructive() {
         let orchestrator = unavailable_reconcile_orchestrator();
         let before = orchestrator
@@ -6660,6 +7028,150 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn protect_query_and_plan_bound_unprotect_preserve_policy_reasons() {
+        let orchestrator = unavailable_reconcile_orchestrator();
+        let operation = orchestrator
+            .store()
+            .begin_operation(
+                winbranch_state::NewOperation {
+                    project_id: "lab",
+                    branch_id: Some("branch"),
+                    operation: "snapshot.protect",
+                    request: &json!({}),
+                    previous_lifecycle: Some("PLANNED"),
+                    checkpoint: "accepted",
+                    owner_pid: 1,
+                    owner_process_started_at: Some(1),
+                    owner_user_sid: Some("sid"),
+                    safe_state: "NO_SIDE_EFFECTS_STARTED",
+                    cancellable: false,
+                },
+                &["project/lab/branch/branch/snapshots".to_owned()],
+            )
+            .unwrap();
+        orchestrator.set_active_operation(Some(operation.operation_id.clone()));
+        let instance = orchestrator
+            .store()
+            .active_branch_instance("lab", "branch")
+            .unwrap()
+            .unwrap();
+        let snapshot_id = "11111111-1111-1111-1111-111111111111";
+        orchestrator
+            .store()
+            .insert_managed_snapshot(NewManagedSnapshot {
+                snapshot_uuid: snapshot_id,
+                branch_instance_id: &instance.branch_instance_id,
+                vm_uuid: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                parent_snapshot_uuid: None,
+                name: "Protected",
+                vbox_name_at_create: "Protected",
+                user_description: None,
+                role: SnapshotRole::Normal,
+                state_bundle: &json!({"state":"READY"}),
+                attachment_chains: &json!([]),
+                created_operation_id: &operation.operation_id,
+            })
+            .unwrap();
+
+        let invalid_backup = orchestrator
+            .snapshot_protect("lab", Some("branch"), "Protected", Some("missing-backup"))
+            .unwrap_err()
+            .to_string();
+        assert!(invalid_backup.contains("does not exist"));
+        assert!(
+            orchestrator
+                .store()
+                .snapshot_delete_blockers(snapshot_id)
+                .unwrap()
+                .is_empty(),
+            "backup validation must happen before USER protection is written"
+        );
+        let protected = orchestrator
+            .snapshot_protect("lab", Some("branch"), "Protected", None)
+            .unwrap();
+        assert_eq!(protected.blockers.protection_reasons, vec!["USER"]);
+        orchestrator
+            .store()
+            .complete_operation(&operation.operation_id, None)
+            .unwrap();
+        let unprotect_operation = orchestrator
+            .store()
+            .begin_operation(
+                winbranch_state::NewOperation {
+                    project_id: "lab",
+                    branch_id: Some("branch"),
+                    operation: "snapshot.unprotect",
+                    request: &json!({}),
+                    previous_lifecycle: Some("PLANNED"),
+                    checkpoint: "accepted",
+                    owner_pid: 1,
+                    owner_process_started_at: Some(1),
+                    owner_user_sid: Some("sid"),
+                    safe_state: "NO_SIDE_EFFECTS_STARTED",
+                    cancellable: false,
+                },
+                &["project/lab/branch/branch/snapshots".to_owned()],
+            )
+            .unwrap();
+        orchestrator.set_active_operation(Some(unprotect_operation.operation_id.clone()));
+        let queried = orchestrator
+            .snapshot_protections("lab", Some("branch"), snapshot_id)
+            .unwrap();
+        assert_eq!(queried.snapshot.snapshot_uuid, snapshot_id);
+        assert_eq!(queried.blockers.protection_reasons, vec!["USER"]);
+
+        let stale = orchestrator
+            .snapshot_unprotect_plan("lab", Some("branch"), snapshot_id)
+            .unwrap();
+        orchestrator
+            .store()
+            .protect_snapshot(snapshot_id, "ROLE", Some("baseline-policy"))
+            .unwrap();
+        let error = orchestrator
+            .snapshot_unprotect("lab", Some("branch"), snapshot_id, &stale.plan_hash)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("PLAN_STALE"));
+        assert!(
+            orchestrator
+                .store()
+                .snapshot_delete_blockers(snapshot_id)
+                .unwrap()
+                .protection_reasons
+                .contains(&"USER".to_owned())
+        );
+
+        let fresh = orchestrator
+            .snapshot_unprotect_plan("lab", Some("branch"), snapshot_id)
+            .unwrap();
+        let removed = orchestrator
+            .snapshot_unprotect("lab", Some("branch"), snapshot_id, &fresh.plan_hash)
+            .unwrap();
+        assert_eq!(removed.removed_reason, "USER");
+        assert_eq!(
+            removed.blockers.protection_reasons,
+            vec!["ROLE:baseline-policy"]
+        );
+        assert_eq!(removed.receipt.subject_status, "USER_PROTECTION_REMOVED");
+        let checkpoints = orchestrator
+            .store()
+            .operation_events(&operation.operation_id)
+            .unwrap()
+            .into_iter()
+            .map(|event| event.checkpoint)
+            .collect::<Vec<_>>();
+        assert!(checkpoints.contains(&"snapshot_protect_committed".to_owned()));
+        let unprotect_checkpoints = orchestrator
+            .store()
+            .operation_events(&unprotect_operation.operation_id)
+            .unwrap()
+            .into_iter()
+            .map(|event| event.checkpoint)
+            .collect::<Vec<_>>();
+        assert!(unprotect_checkpoints.contains(&"snapshot_unprotect_committed".to_owned()));
     }
 
     #[test]
@@ -6724,6 +7236,42 @@ mod tests {
                 .to_string()
                 .contains("UNSTABLE_LIVE_STATE")
         );
+    }
+
+    #[test]
+    fn checkout_confirmation_rejects_stale_or_ambiguous_choices_before_side_effects() {
+        ensure_snapshot_checkout_confirmation("fresh", false, None, false, None).unwrap();
+        ensure_snapshot_checkout_confirmation("fresh", true, Some("Saved"), false, None).unwrap();
+        ensure_snapshot_checkout_confirmation("fresh", true, None, true, Some("fresh")).unwrap();
+
+        let stale = ensure_snapshot_checkout_confirmation(
+            "fresh",
+            true,
+            Some("Saved"),
+            false,
+            Some("stale"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(stale.contains("PLAN_STALE"));
+        let undecided = ensure_snapshot_checkout_confirmation("fresh", true, None, false, None)
+            .unwrap_err()
+            .to_string();
+        assert!(undecided.contains("WORKING_STATE_MODIFIED"));
+        let unconfirmed = ensure_snapshot_checkout_confirmation("fresh", true, None, true, None)
+            .unwrap_err()
+            .to_string();
+        assert!(unconfirmed.contains("PLAN_CONFIRMATION_REQUIRED"));
+        let conflicting = ensure_snapshot_checkout_confirmation(
+            "fresh",
+            true,
+            Some("Saved"),
+            true,
+            Some("fresh"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(conflicting.contains("CHECKOUT_CHOICE_CONFLICT"));
     }
 
     #[test]

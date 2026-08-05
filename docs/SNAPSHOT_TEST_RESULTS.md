@@ -13,7 +13,7 @@
 | R2 recovery/reconcile | PASS | 실제 process-kill 비중복 복구, 외부 mutation 전체 분류, backend `UNKNOWN` 보존 |
 | R3 materialization verify | PASS | identity/KB/debug/Additions/agent/transport, cold session 안정화와 secret canary |
 | R4 clone/delete/destroy | PASS | CloneTo 5경계 복구, leaf merge, plan-bound destroy와 dependency 해제 |
-| R5 backup/release | PASS | user-path full backup, 독립 re-hash, isolated restore drill, 133-test release gate |
+| R5 backup/release | PASS | user-path full backup, 독립 re-hash, isolated restore drill, 140-test release gate |
 
 ## 2. 구현 중 발견해 수정한 결함
 
@@ -31,8 +31,8 @@
 
 | 명령 | 결과 |
 |---|---|
-| `cargo test --workspace --all-targets` | PASS, 133 passed / 0 failed |
-| `cargo test --release --workspace --all-targets` | PASS, 133 passed / 0 failed |
+| `cargo test --workspace --all-targets` | PASS, 140 passed / 0 failed |
+| `cargo test --release --workspace --all-targets` | PASS, 140 passed / 0 failed |
 | `cargo test --workspace --doc` | PASS |
 | `cargo check --workspace --all-targets` | PASS |
 | `cargo fmt --all -- --check` | PASS |
@@ -94,5 +94,18 @@ disposable clone에서 계측한 대표 mutation:
 - 두 backup VM 모두 snapshot 0개; canonical은 cold `PreTest`, source topology 불변.
 - active clone dependency와 resource lock: 0.
 - 장애 주입 clone 5개 plan-bound destroy로 4,916,391,936 bytes, metrics clone destroy로 2,162,835,456 bytes를 회수했다.
+
+## 8. Snapshot UX 수직 단위 회귀
+
+2026-08-05 UX 리팩터링 뒤 기존 canonical fixture에 mutation 없이 release CLI를 재적용했다.
+
+| 검증 | 결과 | 핵심 증거 |
+|---|---|---|
+| 목적별 view | PASS | available 4개와 audit tombstone 3개를 분리하고 list/tree/current/show renderer 목적이 서로 달랐다. |
+| status/materialization | PASS | `CHECKOUT / VERIFIED / COLD_STRUCTURAL`, age와 live `PoweredOff`, `modified=false`, classification `MATCHED`. |
+| checkout plan | PASS | `Branch-A` 대상 side-effect-free hash `9d9b95...e3a2e7`; 전후 current는 `PreTest` `4a928491...`, PoweredOff로 불변. |
+| protection UX | PASS | `BACKUP_REQUIRED:<backup-id>`와 `USER` 조회, USER-only unprotect plan `27ab34...a66462b6`; confirm 실행은 canonical 보호 보존을 위해 생략. |
+| backup renderer | PASS | 기존 26.9GB payload 독립 re-hash, operation `op-e0b3fd07fcb649c98238018c8ee038b5`; same-volume `physical separation: NO`와 장치 장애 격리 비주장 경고 표시. |
+| 보호 CAS/assurance 회귀 | PASS | invalid backup 선검증, exact blocker transaction CAS, ROLE/BACKUP reason 보존, delete 후 legacy assurance 추론 unit/integration 통과. |
 
 최종 판정은 `SNAPSHOT_IMPLEMENTATION_PLAN.md`의 완료 정의를 충족한다.
