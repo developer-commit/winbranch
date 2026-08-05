@@ -1,7 +1,7 @@
 # WinBranch branch snapshot tree 잔여 구현 계획
 
 작성 기준: 2026-08-05 작업 트리
-상태: **P0 신뢰성 코드 구현 및 자동 회귀 완료, fault/process-kill·실VM release matrix 보완 단계**
+상태: **P0 신뢰성·plan-bound destroy 구현 및 자동/실VM 회귀 완료, fault/process-kill·별도 volume matrix 보완 단계**
 
 이 문서는 branch snapshot tree의 **아직 구현하거나 재검증해야 하는 항목만** 관리한다. 완료된 구현과 테스트 결과는 `IMPLEMENTATION.md`, 상위 진행 현황은 `IMPLEMENTATION_PLAN.md`, 실제 fixture 증거는 `SNAPSHOT_TEST_RESULTS.md`를 기준으로 한다.
 
@@ -24,13 +24,13 @@
 
 | 우선순위 | 범위 | 현재 부족한 점 | 종료 조건 |
 |---|---|---|---|
-| P0 | snapshot crash recovery | dispatcher와 안전한 commit/quarantine 구현, 단계별 process-kill 실물 증거가 부족 | journal intent와 live evidence만으로 commit/quarantine/manual action을 결정 |
-| P0 | reconcile 완성 | `RECOVERABLE` bind와 append-only external drift 구현, 판정표 자동/실물 matrix가 부족 | 판정표 전체와 반복 실행 idempotency 검증 |
+| P0 | snapshot crash recovery | dispatcher와 안전한 commit/quarantine 구현 완료, 단계별 process-kill 실물 증거가 부족 | journal intent와 live evidence만으로 commit/quarantine/manual action을 결정 |
+| P0 | reconcile 완성 | 전체 분류와 반복 idempotency 구현 완료, 외부 mutation/backend unavailable 실물 matrix가 부족 | 외부 mutation과 backend failure 인수 검증 |
 | P0 | artifact provenance | v15 immutable namespace와 operational write 적용 완료 | instance/snapshot/materialization별 immutable namespace 적용 |
-| P0 | checkout/verify hardening | restore 후 transport 재격리·구조/identity/agent 검증 완료, captured KB/debug 대조가 남음 | stale lifecycle·transport·guest state를 VERIFIED로 승격하지 않음 |
+| P0 | checkout/verify hardening | restore 후 transport 재격리와 구조/identity/KB/BCD/Additions/agent 검증 완료 | stale lifecycle·transport·guest state를 VERIFIED로 승격하지 않음 |
 | P1 | migration/transaction | v15 backup/transaction/FK/constraint/fault test 완료 | 실제 fixture migration과 복원 절차 재확인 |
-| P1 | delete/destroy acceptance | leaf delete 성공/merge와 plan-bound destroy 실물 증거가 부족 | current/head/artifact/audit 불변을 실제 VBox에서 입증 |
-| P1 | clone recovery/API | partial target/process-kill recovery와 clone plan API 경계가 미확정 | 중복 target 없이 복구되고 문서/API가 일치 |
+| P1 | delete/destroy acceptance | leaf merge와 plan hash/freshness/receipt 실VM 검증 완료 | 단계별 process-kill 복구 보강 |
+| P1 | clone recovery/API | plan API와 partial-target quarantine 구현 완료, 단계별 process-kill 증거가 부족 | 중복 target 없이 복구되고 문서/API가 일치 |
 | P1 | backup acceptance | 별도 filesystem failure domain이 없어 실물 시험 미실행 | 별도 volume hash verify와 isolated restore drill 통과 |
 | P1 | release matrix | snapshot 단계별 fault/concurrency/process-kill 증거 부족 | 아래 release gate 전체 통과 |
 
@@ -65,7 +65,7 @@
 
 ### 4.2 reconcile 판정 완성
 
-- [ ] DB managed/live match, missing, managed drift, recoverable, orphaned marker, foreign, external drift와 backend unknown의 모든 조합을 구현한다.
+- [x] DB managed/live match, missing, managed drift, recoverable, orphaned marker, foreign, external drift와 backend unknown의 모든 조합을 구현한다.
 - [x] managed UUID의 marker 손상은 ownership을 유지한 `MANAGED_DRIFT`로 처리한다.
 - [x] live-only marker는 matching incomplete intent가 없으면 `ORPHANED_MARKED`로 유지하고 자동 adopt하지 않는다.
 - [x] journal 없는 current/chain 변경은 external-origin `DRIFTED` materialization을 append한다.
@@ -108,9 +108,11 @@
 - [x] disposable fixture에서 managed non-current leaf delete 성공을 실행한다.
 - [x] delete 전후 count, target absence, current UUID, current materialization/head, sibling UUID/parent와 medium merge 결과를 저장한다.
 - [x] delete가 host artifact를 제거하거나 다른 snapshot의 captured/materialization state를 변경하지 않는지 검증한다.
-- [ ] branch destroy에 snapshot tree, active source/target edge, artifact와 예상 보존 row를 포함한 machine-readable plan과 plan hash를 추가한다.
-- [ ] destroy side effect 직전 plan freshness와 dependency를 재검증하고 terminal receipt에 VM/media 삭제와 보존된 audit 범위를 기록한다.
-- [ ] destroy 완료 후 target linked dependency만 해제되고 source snapshot의 다른 protection reason은 유지되는지 검증한다.
+- [x] branch destroy에 snapshot tree, active source/target edge, artifact와 예상 보존 row를 포함한 machine-readable plan과 plan hash를 추가한다.
+- [x] destroy side effect 직전 plan freshness와 dependency를 재검증하고 terminal receipt에 VM/media 삭제와 보존된 audit 범위를 기록한다.
+- [x] destroy 완료 후 target linked dependency만 해제되고 source snapshot의 다른 protection reason은 유지되는지 검증한다.
+
+2026-08-05 재검증: `branch destroy --dry-run`은 operation이나 side effect 없이 `branch-destroy-v1` 계획을 출력한다. disposable linked clone에서 bogus hash는 `PLAN_STALE`로 거부됐고, fresh `--confirm-plan`은 receipt hash 일치, VM/path 제거, target edge 1개 해제와 계획/실제 보존 행 일치를 확인했다. source의 별도 `USER` protection 유지도 state 회귀로 검증했다.
 
 종료 조건: delete/destroy 중단과 재시도에도 VM/media 이외의 감사·artifact 데이터가 손실되지 않고 dependency가 조기에 해제되지 않는다.
 
@@ -145,7 +147,9 @@
 - [ ] separate-volume backup hash verify와 isolated restore drill
 - [x] unrelated VM, sealed base, ISO와 canonical source branch 불변
 - [ ] 각 mutation의 disk before/peak/after 기록과 headroom policy 검토
-- [ ] guest service probe가 제품 PowerShell 정책에 막히는 원인을 해결하거나 허용된 진단 경로로 대체
+- [x] guest service probe가 제품 PowerShell 정책에 막히는 원인을 해결하거나 허용된 진단 경로로 대체
+
+Guest service 상태는 임의 PowerShell을 허용하지 않고 start-and-return의 Guest Additions backend probe와 인증된 LocalSystem agent health/hash 검증으로 대체했다.
 
 ### 7.4 최종 workspace gate
 

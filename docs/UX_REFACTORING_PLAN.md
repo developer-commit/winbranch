@@ -224,7 +224,7 @@ Operation: op-...
 
 ### 4.9 삭제와 artifact 회수
 
-branch destroy는 VM과 differencing media를 안전하게 지우고 host artifact 파일은 보존한다. 하지만 SQLite branch 삭제 transaction은 artifact index 행도 지운다. 결과적으로 보존된 파일이 제품의 `project/branch/VM UUID/recipe hash` 탐색에서 사라진다.
+초기 감사 시 branch destroy는 host artifact 파일을 남기면서 SQLite artifact index 행을 지워 탐색이 끊겼다. 현재 v15 immutable provenance와 plan-bound destroy는 VM/media만 제거하고 branch instance, snapshot/materialization, artifact index와 receipt를 보존한다. 아래 artifact 전용 list/export/prune UX는 별도 후속 범위다.
 
 기대 UX:
 

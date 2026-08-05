@@ -126,7 +126,7 @@ release CLI로 보존 branch UUID `0021912f-bf3a-4568-b603-385fbf20d170`을 실�
 
 ## Branch snapshot tree 구현 상태
 
-2026-08-04 작업 트리에는 base의 단일 `frozen-base` snapshot과 분리된 branch snapshot tree가 구현돼 있다. 첫 release는 `PoweredOff`, non-Saved cold snapshot만 지원하며, VirtualBox UUID/parent/current pointer를 물리적 진실로 사용하고 SQLite에는 ownership, logical name, captured lifecycle, materialization, dependency와 감사 이력을 저장한다.
+2026-08-05 작업 트리에는 base의 단일 `frozen-base` snapshot과 분리된 branch snapshot tree가 구현돼 있다. 첫 release는 `PoweredOff`, non-Saved cold snapshot만 지원하며, VirtualBox UUID/parent/current pointer를 물리적 진실로 사용하고 SQLite에는 ownership, logical name, captured lifecycle, materialization, dependency와 감사 이력을 저장한다.
 
 구현된 범위:
 
@@ -143,7 +143,7 @@ release CLI로 보존 branch UUID `0021912f-bf3a-4568-b603-385fbf20d170`을 실�
 - immutable snapshot 또는 visible `CLONE_ANCHOR`에서 linked/full branch clone
 - linked chain depth와 source pin, full clone source medium UUID/path 독립성 검증
 - clone target UART/NAT 격리, 새 VM/MAC/ownership과 `PENDING` 검증
-- snapshot-aware branch destroy 후 durable instance/snapshot/materialization/clone edge/journal/receipt 보존
+- snapshot-aware branch destroy의 read-only plan/hash, side-effect 직전 freshness 재검증과 durable instance/snapshot/materialization/artifact/clone edge/journal/receipt 보존
 - snapshot-derived ephemeral test, external result atomic commit, return-point restore/verify, disposable destroy와 quarantined-run recovery
 - 별도 failure-domain backup의 full-clone export, manifest/hash 재검증과 isolated restore-drill 구현
 
@@ -152,7 +152,7 @@ release CLI로 보존 branch UUID `0021912f-bf3a-4568-b603-385fbf20d170`을 실�
 snapshot 구현 반영 후 기록된 release gate는 다음과 같다.
 
 - `cargo fmt --all -- --check`: 통과
-- `cargo test --workspace --all-targets`: 110 passed, 0 failed
+- `cargo test --workspace --all-targets`: 118 passed, 0 failed
 - `cargo clippy --workspace --all-targets -- -D warnings`: 통과
 - state 계층에서 migration, case-insensitive name/tombstone, append-only materialization/head, journal idempotency/receipt hash, clone dependency release, backup hash binding, test-run terminal manifest와 destroy audit 검증
 - CLI에서 snapshot tree/clone/test/backup 명령 계약과 global project/state-db 배치 검증
@@ -165,20 +165,21 @@ snapshot 구현 반영 후 기록된 release gate는 다음과 같다.
 - `PreTest` 아래 `Branch-A`, `Branch-B` sibling과 `Branch-B-PostClone` child UUID/parent/current 검증
 - checkout 후 `PENDING` gate와 start-and-return `VERIFIED`, sibling별 file/registry marker 격리 검증
 - historical `Branch-A`의 linked/full clone, source 불변, linked dependency 차단/해제와 full media 독립성 검증
+- linked depth 8 허용/9 거부, managed leaf medium merge와 plan-bound branch destroy receipt 검증
 - ephemeral test 성공과 의도적 실패 모두 외부 결과 확정 후 return point 복귀 및 disposable target destroy
 - 최종 canonical branch는 cold `PreTest`, materialization `VERIFIED`; disposable VM과 active clone dependency는 0
 
-기존 실 VM 인수 시 state DB를 read-only로 확인한 결과는 schema version 14, `integrity_check=ok`, FK 위반 0이며 branch instance 7개 중 ACTIVE 1개/DESTROYED 6개, managed snapshot 7개, materialization 18개, verification 11개, operation event 142개, receipt 57개, RELEASED clone edge 6개였다. 이번 v15 회귀는 임시 SQLite fixture로 수행했으며 canonical 실 VM DB에는 적용하지 않았다.
+현재 canonical DB는 v15 migration과 `integrity_check=ok`, FK 위반 0을 통과했다. 최종 live 감사에는 project-owned base/canonical VM만 남고 disposable VM/path, active operation·resource lock과 active clone dependency는 0이다.
 
 ## Branch snapshot tree 잔여 제한
 
 정상 경로 구현과 위 인수 결과는 완료됐지만 snapshot feature 전체의 완료 정의는 아직 충족하지 않는다.
 
 - snapshot create/checkout/verify/reconcile/delete/clone/backup recovery dispatcher는 journal+live/durable evidence로 commit, 안전한 재실행 또는 quarantine을 결정한다. 각 VirtualBox progress 경계의 실제 process-kill matrix는 아직 부족하다.
-- reconcile의 matching incomplete create `RECOVERABLE` bind와 external `DRIFTED` append/dedup은 구현됐다. 전체 판정표의 자동/실 VM matrix는 남아 있다.
+- reconcile의 전체 분류, matching incomplete create `RECOVERABLE` bind와 external `DRIFTED` append/dedup은 구현됐다. backend unavailable과 외부 mutation 실 VM matrix는 남아 있다.
 - operational collect/driver/screenshot artifact는 branch instance/snapshot/materialization/operation별 immutable provenance namespace를 사용한다.
-- checkout 후 restore가 되살린 UART/NAT와 host debugger/agent transport는 재격리하며 identity/Guest Additions/agent readiness를 검증한다. captured KB/debug state의 live 대조는 남아 있다.
-- managed non-current leaf delete 성공/merge, clone partial-target process-kill, concurrency 전체 matrix의 실물 증거가 부족하다.
+- checkout 후 restore가 되살린 UART/NAT와 host debugger/agent transport는 재격리하며 identity/KB/BCD/Guest Additions/LocalSystem agent readiness를 검증한다.
+- managed non-current leaf delete/merge와 plan-bound destroy는 검증됐고, clone partial-target process-kill과 concurrency 전체 matrix의 실물 증거가 부족하다.
 - host에 filesystem failure domain이 `C:` 하나뿐이어서 별도 volume backup과 isolated restore drill 실물 시험은 실행하지 못했다.
 
 남은 구현 순서와 완료 조건은 `SNAPSHOT_IMPLEMENTATION_PLAN.md`를 단일 기준으로 관리한다.

@@ -663,6 +663,14 @@ pub struct SnapshotDeleteBlockers {
 pub struct BranchDestroyAudit {
     pub branch_instance_id: String,
     pub managed_snapshot_count: u64,
+    pub snapshot_record_count: u64,
+    pub materialization_count: u64,
+    pub verification_count: u64,
+    pub artifact_count: u64,
+    pub protection_reason_count: u64,
+    pub clone_edge_record_count: u64,
+    pub test_run_count: u64,
+    pub backup_count: u64,
     pub active_source_clone_edges: Vec<String>,
     pub active_target_clone_edges: Vec<String>,
 }
@@ -1566,6 +1574,46 @@ impl StateStore {
             [branch_instance_id],
             |row| row.get(0),
         )?;
+        let snapshot_record_count = self.connection.query_row(
+            "SELECT COUNT(*) FROM branch_snapshots WHERE branch_instance_id=?1",
+            [branch_instance_id],
+            |row| row.get(0),
+        )?;
+        let materialization_count = self.connection.query_row(
+            "SELECT COUNT(*) FROM branch_materializations WHERE branch_instance_id=?1",
+            [branch_instance_id],
+            |row| row.get(0),
+        )?;
+        let verification_count = self.connection.query_row(
+            "SELECT COUNT(*) FROM branch_materialization_verifications WHERE materialization_id IN (SELECT materialization_id FROM branch_materializations WHERE branch_instance_id=?1)",
+            [branch_instance_id],
+            |row| row.get(0),
+        )?;
+        let artifact_count = self.connection.query_row(
+            "SELECT COUNT(*) FROM artifacts WHERE branch_instance_id=?1",
+            [branch_instance_id],
+            |row| row.get(0),
+        )?;
+        let protection_reason_count = self.connection.query_row(
+            "SELECT COUNT(*) FROM snapshot_protection_reasons WHERE snapshot_uuid IN (SELECT snapshot_uuid FROM branch_snapshots WHERE branch_instance_id=?1)",
+            [branch_instance_id],
+            |row| row.get(0),
+        )?;
+        let clone_edge_record_count = self.connection.query_row(
+            "SELECT COUNT(*) FROM branch_clone_edges WHERE source_branch_instance_id=?1 OR target_branch_instance_id=?1",
+            [branch_instance_id],
+            |row| row.get(0),
+        )?;
+        let test_run_count = self.connection.query_row(
+            "SELECT COUNT(*) FROM snapshot_test_runs WHERE source_branch_instance_id=?1 OR ephemeral_branch_instance_id=?1",
+            [branch_instance_id],
+            |row| row.get(0),
+        )?;
+        let backup_count = self.connection.query_row(
+            "SELECT COUNT(*) FROM snapshot_backups WHERE branch_instance_id=?1",
+            [branch_instance_id],
+            |row| row.get(0),
+        )?;
         let mut source_statement = self.connection.prepare(
             "SELECT clone_edge_id FROM branch_clone_edges WHERE source_branch_instance_id=?1 AND clone_mode='LINKED' AND dependency_state='ACTIVE' ORDER BY clone_edge_id",
         )?;
@@ -1581,6 +1629,14 @@ impl StateStore {
         Ok(BranchDestroyAudit {
             branch_instance_id: branch_instance_id.to_owned(),
             managed_snapshot_count,
+            snapshot_record_count,
+            materialization_count,
+            verification_count,
+            artifact_count,
+            protection_reason_count,
+            clone_edge_record_count,
+            test_run_count,
+            backup_count,
             active_source_clone_edges,
             active_target_clone_edges,
         })
@@ -3191,6 +3247,21 @@ mod tests {
                 recipe_hash: "recipe",
             })
             .unwrap();
+        store
+            .verify_materialization(
+                &instance,
+                &materialization.materialization_id,
+                VerificationState::Verified,
+                &serde_json::json!({"verified":true}),
+                Some(&operation),
+            )
+            .unwrap();
+        let before_audit = store.branch_destroy_audit(&instance).unwrap();
+        assert_eq!(before_audit.managed_snapshot_count, 1);
+        assert_eq!(before_audit.snapshot_record_count, 1);
+        assert_eq!(before_audit.materialization_count, 1);
+        assert_eq!(before_audit.verification_count, 1);
+        assert_eq!(before_audit.artifact_count, 1);
 
         store
             .destroy_native_branch_record("lab", "branch", &operation)
@@ -3207,15 +3278,12 @@ mod tests {
                 .availability,
             SnapshotAvailability::Deleted
         );
-        let artifact_count: u64 = store
-            .connection
-            .query_row(
-                "SELECT COUNT(*) FROM artifacts WHERE branch_instance_id=?1",
-                [&instance],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(artifact_count, 1);
+        let after_audit = store.branch_destroy_audit(&instance).unwrap();
+        assert_eq!(after_audit.managed_snapshot_count, 0);
+        assert_eq!(after_audit.snapshot_record_count, 1);
+        assert_eq!(after_audit.materialization_count, 1);
+        assert_eq!(after_audit.verification_count, 1);
+        assert_eq!(after_audit.artifact_count, 1);
         assert_eq!(store.foreign_key_violations().unwrap(), 0);
 
         store
@@ -3260,6 +3328,9 @@ mod tests {
                 attachment_chains: &serde_json::json!([]),
                 created_operation_id: &operation,
             })
+            .unwrap();
+        store
+            .protect_snapshot(snapshot_id, "USER", Some("keep-after-target-destroy"))
             .unwrap();
         store
             .ensure_native_branch(NewNativeBranch {
@@ -3318,12 +3389,12 @@ mod tests {
                 .active_source_clone_edges
                 .is_empty()
         );
-        assert!(
-            store
-                .snapshot_delete_blockers(snapshot_id)
-                .unwrap()
-                .is_empty()
+        let remaining_blockers = store.snapshot_delete_blockers(snapshot_id).unwrap();
+        assert_eq!(
+            remaining_blockers.protection_reasons,
+            vec!["USER:keep-after-target-destroy"]
         );
+        assert!(remaining_blockers.active_linked_clone_edges.is_empty());
         assert_eq!(
             store
                 .branch_clone_edge_for_target(&target_instance.branch_instance_id)

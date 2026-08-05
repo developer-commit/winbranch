@@ -5,14 +5,14 @@
 
 ## 1. 현재 판정
 
-계획 체크박스는 시작 40/75(53.3%)에서 현재 52/75(69.3%)로 진행됐다.
+계획 체크박스는 시작 40/75(53.3%)에서 현재 57/75(76.0%)로 진행됐다.
 
 | 범위 | 판정 | 완료 내용 | 남은 핵심 |
 |---|---|---|---|
 | R1 state/migration/artifact | PASS | v15 transaction·backup audit·FK/constraint·provenance | 없음 |
 | R2 recovery/reconcile | PARTIAL | recovery dispatcher, 분류 matrix, 실제 반복 `MATCHED` | backend unavailable·journal별 process-kill |
 | R3 materialization verify | PASS | checkout/clone 구조, identity·KB·BCD·Additions·agent·transport, retry evidence | 없음 |
-| R4 clone/delete/destroy | PARTIAL | linked/full clone, depth 8/9, leaf merge, dependency release·destroy audit | destroy plan hash·freshness, process-kill |
+| R4 clone/delete/destroy | PARTIAL | linked/full clone, depth 8/9, leaf merge, plan-bound destroy·audit | 단계별 process-kill |
 | R5 release/backup | PARTIAL | 자동 gate와 backup 계약 | 별도 volume restore drill, fault/concurrency matrix |
 
 ## 2. 현재 fixture와 보존 로그
@@ -46,11 +46,12 @@ Canonical live topology는 `PreTest(4a928491…)` 아래 `Branch-A(cc55c30b…)`
 | transient verify | 기본 memory reserve 부족 상태에서 start-and-return verify 실행 | PASS; side effect 전 차단, head `PENDING` 유지, retryable evidence와 `--safe` next action 기록; 재시도 성공 |
 | managed leaf delete/merge | 임시 recovery leaf 3개를 각각 dry-run plan hash 확인 후 delete | PASS; live 7→4, tombstone 3개, current UUID·동일 head·siblings·artifact 불변, merge 후 fingerprint evidence 갱신 |
 | linked depth 8/9 | historical source에서 working checkpoint linked chain을 depth 4→8로 구성·각 단계 verify, depth 9 요청 | PASS; depth 8 허용, depth 9는 side effect 전 `LINKED_CLONE_DEPTH_EXCEEDED`, target VM/path 없음 |
+| branch destroy plan/receipt | disposable linked clone에서 `--dry-run`, bogus/fresh `--confirm-plan`, receipt와 보존 행 비교 후 VBox/path 감사 | PASS; bogus hash `PLAN_STALE`, fresh hash/receipt 일치, VM/path 제거, target edge 1개 release, 계획/실제 audit 행 일치 |
 | ephemeral success | disposable clone에서 profile 실행 → 결과 commit → return verify → destroy | PASS; run `snapshot-test-run-28b86d7a-9f2e-41c9-a4e9-b1f3f3fa1884` |
 | ephemeral intentional failure | 실패 profile → 실패 결과 확정 → revert verify → destroy | PASS; terminal `TEST_FAILED`, run `snapshot-test-run-87f0a5c0-9e7f-495d-877c-855a41d6963e` |
 | backup contract | failure-domain 비교, manifest/hash, restore evidence binding 자동 회귀 | PASS |
 | separate-volume backup | 실제 fixed filesystem volume 조사 | `NOT_RUN_ENVIRONMENT_BLOCKED`; C: 외 failure domain 없음 |
-| guest service probe | 제품 PowerShell 경로로 probe | `BLOCKED_BY_POWERSHELL_POLICY`; side effect 전 거부 |
+| guest service probe | start-and-return에서 Guest Additions backend와 인증된 LocalSystem agent health/binary hash 사용 | PASS; 임의 PowerShell 허용 없이 Additions·service readiness 확인 |
 | resource cleanup/invariant | depth 8→4를 제품 `branch destroy --confirm`으로 역순 삭제 후 VBox/status/path 감사 | PASS; 5 VM·약 2.85 GB 회수, target edge 각 1개 release, disposable VM/path 0, Kali/base/canonical 불변 |
 
 실제 migration backup은 `state/winbranch.pre-v15-20260804T155635.168Z.sqlite3`, SHA-256 `fbe11e46e0a1163766cb0478ba2575cb2b3f19057f018834673f6c8b7520f87b`, integrity `ok`다.
@@ -72,4 +73,4 @@ Canonical live topology는 `PreTest(4a928491…)` 아래 `Branch-A(cc55c30b…)`
 
 ## 5. 남은 시험
 
-미완료 핵심은 branch destroy machine-readable plan/hash·freshness receipt, journal 단계별 process-kill, backend unavailable·외부 mutation reconcile, 별도 volume backup/restore drill, concurrency/resource 안정성, PowerShell 정책에 독립적인 guest service probe다.
+미완료 핵심은 snapshot/clone/destroy journal 단계별 process-kill, backend unavailable·외부 mutation reconcile, 별도 volume backup/restore drill과 concurrency/resource 안정성이다.

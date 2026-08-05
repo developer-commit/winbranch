@@ -136,8 +136,12 @@ enum Command {
     /// Compatibility alias for `branch destroy`.
     Destroy {
         branch_id: String,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["dry_run", "confirm_plan"])]
         confirm: bool,
+        #[arg(long, conflicts_with_all = ["confirm", "confirm_plan"])]
+        dry_run: bool,
+        #[arg(long, value_name = "HASH", conflicts_with_all = ["confirm", "dry_run"])]
+        confirm_plan: Option<String>,
     },
 }
 
@@ -309,9 +313,15 @@ enum BranchCommand {
     /// Delete one project-owned branch VM and its differencing media.
     Destroy {
         branch_id: String,
-        /// Required acknowledgement for the destructive operation.
-        #[arg(long)]
+        /// Compatibility acknowledgement; prefer --dry-run followed by --confirm-plan HASH.
+        #[arg(long, conflicts_with_all = ["dry_run", "confirm_plan"])]
         confirm: bool,
+        /// Print the complete machine-readable destroy plan without creating an operation.
+        #[arg(long, conflicts_with_all = ["confirm", "confirm_plan"])]
+        dry_run: bool,
+        /// Execute only if the complete destroy plan still has this hash.
+        #[arg(long, value_name = "HASH", conflicts_with_all = ["confirm", "dry_run"])]
+        confirm_plan: Option<String>,
     },
 }
 
@@ -871,8 +881,21 @@ fn run() -> Result<()> {
                 std::time::Duration::from_secs(timeout_seconds),
             )?),
             Command::Branch {
-                command: BranchCommand::Destroy { branch_id, confirm },
-            } => print(&orchestrator.destroy_branch(project, &branch_id, confirm)?),
+                command:
+                    BranchCommand::Destroy {
+                        branch_id,
+                        confirm,
+                        dry_run,
+                        confirm_plan,
+                    },
+            } => execute_branch_destroy(
+                &orchestrator,
+                project,
+                &branch_id,
+                confirm,
+                dry_run,
+                confirm_plan.as_deref(),
+            ),
             Command::Snapshot { command } => match command {
                 SnapshotCommand::List { branch, live }
                 | SnapshotCommand::Tree { branch, live }
@@ -1135,9 +1158,19 @@ fn run() -> Result<()> {
             Command::Collect { branch } => {
                 print(&orchestrator.collect(project, branch.as_deref())?)
             }
-            Command::Destroy { branch_id, confirm } => {
-                print(&orchestrator.destroy_branch(project, &branch_id, confirm)?)
-            }
+            Command::Destroy {
+                branch_id,
+                confirm,
+                dry_run,
+                confirm_plan,
+            } => execute_branch_destroy(
+                &orchestrator,
+                project,
+                &branch_id,
+                confirm,
+                dry_run,
+                confirm_plan.as_deref(),
+            ),
         }
     })();
     if let Some(relay) = &mut ctrl_c_relay {
@@ -1178,6 +1211,26 @@ fn run() -> Result<()> {
         }
         (None, result) => result,
     }
+}
+
+fn execute_branch_destroy(
+    orchestrator: &NativeOrchestrator,
+    project: &str,
+    branch_id: &str,
+    confirm: bool,
+    dry_run: bool,
+    confirm_plan: Option<&str>,
+) -> Result<()> {
+    if dry_run {
+        return print(&orchestrator.branch_destroy_plan(project, branch_id)?);
+    }
+    if let Some(plan_hash) = confirm_plan {
+        return print(&orchestrator.destroy_branch_with_plan(project, branch_id, plan_hash)?);
+    }
+    if confirm {
+        return print(&orchestrator.destroy_branch(project, branch_id, true)?);
+    }
+    bail!("branch destroy requires --dry-run, --confirm-plan HASH, or --confirm")
 }
 
 fn command_requires_project(command: &Command) -> bool {
@@ -1464,14 +1517,29 @@ fn tracked_operation_spec(
             true,
         )?,
         Command::Branch {
-            command: BranchCommand::Destroy { branch_id, confirm },
+            command: BranchCommand::Destroy { dry_run: true, .. },
         }
-        | Command::Destroy { branch_id, confirm } => tracked_branch_operation_spec(
+        | Command::Destroy { dry_run: true, .. } => return Ok(None),
+        Command::Branch {
+            command:
+                BranchCommand::Destroy {
+                    branch_id,
+                    confirm,
+                    dry_run: false,
+                    confirm_plan,
+                },
+        }
+        | Command::Destroy {
+            branch_id,
+            confirm,
+            dry_run: false,
+            confirm_plan,
+        } => tracked_branch_operation_spec(
             store,
             project,
             Some(branch_id),
             "branch.destroy",
-            json!({"branch": branch_id, "confirm": confirm}),
+            json!({"branch": branch_id, "confirm": confirm, "confirm_plan": confirm_plan}),
             false,
         )?,
         Command::Snapshot { command } => match command {
@@ -3114,10 +3182,49 @@ mod tests {
             Command::Branch {
                 command: BranchCommand::Destroy {
                     branch_id,
-                    confirm: true
+                    confirm: true,
+                    ..
                 }
             } if branch_id == "branch-1"
         ));
+        let destroy_plan =
+            Cli::try_parse_from(["winbranch", "branch", "destroy", "branch-1", "--dry-run"])
+                .expect("branch destroy dry-run plan is accepted");
+        assert!(matches!(
+            destroy_plan.command,
+            Command::Branch {
+                command: BranchCommand::Destroy { dry_run: true, .. }
+            }
+        ));
+        let destroy_confirm_plan = Cli::try_parse_from([
+            "winbranch",
+            "branch",
+            "destroy",
+            "branch-1",
+            "--confirm-plan",
+            "abc123",
+        ])
+        .expect("branch destroy plan hash confirmation is accepted");
+        assert!(matches!(
+            destroy_confirm_plan.command,
+            Command::Branch {
+                command: BranchCommand::Destroy {
+                    confirm_plan: Some(hash),
+                    ..
+                }
+            } if hash == "abc123"
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "winbranch",
+                "branch",
+                "destroy",
+                "branch-1",
+                "--dry-run",
+                "--confirm",
+            ])
+            .is_err()
+        );
         let legacy_destroy = Cli::try_parse_from(["winbranch", "destroy", "branch-1", "--confirm"])
             .expect("legacy top-level destroy alias remains accepted");
         assert!(matches!(legacy_destroy.command, Command::Destroy { .. }));

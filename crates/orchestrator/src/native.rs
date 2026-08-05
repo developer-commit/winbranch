@@ -34,7 +34,10 @@ use winbranch_hypervisor::{
     NatRedirectRule, OwnedMachineDeleteSpec, ProgressReport, SerialPortState, SnapshotResult,
     UnattendedInstallRequest, discover_isos,
 };
-use winbranch_state::{IsoFingerprint, IsoResource, NewNativeBase, NewNativeBranch, StateStore};
+use winbranch_state::{
+    BranchDestroyAudit, IsoFingerprint, IsoResource, NewNativeBase, NewNativeBranch,
+    NewOperationReceipt, OperationReceiptRecord, StateStore,
+};
 
 const GUEST_CREDENTIAL_KIND: &str = "guest-admin";
 const AGENT_TCP_CREDENTIAL_KIND: &str = "agent-tcp";
@@ -43,6 +46,7 @@ const WINDOWS_10_2004_STANDALONE_SSU: &str = "KB5005260";
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 const MAX_EXCHANGE_FILES: usize = 10_000;
 const MAX_EXCHANGE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const BRANCH_DESTROY_POLICY_VERSION: &str = "branch-destroy-v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IsoScanReport {
@@ -317,6 +321,60 @@ pub struct DestroyReport {
     pub branch_instance_id: Option<String>,
     pub preserved_snapshot_records: u64,
     pub released_clone_edges: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BranchDestroySnapshotNode {
+    pub snapshot_uuid: String,
+    pub parent_snapshot_uuid: Option<String>,
+    pub name: String,
+    pub availability: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BranchDestroyPreservedRows {
+    pub branch_instances: u64,
+    pub snapshot_records: u64,
+    pub materializations: u64,
+    pub verifications: u64,
+    pub artifacts: u64,
+    pub clone_edges: u64,
+    pub test_runs: u64,
+    pub backups: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BranchDestroyPlan {
+    pub schema_version: u32,
+    pub policy_version: String,
+    pub project: String,
+    pub branch_id: String,
+    pub branch_instance_id: String,
+    pub vm_uuid: String,
+    pub clone_name: String,
+    pub recipe_hash: String,
+    pub machine_registered: bool,
+    pub machine_state: Option<MachineStateInfo>,
+    pub resource_directory: PathBuf,
+    pub estimated_reclaimed_bytes: u64,
+    pub snapshot_tree: Vec<BranchDestroySnapshotNode>,
+    pub audit: BranchDestroyAudit,
+    pub expected_preserved_rows: BranchDestroyPreservedRows,
+    pub blockers: Vec<String>,
+    pub plan_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BranchDestroyReport {
+    pub schema_version: u32,
+    pub plan: BranchDestroyPlan,
+    pub reclaimed_bytes: u64,
+    pub delete_progress: Option<ProgressReport>,
+    pub cleanup_complete: bool,
+    pub resource_directory: PathBuf,
+    pub released_clone_edges: Vec<String>,
+    pub preserved_after: BranchDestroyAudit,
+    pub receipt: Option<OperationReceiptRecord>,
 }
 
 enum KbCandidateSelection {
@@ -2556,16 +2614,7 @@ impl NativeOrchestrator {
             .data)
     }
 
-    pub fn destroy_branch(
-        &self,
-        project: &str,
-        branch_id: &str,
-        confirm: bool,
-    ) -> Result<DestroyReport> {
-        self.operation_checkpoint("branch_destroy_preflight")?;
-        if !confirm {
-            bail!("branch destroy requires --confirm");
-        }
+    pub fn branch_destroy_plan(&self, project: &str, branch_id: &str) -> Result<BranchDestroyPlan> {
         validate_identifier("project", project)?;
         validate_identifier("branch", branch_id)?;
         let branch = self
@@ -2585,29 +2634,14 @@ impl NativeOrchestrator {
         let destroy_audit = self
             .store
             .branch_destroy_audit(&instance.branch_instance_id)?;
-        if !destroy_audit.active_source_clone_edges.is_empty() {
-            bail!(
-                "SNAPSHOT_PROTECTED: branch destroy is blocked by active linked-clone dependencies {:?}",
-                destroy_audit.active_source_clone_edges
-            );
-        }
-        if vm_uuid.eq_ignore_ascii_case("e0b26239-4e20-4e3d-bff0-e44798844d54") {
-            bail!("refusing to delete the unrelated Kali VM");
-        }
-        if branch.host_debugger_state != "STOPPED" || branch.windbg_pid.is_some() {
-            bail!("stop the branch WinDbg process before destroying the VM");
-        }
         let backend = (self.backend_factory)()?;
         let machine_registered = backend
             .list_machines()?
             .iter()
-            .any(|machine| machine.id == vm_uuid);
-        if machine_registered {
-            let state = backend.machine_state(&vm_uuid)?;
-            if (!state.powered_off && !state.aborted) || state.saved {
-                bail!("branch destroy requires cold PoweredOff or failed Aborted state");
-            }
-        }
+            .any(|machine| machine.id.eq_ignore_ascii_case(&vm_uuid));
+        let machine_state = machine_registered
+            .then(|| backend.machine_state(&vm_uuid))
+            .transpose()?;
         let resource_directory = self
             .workspace
             .join("state")
@@ -2631,10 +2665,135 @@ impl NativeOrchestrator {
         } else {
             0
         };
-        let delete_progress = if machine_registered {
+        let snapshot_tree = self
+            .store
+            .managed_snapshots(&instance.branch_instance_id)?
+            .into_iter()
+            .map(|snapshot| BranchDestroySnapshotNode {
+                snapshot_uuid: snapshot.snapshot_uuid,
+                parent_snapshot_uuid: snapshot.parent_snapshot_uuid,
+                name: snapshot.name,
+                availability: snapshot.availability.to_string(),
+            })
+            .collect::<Vec<_>>();
+        let expected_preserved_rows = branch_destroy_preserved_rows(&destroy_audit);
+        let mut blockers = Vec::new();
+        if !destroy_audit.active_source_clone_edges.is_empty() {
+            blockers.push(format!(
+                "SNAPSHOT_PROTECTED: active source linked-clone dependencies {:?}",
+                destroy_audit.active_source_clone_edges
+            ));
+        }
+        if vm_uuid.eq_ignore_ascii_case("e0b26239-4e20-4e3d-bff0-e44798844d54") {
+            blockers.push("UNRELATED_VM: refusing to delete the Kali VM".to_owned());
+        }
+        if branch.host_debugger_state != "STOPPED" || branch.windbg_pid.is_some() {
+            blockers.push("DEBUGGER_ACTIVE: stop WinDbg before destroying the VM".to_owned());
+        }
+        if machine_state
+            .as_ref()
+            .is_some_and(|state| (!state.powered_off && !state.aborted) || state.saved)
+        {
+            blockers.push(
+                "VM_NOT_COLD: destroy requires PoweredOff or failed Aborted, never Saved"
+                    .to_owned(),
+            );
+        }
+        let plan_hash = content_hash(&json!({
+            "policy_version":BRANCH_DESTROY_POLICY_VERSION,
+            "project":project,
+            "branch_id":branch_id,
+            "branch_instance_id":instance.branch_instance_id,
+            "vm_uuid":vm_uuid,
+            "clone_name":branch.clone_name,
+            "recipe_hash":branch.recipe_hash,
+            "machine_registered":machine_registered,
+            "machine_state":machine_state,
+            "resource_directory":validated_directory,
+            "estimated_reclaimed_bytes":reclaimed_bytes,
+            "snapshot_tree":snapshot_tree,
+            "audit":destroy_audit,
+            "expected_preserved_rows":expected_preserved_rows,
+            "blockers":blockers,
+        }))?;
+        Ok(BranchDestroyPlan {
+            schema_version: 1,
+            policy_version: BRANCH_DESTROY_POLICY_VERSION.to_owned(),
+            project: project.to_owned(),
+            branch_id: branch_id.to_owned(),
+            branch_instance_id: instance.branch_instance_id,
+            vm_uuid,
+            clone_name: branch.clone_name,
+            recipe_hash: branch.recipe_hash,
+            machine_registered,
+            machine_state,
+            resource_directory: validated_directory,
+            estimated_reclaimed_bytes: reclaimed_bytes,
+            snapshot_tree,
+            audit: destroy_audit,
+            expected_preserved_rows,
+            blockers,
+            plan_hash,
+        })
+    }
+
+    pub fn destroy_branch(
+        &self,
+        project: &str,
+        branch_id: &str,
+        confirm: bool,
+    ) -> Result<BranchDestroyReport> {
+        if !confirm {
+            bail!("branch destroy requires --dry-run, --confirm-plan HASH, or --confirm");
+        }
+        let plan = self.branch_destroy_plan(project, branch_id)?;
+        self.destroy_branch_with_plan(project, branch_id, &plan.plan_hash)
+    }
+
+    pub fn destroy_branch_with_plan(
+        &self,
+        project: &str,
+        branch_id: &str,
+        confirm_plan: &str,
+    ) -> Result<BranchDestroyReport> {
+        self.operation_checkpoint("branch_destroy_preflight")?;
+        let operation_id = self.active_operation_id()?;
+        let plan = self.branch_destroy_plan(project, branch_id)?;
+        if confirm_plan != plan.plan_hash {
+            bail!("PLAN_STALE: expected --confirm-plan {}", plan.plan_hash);
+        }
+        if !plan.blockers.is_empty() {
+            bail!("BRANCH_DESTROY_BLOCKED: {}", plan.blockers.join("; "));
+        }
+        self.store.append_operation_event(
+            &operation_id,
+            "INTENT",
+            "branch_destroy_plan_verified",
+            &serde_json::to_value(&plan)?,
+            Some(&plan.plan_hash),
+            Some("branch-destroy-intent"),
+        )?;
+
+        let fresh_plan = self.branch_destroy_plan(project, branch_id)?;
+        if fresh_plan.plan_hash != plan.plan_hash {
+            bail!(
+                "PLAN_STALE: branch destroy inputs changed before side effect; expected {}",
+                fresh_plan.plan_hash
+            );
+        }
+        self.store.append_operation_event(
+            &operation_id,
+            "SIDE_EFFECT_REQUESTED",
+            "branch_destroy_vbox_requested",
+            &json!({"vm_uuid":plan.vm_uuid,"resource_directory":plan.resource_directory}),
+            Some(&plan.plan_hash),
+            Some("branch-destroy-requested"),
+        )?;
+        let backend = (self.backend_factory)()?;
+        let delete_progress = if plan.machine_registered {
             Some(backend.delete_owned_machine(&OwnedMachineDeleteSpec {
-                machine_id: vm_uuid.clone(),
-                expected_name: branch.clone_name.clone(),
+                machine_id: plan.vm_uuid.clone(),
+                expected_name: plan.clone_name.clone(),
                 allowed_groups: vec![
                     "/WinBranch/Branches".to_owned(),
                     "/WinBranch/Templates".to_owned(),
@@ -2643,31 +2802,114 @@ impl NativeOrchestrator {
                 ownership_key: "WinBranch/Ownership".to_owned(),
                 expected_ownership_value: format!(
                     "winbranch/{project}/branch/{branch_id}/{}",
-                    branch.recipe_hash
+                    plan.recipe_hash
                 ),
             })?)
         } else {
             None
         };
-        if validated_directory.exists() {
-            fs::remove_dir_all(&validated_directory)?;
+        let machine_registered_after = backend
+            .list_machines()?
+            .iter()
+            .any(|machine| machine.id.eq_ignore_ascii_case(&plan.vm_uuid));
+        if machine_registered_after {
+            bail!("BRANCH_DESTROY_INCOMPLETE: owned VM remains registered after delete");
         }
-        let operation_id = self.active_operation_id()?;
+        self.store.append_operation_event(
+            &operation_id,
+            "SIDE_EFFECT_OBSERVED",
+            "branch_destroy_vbox_observed",
+            &json!({"vm_uuid":plan.vm_uuid,"machine_registered":false,"delete_progress":delete_progress}),
+            Some(&plan.plan_hash),
+            Some("branch-destroy-observed"),
+        )?;
+        if plan.resource_directory.exists() {
+            fs::remove_dir_all(&plan.resource_directory)?;
+        }
+        if plan.resource_directory.exists() {
+            bail!("BRANCH_DESTROY_INCOMPLETE: resource directory still exists");
+        }
         self.store
             .destroy_native_branch_record(project, branch_id, &operation_id)?;
-        Ok(DestroyReport {
-            project: project.to_owned(),
-            resource_kind: "branch".to_owned(),
-            resource_id: branch_id.to_owned(),
-            vm_uuid,
-            reclaimed_bytes,
+        let preserved_after = self.store.branch_destroy_audit(&plan.branch_instance_id)?;
+        let actual_preserved_rows = branch_destroy_preserved_rows(&preserved_after);
+        if actual_preserved_rows != plan.expected_preserved_rows {
+            bail!(
+                "BRANCH_DESTROY_AUDIT_MISMATCH: expected preserved rows {:?}, observed {:?}",
+                plan.expected_preserved_rows,
+                actual_preserved_rows
+            );
+        }
+        if preserved_after.managed_snapshot_count != 0
+            || !preserved_after.active_source_clone_edges.is_empty()
+            || !preserved_after.active_target_clone_edges.is_empty()
+        {
+            bail!(
+                "BRANCH_DESTROY_AUDIT_MISMATCH: snapshots or dependencies remain active after destroy"
+            );
+        }
+        let operation = self
+            .store
+            .operation(&operation_id)?
+            .ok_or_else(|| anyhow!("active branch destroy operation disappeared"))?;
+        let receipt = if operation.operation == "branch.destroy" {
+            let request_hash = content_hash(&serde_json::to_value(&plan)?)?;
+            Some(self.store.create_operation_receipt(NewOperationReceipt {
+                operation_id: &operation_id,
+                outcome: "SUCCEEDED",
+                subject_status: "DESTROYED",
+                request_hash: &request_hash,
+                plan_hash: Some(&plan.plan_hash),
+                before: &json!({
+                    "machine_registered":plan.machine_registered,
+                    "machine_state":plan.machine_state,
+                    "resource_directory":plan.resource_directory,
+                    "estimated_reclaimed_bytes":plan.estimated_reclaimed_bytes,
+                    "snapshot_tree":plan.snapshot_tree,
+                    "audit":plan.audit,
+                }),
+                after: &json!({
+                    "machine_registered":false,
+                    "resource_directory_exists":false,
+                    "branch_instance_status":"DESTROYED",
+                    "audit":preserved_after,
+                }),
+                changes: &json!({
+                    "vm_and_media_deleted":plan.machine_registered,
+                    "resource_directory_deleted":true,
+                    "released_target_clone_edges":plan.audit.active_target_clone_edges,
+                    "preserved_rows":actual_preserved_rows,
+                }),
+                warnings: &json!([
+                    "immutable artifact files and durable audit rows were preserved"
+                ]),
+                next_actions: &json!([]),
+            })?)
+        } else {
+            None
+        };
+        self.store.append_operation_event(
+            &operation_id,
+            "DB_COMMITTED",
+            "branch_destroy_db_committed",
+            &json!({
+                "branch_instance_id":plan.branch_instance_id,
+                "receipt_id":receipt.as_ref().map(|value| &value.receipt_id),
+                "preserved_rows":actual_preserved_rows,
+            }),
+            Some(&plan.plan_hash),
+            Some("branch-destroy-db-committed"),
+        )?;
+        Ok(BranchDestroyReport {
+            schema_version: 1,
+            reclaimed_bytes: plan.estimated_reclaimed_bytes,
             delete_progress,
             cleanup_complete: true,
-            next_step: None,
-            resource_directory: validated_directory,
-            branch_instance_id: Some(instance.branch_instance_id),
-            preserved_snapshot_records: destroy_audit.managed_snapshot_count,
-            released_clone_edges: destroy_audit.active_target_clone_edges,
+            resource_directory: plan.resource_directory.clone(),
+            released_clone_edges: plan.audit.active_target_clone_edges.clone(),
+            plan,
+            preserved_after,
+            receipt,
         })
     }
 
@@ -6909,6 +7151,19 @@ fn validate_owned_resource_directory_allow_missing(
         );
     }
     Ok(root.join(expected_leaf))
+}
+
+fn branch_destroy_preserved_rows(audit: &BranchDestroyAudit) -> BranchDestroyPreservedRows {
+    BranchDestroyPreservedRows {
+        branch_instances: 1,
+        snapshot_records: audit.snapshot_record_count,
+        materializations: audit.materialization_count,
+        verifications: audit.verification_count,
+        artifacts: audit.artifact_count,
+        clone_edges: audit.clone_edge_record_count,
+        test_runs: audit.test_run_count,
+        backups: audit.backup_count,
+    }
 }
 
 fn directory_size(directory: &Path) -> Result<u64> {

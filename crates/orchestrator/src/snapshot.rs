@@ -227,7 +227,7 @@ pub struct SnapshotTestReport {
     pub result_path: String,
     pub result_sha256: String,
     pub revert_evidence: Value,
-    pub destroy: crate::DestroyReport,
+    pub destroy: crate::BranchDestroyReport,
     pub receipt: OperationReceiptRecord,
 }
 

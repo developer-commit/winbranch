@@ -147,9 +147,9 @@ approval fingerprint는 requested KB, immutable branch recipe hash, 설치 호�
 | `driver collect` | 아니요 | 아니요 | guest staging, artifact 교체 |
 | `collect` | 아니요 | 아니요 | system artifact와 manifest 교체 |
 | screenshot/file exchange | 아니요 | 아니요 | 명시한 host 파일 변경 가능 |
-| `branch destroy` | record 삭제 | 관련 capability 삭제 | VM/media와 현재 artifact index 삭제 |
+| `branch destroy` | active record 제거, instance audit 보존 | target linked dependency만 해제 | plan/hash 확인 후 VM/media만 삭제; snapshot/materialization/artifact/receipt 보존 |
 
-마지막 행의 artifact 장기 보존은 아직 Phase 4 범위다. branch를 삭제하기 전에 필요한 artifact를 workspace 밖의 보존 위치로 복사하고 manifest/hash를 함께 보관한다.
+`branch destroy --dry-run`의 snapshot tree, dependency와 보존 예정 행을 확인하고 `--confirm-plan HASH`로 실행한다. artifact 파일과 immutable provenance row는 destroy와 branch ID 재사용 뒤에도 유지한다.
 
 ## 4. status 사용법
 
