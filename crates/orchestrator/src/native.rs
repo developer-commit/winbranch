@@ -175,6 +175,16 @@ pub struct BranchStartReport {
     pub memory_policy: HostMemoryPolicyReport,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SnapshotGuestStateReport {
+    pub(crate) identity: Value,
+    pub(crate) windows: WindowsIdentityProfile,
+    pub(crate) kb_verification: Option<Value>,
+    pub(crate) guest_debug_enabled: bool,
+    pub(crate) debug_status: String,
+    pub(crate) agent_transport_status: Value,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct HostMemoryPolicyReport {
     pub guest_memory_mb: u64,
@@ -1474,6 +1484,98 @@ impl NativeOrchestrator {
             guest_additions,
             agent_health,
             memory_policy,
+        })
+    }
+
+    pub(crate) fn snapshot_guest_state_with_backend(
+        &self,
+        backend: &dyn HypervisorBackend,
+        project: &str,
+        branch_id: &str,
+    ) -> Result<SnapshotGuestStateReport> {
+        let branch = self
+            .store
+            .native_branch(project, branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} does not exist"))?;
+        let vm_uuid = branch
+            .vm_uuid
+            .as_deref()
+            .ok_or_else(|| anyhow!("branch VM UUID is missing"))?;
+        let machine_state = backend.machine_state(vm_uuid)?;
+        if !machine_state.running || machine_state.saved {
+            bail!("snapshot guest expected-state verification requires a Running non-Saved VM");
+        }
+        let base = self
+            .store
+            .native_base(project, &branch.base_id)?
+            .ok_or_else(|| anyhow!("branch base {} is missing", branch.base_id))?;
+        let base_spec: BaseSpec = serde_json::from_value(base.spec)?;
+        let credential = self.ensure_credential(
+            &base_spec.windows.credential_id,
+            &base_spec.windows.username,
+        )?;
+        let password = self.credential_password(&base_spec.windows.credential_id)?;
+        let authentication = GuestAuthentication {
+            machine_id: vm_uuid,
+            user: credential
+                .username
+                .as_deref()
+                .unwrap_or(&base_spec.windows.username),
+            password: &password,
+        };
+        let identity = self
+            .agent_service_call(
+                backend,
+                &authentication,
+                "identity",
+                Value::Null,
+                Duration::from_secs(120),
+            )?
+            .data;
+        let kb_verification = branch
+            .kb_number
+            .as_deref()
+            .map(|kb| -> Result<Value> {
+                let verification = self
+                    .agent_service_call(
+                        backend,
+                        &authentication,
+                        "update.verify",
+                        json!({"kb":kb}),
+                        Duration::from_secs(600),
+                    )?
+                    .data;
+                if !kb_verification_succeeded(&verification, kb)? {
+                    bail!("MATERIALIZATION_DRIFT: live guest no longer verifies {kb}");
+                }
+                Ok(verification)
+            })
+            .transpose()?;
+        let debug_status = self.agent_service_call(
+            backend,
+            &authentication,
+            "debug.status",
+            Value::Null,
+            Duration::from_secs(120),
+        )?;
+        let guest_debug_enabled = parse_bcd_debug_enabled(&debug_status.stdout)?;
+        let agent_transport_status = self
+            .agent_service_call(
+                backend,
+                &authentication,
+                "control.tcp.status",
+                Value::Null,
+                Duration::from_secs(120),
+            )?
+            .data;
+        drop(password);
+        Ok(SnapshotGuestStateReport {
+            windows: windows_identity_profile(&identity),
+            identity,
+            kb_verification,
+            guest_debug_enabled,
+            debug_status: debug_status.stdout,
+            agent_transport_status,
         })
     }
 
@@ -6717,6 +6819,25 @@ fn guest_additions_ready(info: &GuestAdditionsInfo) -> bool {
         && (info.guest_control_active || info.run_level >= 3)
 }
 
+fn parse_bcd_debug_enabled(output: &str) -> Result<bool> {
+    output
+        .lines()
+        .find_map(|line| {
+            let fields = line.split_whitespace().collect::<Vec<_>>();
+            (fields
+                .first()
+                .is_some_and(|field| field.eq_ignore_ascii_case("debug")))
+            .then(|| fields.last().copied())
+            .flatten()
+        })
+        .and_then(|value| match value.to_ascii_lowercase().as_str() {
+            "yes" => Some(true),
+            "no" => Some(false),
+            _ => None,
+        })
+        .ok_or_else(|| anyhow!("debug.status did not report an unambiguous BCD debug Yes/No state"))
+}
+
 fn collect_yaml_files(directory: &Path, results: &mut Vec<PathBuf>) -> Result<()> {
     if !directory.is_dir() {
         return Ok(());
@@ -10096,6 +10217,14 @@ windows: { username: vmadmin, credential_id: lab-admin }
         assert!(implementation.contains("branch/{branch_id}"));
         assert!(implementation.contains("initial_state.saved"));
         assert!(implementation.contains("owned_force_power_off"));
+    }
+
+    #[test]
+    fn bcd_debug_parser_requires_an_explicit_yes_or_no_value() {
+        assert!(parse_bcd_debug_enabled("debug                  Yes\r\n").unwrap());
+        assert!(!parse_bcd_debug_enabled("debug                  No\r\n").unwrap());
+        assert!(parse_bcd_debug_enabled("debug                  Maybe\r\n").is_err());
+        assert!(parse_bcd_debug_enabled("identifier {current}\r\n").is_err());
     }
 
     #[test]

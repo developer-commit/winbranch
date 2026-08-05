@@ -579,7 +579,16 @@ enum FileCommand {
 }
 
 fn main() {
-    if let Err(error) = run() {
+    let worker = std::thread::Builder::new()
+        .name("winbranch-cli".to_owned())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(run)
+        .expect("failed to start WinBranch CLI worker");
+    let result = match worker.join() {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    };
+    if let Err(error) = result {
         eprintln!("error: {error:#}");
         std::process::exit(1);
     }

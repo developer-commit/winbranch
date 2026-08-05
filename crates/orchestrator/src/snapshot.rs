@@ -13,8 +13,9 @@ use std::{
 use winbranch_domain::{NativeBranchState, content_hash, sha256_file};
 use winbranch_hypervisor::{
     BranchCloneMode, BranchCloneResult, BranchSnapshotNode, CloneBranchSnapshotSpec,
-    DeleteBranchSnapshotSpec, HypervisorBackend, RestoreBranchSnapshotSpec, SnapshotDeleteResult,
-    SnapshotRestoreResult, SnapshotTreeReport, StorageAttachment, TakeBranchSnapshotSpec,
+    DeleteBranchSnapshotSpec, GuestAdditionsInfo, HypervisorBackend, RestoreBranchSnapshotSpec,
+    SnapshotDeleteResult, SnapshotRestoreResult, SnapshotTreeReport, StorageAttachment,
+    TakeBranchSnapshotSpec,
 };
 use winbranch_state::{
     BranchCloneEdgeRecord, BranchInstanceRecord, BranchInstanceStatus, ManagedSnapshotRecord,
@@ -382,7 +383,7 @@ impl NativeOrchestrator {
         } else {
             SnapshotRole::Normal
         };
-        let state_bundle = snapshot_state_bundle(&context);
+        let state_bundle = self.snapshot_state_bundle(&context)?;
         let marker = SnapshotMarker {
             contract: SNAPSHOT_CONTRACT.to_owned(),
             branch_instance_id: context.instance.branch_instance_id.clone(),
@@ -568,7 +569,7 @@ impl NativeOrchestrator {
                 recipe_hash: source.branch.recipe_hash.clone(),
                 operation_id: operation_id.clone(),
             };
-            let state_bundle = snapshot_state_bundle(&source);
+            let state_bundle = self.snapshot_state_bundle(&source)?;
             self.store().append_operation_event(
                 &operation_id,
                 "INTENT",
@@ -886,7 +887,7 @@ impl NativeOrchestrator {
     ) -> Result<SnapshotCheckoutReport> {
         let operation_id = self.active_operation_id()?;
         let context = self.snapshot_context(project, requested_branch)?;
-        self.ensure_snapshot_mutation_allowed(&context)?;
+        self.ensure_snapshot_checkout_allowed(&context)?;
         let target = self
             .store()
             .resolve_snapshot_ref(&context.instance.branch_instance_id, reference)?;
@@ -916,6 +917,7 @@ impl NativeOrchestrator {
         let before_fingerprints = snapshot_fingerprints(&before)?;
         self.ensure_live_mutation_safe(&context, &before, &before_fingerprints, true)?;
         let disk = observe_and_require_disk_headroom(&before.working_attachments)?;
+        let disk_binding = disk_plan_binding(&disk);
         let plan_hash = content_hash(&json!({
             "policy": SNAPSHOT_POLICY_VERSION,
             "branch_instance_id": context.instance.branch_instance_id,
@@ -924,7 +926,7 @@ impl NativeOrchestrator {
             "working_modified": before.current_state_modified,
             "preserve_current_as": preserve_current_as,
             "discard_working_state": discard_working_state,
-            "disk": disk,
+            "disk": disk_binding,
         }))?;
         let plan = SnapshotCheckoutPlan {
             schema_version: 1,
@@ -1002,7 +1004,7 @@ impl NativeOrchestrator {
                 vbox_name_at_create: &live.name,
                 user_description: Some("checkout working-state preservation point"),
                 role: SnapshotRole::Normal,
-                state_bundle: &snapshot_state_bundle(&context),
+                state_bundle: &self.snapshot_state_bundle(&context)?,
                 attachment_chains: &serde_json::to_value(&live.attachments)?,
                 created_operation_id: &operation_id,
             })?;
@@ -1137,13 +1139,42 @@ impl NativeOrchestrator {
         if materialization.verification_state == VerificationState::Verified {
             bail!("materialization is already VERIFIED");
         }
+        if materialization.verification_state == VerificationState::Drifted {
+            bail!(
+                "MATERIALIZATION_DRIFT_STICKY: checkout a managed snapshot to create a new PENDING materialization before verification"
+            );
+        }
         if materialization.origin == MaterializationOrigin::Clone && !start_and_return {
             bail!(
                 "CLONE_GUEST_VERIFY_REQUIRED: cloned branches require `snapshot verify --start-and-return`"
             );
         }
-        let backend = self.connect_backend()?;
-        let live = stable_live_tree(backend.as_ref(), &context.vm_uuid)?;
+        let backend = match self.connect_backend() {
+            Ok(backend) => backend,
+            Err(error) => {
+                self.record_materialization_retry(
+                    &context,
+                    &materialization,
+                    &operation_id,
+                    "backend_connect",
+                    &error,
+                )?;
+                return Err(error);
+            }
+        };
+        let live = match stable_live_tree(backend.as_ref(), &context.vm_uuid) {
+            Ok(live) => live,
+            Err(error) => {
+                self.record_materialization_retry(
+                    &context,
+                    &materialization,
+                    &operation_id,
+                    "cold_live_read",
+                    &error,
+                )?;
+                return Err(error);
+            }
+        };
         let fingerprints = snapshot_fingerprints(&live)?;
         let retry_after_managed_guest_start = materialization.origin
             == MaterializationOrigin::Clone
@@ -1166,11 +1197,26 @@ impl NativeOrchestrator {
                 return Err(error);
             }
         };
-        let cold_serial = backend.serial_port_state(&context.vm_uuid)?;
-        let cold_redirects = backend.nat_redirects(&context.vm_uuid)?;
-        let stored_transport = self
-            .store()
-            .branch_agent_transport(project, &context.branch_id)?;
+        let (cold_serial, cold_redirects, stored_transport) = match (|| -> Result<_> {
+            Ok((
+                backend.serial_port_state(&context.vm_uuid)?,
+                backend.nat_redirects(&context.vm_uuid)?,
+                self.store()
+                    .branch_agent_transport(project, &context.branch_id)?,
+            ))
+        })() {
+            Ok(transport) => transport,
+            Err(error) => {
+                self.record_materialization_retry(
+                    &context,
+                    &materialization,
+                    &operation_id,
+                    "cold_transport_read",
+                    &error,
+                )?;
+                return Err(error);
+            }
+        };
         if cold_serial.enabled
             || !cold_redirects.is_empty()
             || stored_transport.as_ref().is_some_and(|value| value.enabled)
@@ -1208,6 +1254,9 @@ impl NativeOrchestrator {
 
         let mut guest_identity = None;
         let mut guest_evidence = json!({"mode":"cold-structural"});
+        let mut guest_additions = None;
+        let mut agent_health = None;
+        let mut guest_runtime = None;
         if start_and_return {
             self.store().append_operation_event(
                 &operation_id,
@@ -1217,25 +1266,57 @@ impl NativeOrchestrator {
                 Some(&fingerprints.working),
                 Some("snapshot-verify-start-requested"),
             )?;
-            let start = self.start_branch_with_backend(
-                backend.as_ref(),
-                project,
-                Some(&context.branch_id),
-            )?;
-            let additions = start.guest_additions;
-            let agent_health = start.agent_health;
-            let identity = self.branch_identity_with_backend(
-                backend.as_ref(),
-                project,
-                Some(&context.branch_id),
-            )?;
-            let serial = backend.serial_port_state(&context.vm_uuid)?;
-            let redirects = backend.nat_redirects(&context.vm_uuid)?;
-            backend.request_guest_shutdown(&context.vm_uuid)?;
-            let powered_off =
-                wait_for_powered_off(backend.as_ref(), &context.vm_uuid, Duration::from_secs(300))?;
+            let guest_result = (|| -> Result<_> {
+                let start = self.start_branch_with_backend(
+                    backend.as_ref(),
+                    project,
+                    Some(&context.branch_id),
+                )?;
+                let runtime = self.snapshot_guest_state_with_backend(
+                    backend.as_ref(),
+                    project,
+                    &context.branch_id,
+                )?;
+                let serial = backend.serial_port_state(&context.vm_uuid)?;
+                let redirects = backend.nat_redirects(&context.vm_uuid)?;
+                backend.request_guest_shutdown(&context.vm_uuid)?;
+                let powered_off = wait_for_powered_off(
+                    backend.as_ref(),
+                    &context.vm_uuid,
+                    Duration::from_secs(300),
+                )?;
+                Ok((
+                    start.guest_additions,
+                    start.agent_health,
+                    runtime,
+                    serial,
+                    redirects,
+                    powered_off,
+                ))
+            })();
+            let (additions, health, runtime, serial, redirects, powered_off) = match guest_result {
+                Ok(result) => result,
+                Err(error) => {
+                    self.record_materialization_retry(
+                        &context,
+                        &materialization,
+                        &operation_id,
+                        "guest_start_and_return",
+                        &error,
+                    )?;
+                    return Err(error);
+                }
+            };
             if powered_off.saved {
-                bail!("snapshot verify shutdown reached Saved state");
+                let error = anyhow!("snapshot verify shutdown reached Saved state");
+                self.record_materialization_drift(
+                    &context,
+                    &materialization,
+                    &operation_id,
+                    "returned_saved_state",
+                    &json!({"returned_state":powered_off}),
+                )?;
+                return Err(error);
             }
             if serial.enabled || !redirects.is_empty() {
                 let evidence = json!({
@@ -1252,18 +1333,37 @@ impl NativeOrchestrator {
                 )?;
                 bail!("MATERIALIZATION_DRIFT: verification boot exposed UART or NAT transport");
             }
-            guest_identity = Some(identity.windows.clone());
+            guest_identity = Some(runtime.windows.clone());
             guest_evidence = json!({
                 "mode":"start-and-return",
                 "guest_additions":additions,
-                "agent_health":agent_health,
-                "identity":identity,
+                "agent_health":health,
+                "identity":runtime.identity,
+                "kb_verification":runtime.kb_verification,
+                "guest_debug_enabled":runtime.guest_debug_enabled,
+                "debug_status":runtime.debug_status,
+                "agent_transport_status":runtime.agent_transport_status,
                 "serial":serial,
                 "nat_redirects":redirects,
                 "returned_state":powered_off,
             });
+            guest_additions = Some(additions);
+            agent_health = Some(health);
+            guest_runtime = Some(runtime);
         }
-        let final_live = stable_live_tree(backend.as_ref(), &context.vm_uuid)?;
+        let final_live = match stable_live_tree(backend.as_ref(), &context.vm_uuid) {
+            Ok(live) => live,
+            Err(error) => {
+                self.record_materialization_retry(
+                    &context,
+                    &materialization,
+                    &operation_id,
+                    "returned_live_read",
+                    &error,
+                )?;
+                return Err(error);
+            }
+        };
         let final_fingerprints = snapshot_fingerprints(&final_live)?;
         let structural = match self.verify_materialization_structure(
             &context,
@@ -1313,10 +1413,41 @@ impl NativeOrchestrator {
             },
             None => json!({"mode":"not-requested"}),
         };
+        let expected_state_verification = match (
+            guest_runtime.as_ref(),
+            guest_additions.as_ref(),
+            agent_health.as_ref(),
+        ) {
+            (Some(runtime), Some(additions), Some(health)) => {
+                match verify_captured_guest_expected_state(
+                    captured_state_bundle.as_ref(),
+                    additions,
+                    health,
+                    runtime.kb_verification.as_ref(),
+                    runtime.guest_debug_enabled,
+                    &runtime.agent_transport_status,
+                ) {
+                    Ok(evidence) => evidence,
+                    Err(error) => {
+                        self.record_materialization_drift(
+                            &context,
+                            &materialization,
+                            &operation_id,
+                            "guest_expected_state",
+                            &json!({"error":format!("{error:#}"),"guest":guest_evidence}),
+                        )?;
+                        return Err(error);
+                    }
+                }
+            }
+            (None, None, None) => json!({"mode":"not-requested"}),
+            _ => bail!("snapshot verify guest evidence was only partially captured"),
+        };
         let evidence = json!({
             "structural":structural,
             "guest":guest_evidence,
             "identity_verification":identity_verification,
+            "expected_state_verification":expected_state_verification,
             "fingerprints":final_fingerprints,
             "captured_state_bundle":captured_state_bundle,
             "transport_verification":{
@@ -1612,13 +1743,14 @@ impl NativeOrchestrator {
             .store()
             .snapshot_delete_blockers(&target.snapshot_uuid)?;
         let disk = observe_and_require_disk_headroom(&live.working_attachments)?;
+        let disk_binding = disk_plan_binding(&disk);
         let plan_hash = content_hash(&json!({
             "policy":SNAPSHOT_POLICY_VERSION,
             "branch_instance_id":context.instance.branch_instance_id,
             "target":target.snapshot_uuid,
             "working_fingerprint":fingerprints.working,
             "blockers":blockers,
-            "disk":disk,
+            "disk":disk_binding,
         }))?;
         Ok(SnapshotDeletePlan {
             schema_version: 1,
@@ -1653,6 +1785,9 @@ impl NativeOrchestrator {
         if confirm_plan != plan.plan_hash {
             bail!("PLAN_STALE: expected --confirm-plan {}", plan.plan_hash);
         }
+        let current_materialization = self
+            .store()
+            .current_materialization(&plan.branch_instance_id)?;
         let backend = self.connect_backend()?;
         let current = stable_live_tree(backend.as_ref(), &plan.vm_uuid)?;
         let current_fingerprints = snapshot_fingerprints(&current)?;
@@ -1689,6 +1824,33 @@ impl NativeOrchestrator {
             Some(&after_fingerprints.working),
             Some("snapshot-delete-observed"),
         )?;
+        let refreshed_materialization = current_materialization
+            .as_ref()
+            .map(|materialization| -> Result<MaterializationRecord> {
+                if materialization.verification_state != VerificationState::Verified {
+                    bail!(
+                        "MATERIALIZATION_HEAD_CHANGED: delete completed but the captured head is no longer VERIFIED"
+                    );
+                }
+                let previous = materialization.latest_verification_evidence.as_ref();
+                Ok(self.store().verify_materialization(
+                    &plan.branch_instance_id,
+                    &materialization.materialization_id,
+                    VerificationState::Verified,
+                    &json!({
+                        "kind":"MANAGED_NON_CURRENT_LEAF_DELETE",
+                        "deleted_snapshot_uuid":plan.target.snapshot_uuid,
+                        "fingerprints":after_fingerprints,
+                        "previous_fingerprints":previous.and_then(|value| value.get("fingerprints")),
+                        "identity_verification":previous.and_then(|value| value.get("identity_verification")),
+                        "expected_state_verification":previous.and_then(|value| value.get("expected_state_verification")),
+                        "transport_verification":previous.and_then(|value| value.get("transport_verification")),
+                        "head_id_unchanged":true,
+                    }),
+                    Some(&operation_id),
+                )?)
+            })
+            .transpose()?;
         let receipt = self.store().create_operation_receipt(NewOperationReceipt {
             operation_id: &operation_id,
             outcome: "SUCCEEDED",
@@ -1697,7 +1859,16 @@ impl NativeOrchestrator {
             plan_hash: Some(&plan.plan_hash),
             before: &serde_json::to_value(&delete.before)?,
             after: &serde_json::to_value(&delete.after)?,
-            changes: &json!({"deleted_snapshot_uuid":plan.target.snapshot_uuid}),
+            changes: &json!({
+                "deleted_snapshot_uuid":plan.target.snapshot_uuid,
+                "current_materialization_id":refreshed_materialization
+                    .as_ref()
+                    .map(|value| &value.materialization_id),
+                "current_materialization_state":refreshed_materialization
+                    .as_ref()
+                    .map(|value| value.verification_state),
+                "after_working_fingerprint":after_fingerprints.working,
+            }),
             warnings: &json!(["host artifacts were preserved"]),
             next_actions: &json!([]),
         })?;
@@ -2232,7 +2403,7 @@ impl NativeOrchestrator {
             vbox_name_at_create: &live_return.name,
             user_description: Some("automated snapshot test return point"),
             role: SnapshotRole::TestReturnPoint,
-            state_bundle: &snapshot_state_bundle(&target),
+            state_bundle: &self.snapshot_state_bundle(&target)?,
             attachment_chains: &serde_json::to_value(&live_return.attachments)?,
             created_operation_id: &operation_id,
         })?;
@@ -3425,6 +3596,14 @@ impl NativeOrchestrator {
     }
 
     fn ensure_snapshot_mutation_allowed(&self, context: &SnapshotContext) -> Result<()> {
+        self.ensure_snapshot_checkout_allowed(context)?;
+        self.ensure_branch_materialization_verified(
+            &context.instance.project_id,
+            &context.branch_id,
+        )
+    }
+
+    fn ensure_snapshot_checkout_allowed(&self, context: &SnapshotContext) -> Result<()> {
         if !matches!(
             context.branch.state,
             NativeBranchState::Ready
@@ -3439,10 +3618,7 @@ impl NativeOrchestrator {
         if context.branch.host_debugger_state != "STOPPED" || context.branch.windbg_pid.is_some() {
             bail!("HOST_DEBUGGER_ACTIVE: stop the host debugger before snapshot mutation");
         }
-        self.ensure_branch_materialization_verified(
-            &context.instance.project_id,
-            &context.branch_id,
-        )
+        Ok(())
     }
 
     fn ensure_live_mutation_safe(
@@ -3552,6 +3728,49 @@ impl NativeOrchestrator {
         Ok(())
     }
 
+    fn record_materialization_retry(
+        &self,
+        context: &SnapshotContext,
+        materialization: &MaterializationRecord,
+        operation_id: &str,
+        phase: &str,
+        error: &anyhow::Error,
+    ) -> Result<()> {
+        if materialization.verification_state != VerificationState::Pending {
+            return Ok(());
+        }
+        let next_action = format!(
+            "winbranch snapshot verify --branch {} --project {} --start-and-return",
+            context.branch_id, context.instance.project_id
+        );
+        let evidence = json!({
+            "phase":phase,
+            "error":format!("{error:#}"),
+            "retryable":true,
+            "materialization_state":"PENDING",
+            "next_actions":[next_action],
+        });
+        let pending = self.store().verify_materialization(
+            &context.instance.branch_instance_id,
+            &materialization.materialization_id,
+            VerificationState::Pending,
+            &evidence,
+            Some(operation_id),
+        )?;
+        self.store().append_operation_event(
+            operation_id,
+            "RETRYABLE",
+            "snapshot_materialization_retry_pending",
+            &json!({"materialization":pending,"evidence":evidence}),
+            None,
+            Some(&format!(
+                "snapshot-verify-retry-{}-{phase}",
+                materialization.materialization_id
+            )),
+        )?;
+        Ok(())
+    }
+
     fn record_materialization_drift(
         &self,
         context: &SnapshotContext,
@@ -3609,7 +3828,8 @@ impl NativeOrchestrator {
             );
         }
         if materialization.origin == MaterializationOrigin::Clone {
-            if materialization.snapshot_uuid.is_some()
+            if materialization.branch_instance_id != context.instance.branch_instance_id
+                || materialization.snapshot_uuid.is_some()
                 || materialization.source_snapshot_uuid.is_none()
                 || live.current_snapshot_id.is_some()
                 || !live.nodes.is_empty()
@@ -3618,6 +3838,91 @@ impl NativeOrchestrator {
                     "MATERIALIZATION_DRIFT: cloned branch must have an empty local snapshot tree and an immutable source snapshot UUID"
                 );
             }
+            if live.machine.name != context.branch.clone_name
+                || context.instance.vm_uuid.as_deref() != Some(context.vm_uuid.as_str())
+                || context.instance.base_id != context.branch.base_id
+                || context.instance.recipe_hash != context.branch.recipe_hash
+            {
+                bail!(
+                    "MATERIALIZATION_DRIFT: clone target VM/name/base/recipe ownership does not match durable branch state"
+                );
+            }
+            let source_snapshot_uuid = materialization
+                .source_snapshot_uuid
+                .as_deref()
+                .expect("clone source UUID was validated");
+            let edge = self
+                .store()
+                .branch_clone_edge_for_target(&context.instance.branch_instance_id)?
+                .ok_or_else(|| {
+                    anyhow!("MATERIALIZATION_DRIFT: clone target has no durable source/target edge")
+                })?;
+            if edge.target_branch_instance_id != context.instance.branch_instance_id
+                || edge.source_snapshot_uuid != source_snapshot_uuid
+                || edge.policy_version != SNAPSHOT_POLICY_VERSION
+                || !matches!(
+                    (edge.clone_mode.as_str(), edge.dependency_state.as_str()),
+                    ("LINKED", "ACTIVE") | ("FULL", "RELEASED")
+                )
+            {
+                bail!(
+                    "MATERIALIZATION_DRIFT: clone edge target/source/policy/dependency state does not match the materialization"
+                );
+            }
+            let source_instance = self
+                .store()
+                .branch_instance(&edge.source_branch_instance_id)?
+                .ok_or_else(|| {
+                    anyhow!("MATERIALIZATION_DRIFT: clone source branch instance is missing")
+                })?;
+            let source_snapshot = self
+                .store()
+                .managed_snapshot(source_snapshot_uuid)?
+                .filter(|snapshot| {
+                    snapshot.branch_instance_id == source_instance.branch_instance_id
+                        && snapshot.availability == SnapshotAvailability::Available
+                })
+                .ok_or_else(|| {
+                    anyhow!(
+                        "MATERIALIZATION_DRIFT: clone source snapshot is missing, unavailable or owned by another branch"
+                    )
+                })?;
+            if source_instance.base_id != context.instance.base_id
+                || source_instance.recipe_hash != context.instance.recipe_hash
+                || source_snapshot
+                    .state_bundle
+                    .get("base_id")
+                    .and_then(Value::as_str)
+                    != Some(context.instance.base_id.as_str())
+                || source_snapshot
+                    .state_bundle
+                    .get("recipe_hash")
+                    .and_then(Value::as_str)
+                    != Some(context.instance.recipe_hash.as_str())
+                || source_snapshot
+                    .state_bundle
+                    .get("branch_instance_id")
+                    .and_then(Value::as_str)
+                    != Some(source_instance.branch_instance_id.as_str())
+            {
+                bail!(
+                    "MATERIALIZATION_DRIFT: clone source base/recipe/ownership provenance does not match the target"
+                );
+            }
+            let expected_target: Vec<StorageAttachment> = serde_json::from_value(
+                edge.target_chain.clone(),
+            )
+            .context("MATERIALIZATION_DRIFT: durable clone target attachment chain is invalid")?;
+            let source_chain: Vec<StorageAttachment> = serde_json::from_value(
+                edge.source_chain.clone(),
+            )
+            .context("MATERIALIZATION_DRIFT: durable clone source attachment chain is invalid")?;
+            verify_attachment_chains(&expected_target, &live.working_attachments)?;
+            verify_clone_medium_relationship(
+                &edge.clone_mode,
+                &source_chain,
+                &live.working_attachments,
+            )?;
             let fingerprints = snapshot_fingerprints(live)?;
             if !allow_verified_boot_changes
                 && fingerprints.working != materialization.working_fingerprint
@@ -3632,6 +3937,12 @@ impl NativeOrchestrator {
                 "source_snapshot_uuid":materialization.source_snapshot_uuid,
                 "recipe_hash":context.branch.recipe_hash,
                 "base_id":context.branch.base_id,
+                "clone_edge_id":edge.clone_edge_id,
+                "clone_mode":edge.clone_mode,
+                "clone_policy_version":edge.policy_version,
+                "source_branch_instance_id":source_instance.branch_instance_id,
+                "target_attachment_chain_verified":true,
+                "source_medium_relationship_verified":true,
                 "clone_target_storage_verified":true,
             }));
         }
@@ -4029,22 +4340,42 @@ fn effective_materialization_working_fingerprint(materialization: &Materializati
         .unwrap_or(&materialization.working_fingerprint)
 }
 
-fn snapshot_state_bundle(context: &SnapshotContext) -> Value {
-    json!({
-        "schema_version":1,
-        "state":context.branch.state,
-        "project_id":context.instance.project_id,
-        "branch_id":context.branch_id,
-        "branch_instance_id":context.instance.branch_instance_id,
-        "base_id":context.branch.base_id,
-        "recipe_hash":context.branch.recipe_hash,
-        "vm_uuid":context.vm_uuid,
-        "source_base_snapshot_uuid":context.instance.source_base_snapshot_uuid,
-        "agent_identity":context.branch.agent_identity,
-        "kb_state":context.branch.kb_state,
-        "guest_debug_enabled":context.branch.guest_debug_enabled,
-        "host_debugger_state":"STOPPED",
-    })
+impl NativeOrchestrator {
+    fn snapshot_state_bundle(&self, context: &SnapshotContext) -> Result<Value> {
+        let guest_bcd_debug_enabled = if context.branch.guest_debug_enabled {
+            Some(true)
+        } else {
+            self.store()
+                .current_materialization(&context.instance.branch_instance_id)?
+                .filter(|materialization| {
+                    materialization.verification_state == VerificationState::Verified
+                })
+                .and_then(|materialization| materialization.latest_verification_evidence)
+                .and_then(|evidence| {
+                    evidence
+                        .get("expected_state_verification")
+                        .and_then(|expected| expected.get("guest_debug"))
+                        .and_then(|debug| debug.get("bcd_actual"))
+                        .and_then(Value::as_bool)
+                })
+        };
+        Ok(json!({
+            "schema_version":1,
+            "state":context.branch.state,
+            "project_id":context.instance.project_id,
+            "branch_id":context.branch_id,
+            "branch_instance_id":context.instance.branch_instance_id,
+            "base_id":context.branch.base_id,
+            "recipe_hash":context.branch.recipe_hash,
+            "vm_uuid":context.vm_uuid,
+            "source_base_snapshot_uuid":context.instance.source_base_snapshot_uuid,
+            "agent_identity":context.branch.agent_identity,
+            "kb_state":context.branch.kb_state,
+            "guest_debug_enabled":context.branch.guest_debug_enabled,
+            "guest_bcd_debug_enabled":guest_bcd_debug_enabled,
+            "host_debugger_state":"STOPPED",
+        }))
+    }
 }
 
 fn working_node(report: &SnapshotTreeReport, fingerprints: &SnapshotFingerprints) -> Value {
@@ -4131,6 +4462,118 @@ fn verify_attachment_roots(
     Ok(())
 }
 
+fn verify_attachment_chains(
+    expected: &[StorageAttachment],
+    actual: &[StorageAttachment],
+) -> Result<()> {
+    if expected.len() != actual.len() {
+        bail!(
+            "MATERIALIZATION_DRIFT: clone target attachment count changed from {} to {}",
+            expected.len(),
+            actual.len()
+        );
+    }
+    for expected_attachment in expected {
+        let actual_attachment = actual
+            .iter()
+            .find(|candidate| {
+                candidate
+                    .controller
+                    .eq_ignore_ascii_case(&expected_attachment.controller)
+                    && candidate.port == expected_attachment.port
+                    && candidate.device == expected_attachment.device
+                    && candidate.device_type == expected_attachment.device_type
+            })
+            .ok_or_else(|| {
+                anyhow!(
+                    "MATERIALIZATION_DRIFT: clone target attachment {}:{}/{} type {} is missing",
+                    expected_attachment.controller,
+                    expected_attachment.port,
+                    expected_attachment.device,
+                    expected_attachment.device_type
+                )
+            })?;
+        if expected_attachment.medium_chain.len() != actual_attachment.medium_chain.len() {
+            bail!(
+                "MATERIALIZATION_DRIFT: clone target medium chain length changed at {}:{}/{}",
+                expected_attachment.controller,
+                expected_attachment.port,
+                expected_attachment.device
+            );
+        }
+        for (expected_medium, actual_medium) in expected_attachment
+            .medium_chain
+            .iter()
+            .zip(&actual_attachment.medium_chain)
+        {
+            if !expected_medium.id.eq_ignore_ascii_case(&actual_medium.id)
+                || normalized_medium_location(&expected_medium.location)
+                    != normalized_medium_location(&actual_medium.location)
+                || !expected_medium
+                    .format
+                    .eq_ignore_ascii_case(&actual_medium.format)
+                || expected_medium.medium_type != actual_medium.medium_type
+                || expected_medium.device_type != actual_medium.device_type
+                || expected_medium.logical_size != actual_medium.logical_size
+            {
+                bail!(
+                    "MATERIALIZATION_DRIFT: clone target medium chain changed at {}:{}/{}",
+                    expected_attachment.controller,
+                    expected_attachment.port,
+                    expected_attachment.device
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_clone_medium_relationship(
+    clone_mode: &str,
+    source: &[StorageAttachment],
+    target: &[StorageAttachment],
+) -> Result<()> {
+    let source_media = source
+        .iter()
+        .flat_map(|attachment| &attachment.medium_chain)
+        .map(|medium| {
+            (
+                medium.id.to_ascii_lowercase(),
+                normalized_medium_location(&medium.location),
+            )
+        })
+        .collect::<Vec<_>>();
+    let shares_source_medium = target
+        .iter()
+        .flat_map(|attachment| &attachment.medium_chain)
+        .any(|medium| {
+            let id = medium.id.to_ascii_lowercase();
+            let location = normalized_medium_location(&medium.location);
+            source_media
+                .iter()
+                .any(|source| source.0 == id || source.1 == location)
+        });
+    match clone_mode {
+        "LINKED" if !shares_source_medium => bail!(
+            "MATERIALIZATION_DRIFT: linked clone target no longer references its durable source medium chain"
+        ),
+        "FULL" if shares_source_medium => bail!(
+            "MATERIALIZATION_DRIFT: full clone target references a source medium UUID or path"
+        ),
+        "LINKED" | "FULL" => Ok(()),
+        value => bail!("MATERIALIZATION_DRIFT: unknown durable clone mode {value:?}"),
+    }
+}
+
+fn normalized_medium_location(value: &str) -> String {
+    Path::new(value)
+        .components()
+        .collect::<std::path::PathBuf>()
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
 fn snapshot_is_current_ancestor(report: &SnapshotTreeReport, candidate: &str) -> bool {
     let mut cursor = report.current_snapshot_id.as_deref();
     for _ in 0..128 {
@@ -4147,6 +4590,17 @@ fn snapshot_is_current_ancestor(report: &SnapshotTreeReport, candidate: &str) ->
             .and_then(|node| node.parent_snapshot_id.as_deref());
     }
     true
+}
+
+fn disk_plan_binding(observation: &DiskObservation) -> Value {
+    json!({
+        "volume_path":observation.volume_path,
+        "capacity_bytes":observation.capacity_bytes,
+        "required_free_after_bytes":observation.required_free_after_bytes,
+        "estimated_peak_bytes":observation.estimated_peak_bytes,
+        "required_free_before_bytes":observation.required_free_before_bytes,
+        "policy_version":observation.policy_version,
+    })
 }
 
 fn observe_and_require_disk_headroom(attachments: &[StorageAttachment]) -> Result<DiskObservation> {
@@ -4222,6 +4676,147 @@ fn failure_domain(path: &Path) -> Result<String> {
         .next()
         .ok_or_else(|| anyhow!("path {} has no volume component", canonical.display()))?;
     Ok(component.as_os_str().to_string_lossy().to_string())
+}
+
+fn verify_captured_guest_expected_state(
+    captured_bundle: Option<&Value>,
+    additions: &GuestAdditionsInfo,
+    agent_health: &Value,
+    kb_verification: Option<&Value>,
+    guest_debug_enabled: bool,
+    agent_transport_status: &Value,
+) -> Result<Value> {
+    if !additions.system_active
+        || additions.version.trim().is_empty()
+        || !(additions.guest_control_active || additions.run_level >= 3)
+    {
+        bail!("MATERIALIZATION_DRIFT: Guest Additions is not ready for verified guest control");
+    }
+    let agent_version = agent_health
+        .get("agent_version")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| anyhow!("MATERIALIZATION_DRIFT: agent health omitted agent_version"))?;
+    let process_sid = agent_health
+        .get("process_sid")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("MATERIALIZATION_DRIFT: agent health omitted process_sid"))?;
+    if !process_sid.eq_ignore_ascii_case("S-1-5-18") {
+        bail!("MATERIALIZATION_DRIFT: guest agent health did not run as LocalSystem");
+    }
+    let binary_sha256 = agent_health
+        .get("binary_sha256")
+        .and_then(Value::as_str)
+        .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            anyhow!("MATERIALIZATION_DRIFT: agent health omitted a valid binary SHA-256")
+        })?;
+    if agent_transport_status
+        .get("enabled")
+        .and_then(Value::as_bool)
+        != Some(false)
+    {
+        bail!("MATERIALIZATION_DRIFT: guest agent TCP transport is not disabled");
+    }
+
+    let expected_debug = captured_bundle
+        .and_then(|bundle| bundle.get("guest_bcd_debug_enabled"))
+        .and_then(Value::as_bool);
+    if expected_debug.is_some_and(|expected| expected != guest_debug_enabled) {
+        bail!("MATERIALIZATION_DRIFT: captured guest debug state differs from live BCD state");
+    }
+
+    let captured_kb = captured_bundle
+        .and_then(|bundle| bundle.get("kb_state"))
+        .filter(|value| !value.is_null());
+    let kb_evidence = match captured_kb {
+        Some(expected) => {
+            let requested = expected
+                .get("requested_kb")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    anyhow!("MATERIALIZATION_DRIFT: captured KB state omitted requested_kb")
+                })?;
+            if expected.get("status").and_then(Value::as_str) != Some("VERIFIED") {
+                bail!("MATERIALIZATION_DRIFT: captured KB state was not VERIFIED");
+            }
+            let actual = kb_verification.ok_or_else(|| {
+                anyhow!("MATERIALIZATION_DRIFT: live KB verification evidence is missing")
+            })?;
+            if !actual
+                .get("kb")
+                .and_then(Value::as_str)
+                .is_some_and(|value| value.eq_ignore_ascii_case(requested))
+                || !(actual
+                    .get("hotfix_found")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || actual
+                        .get("package_match")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false))
+            {
+                bail!("MATERIALIZATION_DRIFT: live guest does not verify captured KB {requested}");
+            }
+            let expected_verification = expected.get("verification").unwrap_or(expected);
+            let expected_build = expected_verification
+                .get("build")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    expected
+                        .get("identity")
+                        .and_then(|identity| identity.get("build"))
+                        .and_then(Value::as_str)
+                });
+            let expected_ubr = expected_verification
+                .get("ubr")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    expected
+                        .get("identity")
+                        .and_then(|identity| identity.get("ubr"))
+                        .and_then(Value::as_u64)
+                });
+            if expected_build != actual.get("build").and_then(Value::as_str)
+                || expected_ubr != actual.get("ubr").and_then(Value::as_u64)
+            {
+                bail!(
+                    "MATERIALIZATION_DRIFT: live KB build/UBR differs from captured verification"
+                );
+            }
+            json!({"captured":expected,"actual":actual,"matched":true})
+        }
+        None if kb_verification.is_some() => {
+            bail!("MATERIALIZATION_DRIFT: live KB evidence exists without captured KB state")
+        }
+        None => json!({"captured":null,"actual":null,"matched":true}),
+    };
+
+    Ok(json!({
+        "guest_additions":{
+            "version":additions.version,
+            "system_active":additions.system_active,
+            "guest_control_active":additions.guest_control_active,
+            "run_level":additions.run_level,
+            "ready":true,
+        },
+        "agent":{
+            "agent_version":agent_version,
+            "process_sid":process_sid,
+            "binary_sha256":binary_sha256,
+            "ready":true,
+        },
+        "kb":kb_evidence,
+        "guest_debug":{
+            "product_control_expected":captured_bundle
+                .and_then(|bundle| bundle.get("guest_debug_enabled")),
+            "bcd_expected":expected_debug,
+            "bcd_actual":guest_debug_enabled,
+            "matched":expected_debug.is_none_or(|expected| expected == guest_debug_enabled),
+        },
+        "agent_transport":agent_transport_status,
+        "matched":true,
+    }))
 }
 
 fn verify_captured_windows_identity(
@@ -4432,6 +5027,117 @@ mod tests {
         }
     }
 
+    fn instance() -> BranchInstanceRecord {
+        BranchInstanceRecord {
+            branch_instance_id: "instance".to_owned(),
+            project_id: "project".to_owned(),
+            branch_id: "branch".to_owned(),
+            base_id: "base".to_owned(),
+            vm_uuid: Some("vm".to_owned()),
+            source_base_snapshot_uuid: Some("base-snapshot".to_owned()),
+            recipe_hash: "recipe".to_owned(),
+            status: BranchInstanceStatus::Active,
+            created_operation_id: None,
+            destroyed_operation_id: None,
+            created_at: Utc::now(),
+            destroyed_at: None,
+        }
+    }
+
+    fn managed_snapshot(id: &str, name: &str) -> ManagedSnapshotRecord {
+        ManagedSnapshotRecord {
+            snapshot_uuid: id.to_owned(),
+            branch_instance_id: "instance".to_owned(),
+            vm_uuid: "vm".to_owned(),
+            parent_snapshot_uuid: None,
+            name: name.to_owned(),
+            vbox_name_at_create: name.to_owned(),
+            user_description: None,
+            role: SnapshotRole::Normal,
+            availability: SnapshotAvailability::Available,
+            online: false,
+            state_bundle_schema_version: 1,
+            state_bundle: json!({}),
+            attachment_chains: json!([]),
+            created_operation_id: "operation".to_owned(),
+            created_at: Utc::now(),
+            deleted_at: None,
+            delete_receipt_id: None,
+        }
+    }
+
+    fn matching_node(id: &str, name: &str) -> BranchSnapshotNode {
+        BranchSnapshotNode {
+            snapshot_id: id.to_owned(),
+            name: name.to_owned(),
+            description: serde_json::to_string(&SnapshotMarker {
+                contract: SNAPSHOT_CONTRACT.to_owned(),
+                branch_instance_id: "instance".to_owned(),
+                vm_uuid: "vm".to_owned(),
+                recipe_hash: "recipe".to_owned(),
+                operation_id: "operation".to_owned(),
+            })
+            .unwrap(),
+            timestamp_ms: 1,
+            online: false,
+            parent_snapshot_id: None,
+            child_snapshot_ids: Vec::new(),
+            attachments: Vec::new(),
+        }
+    }
+
+    fn verified_materialization(working_fingerprint: &str) -> MaterializationRecord {
+        MaterializationRecord {
+            materialization_id: "materialization".to_owned(),
+            branch_instance_id: "instance".to_owned(),
+            snapshot_uuid: Some("managed".to_owned()),
+            source_snapshot_uuid: None,
+            origin: MaterializationOrigin::Checkout,
+            initial_verification_state: VerificationState::Pending,
+            verification_state: VerificationState::Verified,
+            captured_lifecycle: Some("READY".to_owned()),
+            restored_by_operation_id: Some("operation".to_owned()),
+            working_fingerprint: working_fingerprint.to_owned(),
+            created_at: Utc::now(),
+            latest_verification_evidence: None,
+        }
+    }
+
+    fn disk_attachment(ids: &[&str]) -> StorageAttachment {
+        StorageAttachment {
+            controller: "SATA".to_owned(),
+            port: 0,
+            device: 0,
+            device_type: 3,
+            medium_chain: ids
+                .iter()
+                .map(|id| StorageMedium {
+                    id: (*id).to_owned(),
+                    location: format!("C:\\{id}.vdi"),
+                    format: "VDI".to_owned(),
+                    medium_type: 0,
+                    device_type: 3,
+                    logical_size: 1024,
+                })
+                .collect(),
+        }
+    }
+
+    fn ready_guest_additions() -> GuestAdditionsInfo {
+        GuestAdditionsInfo {
+            machine: winbranch_hypervisor::MachineSummary {
+                id: "vm".to_owned(),
+                name: "branch".to_owned(),
+            },
+            version: "7.2.6".to_owned(),
+            run_level: 3,
+            system_active: true,
+            vbox_service_status: 0,
+            vbox_service_timestamp_ms: 1,
+            guest_control_active: true,
+        }
+    }
+
     #[test]
     fn fingerprints_are_order_independent_but_track_current_and_modified() {
         let a = BranchSnapshotNode {
@@ -4499,5 +5205,262 @@ mod tests {
         assert!(snapshot_is_current_ancestor(&report, "root"));
         assert!(snapshot_is_current_ancestor(&report, "b"));
         assert!(!snapshot_is_current_ancestor(&report, "a"));
+    }
+
+    #[test]
+    fn reconcile_classifies_matched_and_managed_marker_drift_without_losing_ownership() {
+        let stored = vec![managed_snapshot("managed", "Managed")];
+        let live = tree(
+            vec![matching_node("managed", "Managed")],
+            Some("managed"),
+            false,
+        );
+        assert_eq!(
+            compare_stored_live(&instance(), &stored, &live, None, None),
+            (ReconcileClassification::Matched, Vec::new())
+        );
+
+        let mut damaged = live;
+        damaged.nodes[0].description = "damaged marker".to_owned();
+        let (classification, drift) =
+            compare_stored_live(&instance(), &stored, &damaged, None, None);
+        assert_eq!(classification, ReconcileClassification::ManagedDrift);
+        assert_eq!(drift.len(), 1);
+        assert_eq!(drift[0].snapshot_uuid, "managed");
+        assert_eq!(
+            drift[0].classification,
+            ReconcileClassification::ManagedDrift
+        );
+    }
+
+    #[test]
+    fn reconcile_matrix_and_precedence_cover_missing_orphaned_foreign_and_external_drift() {
+        let stored = vec![managed_snapshot("managed", "Managed")];
+        let (classification, drift) = compare_stored_live(
+            &instance(),
+            &stored,
+            &tree(Vec::new(), None, false),
+            None,
+            None,
+        );
+        assert_eq!(classification, ReconcileClassification::MissingManaged);
+        assert_eq!(
+            drift[0].classification,
+            ReconcileClassification::MissingManaged
+        );
+
+        let orphaned = tree(
+            vec![matching_node("orphaned", "Orphaned")],
+            Some("orphaned"),
+            false,
+        );
+        assert_eq!(
+            compare_stored_live(&instance(), &[], &orphaned, None, None).0,
+            ReconcileClassification::OrphanedMarked
+        );
+
+        let mut foreign_node = matching_node("foreign", "Foreign");
+        foreign_node.description = "created outside WinBranch".to_owned();
+        let foreign = tree(vec![foreign_node], Some("foreign"), false);
+        assert_eq!(
+            compare_stored_live(&instance(), &[], &foreign, None, None).0,
+            ReconcileClassification::Foreign
+        );
+
+        let matched = tree(
+            vec![matching_node("managed", "Managed")],
+            Some("managed"),
+            false,
+        );
+        assert_eq!(
+            compare_stored_live(
+                &instance(),
+                &stored,
+                &matched,
+                Some(&verified_materialization("stale-fingerprint")),
+                None,
+            )
+            .0,
+            ReconcileClassification::DriftedExternal
+        );
+
+        let previous = SnapshotObservationRecord {
+            observation_id: "observation".to_owned(),
+            branch_instance_id: "instance".to_owned(),
+            observed_at: Utc::now(),
+            topology_fingerprint: None,
+            metadata_fingerprint: None,
+            working_fingerprint: Some("previous-working".to_owned()),
+            current_snapshot_uuid: None,
+            current_state_modified: None,
+            power_state: None,
+            session_state: None,
+            attachment_chains: None,
+            live_tree: None,
+            backend_version: Some("test".to_owned()),
+            classification: ReconcileClassification::Matched,
+            error: None,
+        };
+        assert_eq!(
+            compare_stored_live(&instance(), &stored, &matched, None, Some(&previous)).0,
+            ReconcileClassification::DriftedExternal
+        );
+
+        let mut managed_drift = matched;
+        managed_drift.nodes[0].name = "Renamed".to_owned();
+        managed_drift.nodes.push(foreign.nodes[0].clone());
+        assert_eq!(
+            compare_stored_live(&instance(), &stored, &managed_drift, None, None).0,
+            ReconcileClassification::ManagedDrift
+        );
+    }
+
+    #[test]
+    fn clone_attachment_contract_requires_exact_chain_and_mode_relationship() {
+        let source = vec![disk_attachment(&["source-leaf", "source-root"])];
+        let linked = vec![disk_attachment(&[
+            "linked-leaf",
+            "source-leaf",
+            "source-root",
+        ])];
+        let full = vec![disk_attachment(&["full-root"])];
+
+        verify_attachment_chains(&linked, &linked).unwrap();
+        verify_clone_medium_relationship("LINKED", &source, &linked).unwrap();
+        verify_clone_medium_relationship("FULL", &source, &full).unwrap();
+
+        let mut changed = linked.clone();
+        changed[0].medium_chain[0].id = "unexpected-leaf".to_owned();
+        assert!(verify_attachment_chains(&linked, &changed).is_err());
+        assert!(verify_clone_medium_relationship("LINKED", &source, &full).is_err());
+        assert!(verify_clone_medium_relationship("FULL", &source, &linked).is_err());
+    }
+
+    #[test]
+    fn guest_expected_state_requires_kb_debug_additions_agent_and_transport_match() {
+        let captured = json!({
+            "guest_debug_enabled":false,
+            "guest_bcd_debug_enabled":false,
+            "kb_state":{
+                "requested_kb":"KB5073455",
+                "status":"VERIFIED",
+                "verification":{
+                    "kb":"KB5073455",
+                    "hotfix_found":true,
+                    "package_match":false,
+                    "build":"22631",
+                    "ubr":6491
+                }
+            }
+        });
+        let health = json!({
+            "agent_version":"0.1.0",
+            "process_sid":"S-1-5-18",
+            "binary_sha256":"a".repeat(64),
+        });
+        let kb = json!({
+            "kb":"KB5073455",
+            "hotfix_found":true,
+            "package_match":false,
+            "build":"22631",
+            "ubr":6491
+        });
+        let transport = json!({"enabled":false,"token_configured":false});
+        let evidence = verify_captured_guest_expected_state(
+            Some(&captured),
+            &ready_guest_additions(),
+            &health,
+            Some(&kb),
+            false,
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(evidence.get("matched"), Some(&Value::Bool(true)));
+
+        assert!(
+            verify_captured_guest_expected_state(
+                Some(&captured),
+                &ready_guest_additions(),
+                &health,
+                Some(&kb),
+                true,
+                &transport,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("guest debug")
+        );
+        assert!(
+            verify_captured_guest_expected_state(
+                Some(&captured),
+                &ready_guest_additions(),
+                &health,
+                Some(&kb),
+                false,
+                &json!({"enabled":true}),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("TCP transport")
+        );
+
+        let legacy_captured = json!({
+            "guest_debug_enabled":false,
+            "kb_state":captured.get("kb_state").unwrap(),
+        });
+        assert!(
+            verify_captured_guest_expected_state(
+                Some(&legacy_captured),
+                &ready_guest_additions(),
+                &health,
+                Some(&kb),
+                true,
+                &transport,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn confirmation_disk_binding_excludes_volatile_free_bytes() {
+        let first = DiskObservation {
+            volume_path: "C:\\fixture".to_owned(),
+            capacity_bytes: 1_000,
+            free_bytes: 500,
+            required_free_after_bytes: 150,
+            estimated_peak_bytes: 100,
+            required_free_before_bytes: 250,
+            policy_version: "policy".to_owned(),
+        };
+        let mut second = first.clone();
+        second.free_bytes = 499;
+        let first_binding = disk_plan_binding(&first);
+        let second_binding = disk_plan_binding(&second);
+        assert_eq!(first_binding, second_binding);
+        assert!(first_binding.get("free_bytes").is_none());
+        assert_eq!(
+            content_hash(&first_binding).unwrap(),
+            content_hash(&second_binding).unwrap()
+        );
+    }
+
+    #[test]
+    fn verified_delete_evidence_advances_effective_fingerprint_without_new_head() {
+        let mut materialization = verified_materialization("before-delete");
+        let materialization_id = materialization.materialization_id.clone();
+        materialization.latest_verification_evidence = Some(json!({
+            "kind":"MANAGED_NON_CURRENT_LEAF_DELETE",
+            "fingerprints":{"working":"after-delete"},
+            "head_id_unchanged":true,
+        }));
+        assert_eq!(
+            effective_materialization_working_fingerprint(&materialization),
+            "after-delete"
+        );
+        assert_eq!(materialization.materialization_id, materialization_id);
+        assert_eq!(
+            materialization.verification_state,
+            VerificationState::Verified
+        );
     }
 }

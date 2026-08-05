@@ -1,7 +1,7 @@
 # WinBranch branch snapshot tree 잔여 구현 계획
 
-작성 기준: 2026-08-04 작업 트리  
-상태: **P0 신뢰성 코드 구현 완료, fault/process-kill·실VM release matrix 보완 단계**
+작성 기준: 2026-08-05 작업 트리
+상태: **P0 신뢰성 코드 구현 및 자동 회귀 완료, fault/process-kill·실VM release matrix 보완 단계**
 
 이 문서는 branch snapshot tree의 **아직 구현하거나 재검증해야 하는 항목만** 관리한다. 완료된 구현과 테스트 결과는 `IMPLEMENTATION.md`, 상위 진행 현황은 `IMPLEMENTATION_PLAN.md`, 실제 fixture 증거는 `SNAPSHOT_TEST_RESULTS.md`를 기준으로 한다.
 
@@ -66,13 +66,15 @@
 ### 4.2 reconcile 판정 완성
 
 - [ ] DB managed/live match, missing, managed drift, recoverable, orphaned marker, foreign, external drift와 backend unknown의 모든 조합을 구현한다.
-- [ ] managed UUID의 marker 손상은 ownership을 유지한 `MANAGED_DRIFT`로 처리한다.
+- [x] managed UUID의 marker 손상은 ownership을 유지한 `MANAGED_DRIFT`로 처리한다.
 - [x] live-only marker는 matching incomplete intent가 없으면 `ORPHANED_MARKED`로 유지하고 자동 adopt하지 않는다.
 - [x] journal 없는 current/chain 변경은 external-origin `DRIFTED` materialization을 append한다.
 - [x] backend 조회 실패의 `UNKNOWN` observation이 마지막 trusted materialization이나 availability를 덮지 않게 한다.
 - [x] matching delete journal이 없는 live absence는 `MISSING`으로만 표시하고 tombstone하지 않는다.
 - [x] 같은 external live fingerprint의 반복 reconcile이 `DRIFTED` head를 중복 append하지 않게 한다.
-- [ ] canonical fixture에서 실제 reconcile observation을 저장하고 stored/live `MATCHED`를 다시 확인한다.
+- [x] canonical fixture에서 실제 reconcile observation을 저장하고 stored/live `MATCHED`를 다시 확인한다.
+
+2026-08-05 재검증: 순수 판정 matrix에 match/managed marker drift/missing/orphaned/foreign/external drift와 우선순위 회귀를 추가했다. 현재 빌드와 실제 fixture의 VERIFIED head를 복제한 임시 DB로 reconcile을 두 번 실행해 모두 `MATCHED`, drift 0과 head 불변을 확인했다. backend unavailable 및 각 journal 단계의 실제 process-kill matrix는 남아 있다.
 
 종료 조건: 모든 incomplete operation과 DB/live 조합에 결정적인 recovery 또는 quarantine 결과가 있으며, snapshot side effect의 단순 재호출이 없다.
 
@@ -81,11 +83,11 @@
 - [x] checkout restore 직후 VirtualBox에서 되살아난 UART와 NAT redirect를 다시 읽고 비활성화한 뒤 `PENDING`을 commit한다.
 - [x] host debugger와 agent transport DB 상태도 target 검증 전까지 disabled/untrusted로 유지한다.
 - [x] guest boot 전 checkout materialization은 current UUID, `current_state_modified=false`, power/session과 controller/port/device/medium root 계약을 모두 확인한다.
-- [ ] clone materialization은 clone edge의 target attachment chain, source snapshot UUID, recipe/base/ownership과 target local tree absence를 다시 확인한다.
-- [ ] start-and-return verify에서 captured Windows identity뿐 아니라 KB state, guest debug state, Guest Additions/agent readiness와 transport 기대값을 검증한다.
+- [x] clone materialization은 clone edge의 target attachment chain, source snapshot UUID, recipe/base/ownership과 target local tree absence를 다시 확인한다.
+- [x] start-and-return verify에서 captured Windows identity뿐 아니라 KB state, guest debug state, Guest Additions/agent readiness와 transport 기대값을 검증한다.
 - [x] snapshot state bundle에는 secret, token, certificate private key를 저장하지 않는다.
 - [x] identity/base/recipe/medium/transport 불일치는 append-only `DRIFTED` verification evidence를 기록하고 stale lifecycle을 적용하지 않는다.
-- [ ] 일시적 guest/backend 실패는 `PENDING`을 유지하고 retry evidence와 next action을 남긴다.
+- [x] 일시적 guest/backend 실패는 `PENDING`을 유지하고 retry evidence와 next action을 남긴다.
 - [x] verify evidence와 head를 CAS로 확인한 transaction만 captured `READY|FAILED|NEEDS_USER_ACTION`을 active branch에 반영한다.
 - [x] pending/drifted 상태에서 guest-dependent operation과 추가 snapshot/clone을 공통 materialization gate로 차단한다.
 
@@ -99,13 +101,13 @@
 - [x] clone plan hash에 source working fingerprint, source/target disk observation, policy version, target VM/path absence와 chain budget을 포함한다.
 - [ ] target directory 생성, `CloneTo` 성공, VM registration, ownership bind와 DB edge commit 각 경계의 process-kill recovery를 검증한다.
 - [x] partial target은 durable bind 또는 VM/path absence가 입증되지 않으면 자동 재실행하지 않고 보존·quarantine한다.
-- [ ] linked depth 8 허용/9 거부와 full clone의 source UUID/path 비참조를 실제 fixture에서 검증한다.
+- [x] linked depth 8 허용/9 거부와 full clone의 source UUID/path 비참조를 실제 fixture에서 검증한다.
 
 ### 6.2 delete와 destroy
 
-- [ ] disposable fixture에서 managed non-current leaf delete 성공을 실행한다.
-- [ ] delete 전후 count, target absence, current UUID, current materialization/head, sibling UUID/parent와 medium merge 결과를 저장한다.
-- [ ] delete가 host artifact를 제거하거나 다른 snapshot의 captured/materialization state를 변경하지 않는지 검증한다.
+- [x] disposable fixture에서 managed non-current leaf delete 성공을 실행한다.
+- [x] delete 전후 count, target absence, current UUID, current materialization/head, sibling UUID/parent와 medium merge 결과를 저장한다.
+- [x] delete가 host artifact를 제거하거나 다른 snapshot의 captured/materialization state를 변경하지 않는지 검증한다.
 - [ ] branch destroy에 snapshot tree, active source/target edge, artifact와 예상 보존 row를 포함한 machine-readable plan과 plan hash를 추가한다.
 - [ ] destroy side effect 직전 plan freshness와 dependency를 재검증하고 terminal receipt에 VM/media 삭제와 보존된 audit 범위를 기록한다.
 - [ ] destroy 완료 후 target linked dependency만 해제되고 source snapshot의 다른 protection reason은 유지되는지 검증한다.
@@ -136,19 +138,19 @@
 
 ### 7.3 실제 VirtualBox release matrix
 
-- [ ] managed non-current leaf delete와 medium merge
+- [x] managed non-current leaf delete와 medium merge
 - [ ] recoverable create/checkout/delete/clone process-kill
 - [ ] foreign snapshot, orphaned marker, managed marker 손상과 external checkout/delete/rename
-- [ ] linked chain depth 8 허용/9 거부
+- [x] linked chain depth 8 허용/9 거부
 - [ ] separate-volume backup hash verify와 isolated restore drill
-- [ ] unrelated VM, sealed base, ISO와 canonical source branch 불변
+- [x] unrelated VM, sealed base, ISO와 canonical source branch 불변
 - [ ] 각 mutation의 disk before/peak/after 기록과 headroom policy 검토
 - [ ] guest service probe가 제품 PowerShell 정책에 막히는 원인을 해결하거나 허용된 진단 경로로 대체
 
 ### 7.4 최종 workspace gate
 
 - [x] `cargo fmt --all -- --check`
-- [x] `cargo test --workspace --all-targets` (110 passed)
+- [x] `cargo test --workspace --all-targets` (118 passed)
 - [x] `cargo clippy --workspace --all-targets -- -D warnings`
 - [x] release build와 snapshot CLI help 확인
 - [x] README, `IMPLEMENTATION.md`, `IMPLEMENTATION_PLAN.md`와 실제 CLI 지원 범위 재대조

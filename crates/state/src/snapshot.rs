@@ -322,7 +322,31 @@ SELECT
     base_vm_uuid,snapshot_uuid,root_medium_uuid,differencing_medium_uuid,mac_address,
     guest_debug_enabled,host_debugger_state,debug_pipe,windbg_pid,agent_identity_json,
     kb_state_json,last_verified_step,last_error,retryable,created_at,updated_at,
-    branch_instance_id,source_base_snapshot_uuid
+    COALESCE(
+        branch_instance_id,
+        (
+            SELECT i.branch_instance_id FROM branch_instances i
+            WHERE i.project_id=branch_resources_v2.project_id
+              AND i.branch_id=branch_resources_v2.branch_id
+              AND i.status='ACTIVE'
+        )
+    ),
+    COALESCE(
+        source_base_snapshot_uuid,
+        (
+            SELECT i.source_base_snapshot_uuid FROM branch_instances i
+            WHERE i.branch_instance_id=branch_resources_v2.branch_instance_id
+            LIMIT 1
+        ),
+        (
+            SELECT i.source_base_snapshot_uuid FROM branch_instances i
+            WHERE i.project_id=branch_resources_v2.project_id
+              AND i.branch_id=branch_resources_v2.branch_id
+              AND i.status='ACTIVE'
+            LIMIT 1
+        ),
+        snapshot_uuid
+    )
 FROM branch_resources_v2;
 "#;
 
@@ -1245,10 +1269,10 @@ impl StateStore {
             StateError::Invariant("materialization disappeared before verification".to_owned())
         })?;
         if existing.verification_state == VerificationState::Drifted
-            && verification_state == VerificationState::Verified
+            && verification_state != VerificationState::Drifted
         {
             return Err(StateError::Invariant(
-                "MATERIALIZATION_DRIFT_STICKY: a DRIFTED materialization cannot be promoted to VERIFIED; reconcile a new head"
+                "MATERIALIZATION_DRIFT_STICKY: a DRIFTED materialization cannot be changed to PENDING or VERIFIED; create a new head"
                     .to_owned(),
             ));
         }
@@ -1621,6 +1645,20 @@ impl StateStore {
             dependency_state: dependency_state.to_owned(),
             created_operation_id: created_operation_id.to_owned(),
         })
+    }
+
+    pub fn branch_clone_edge_for_target(
+        &self,
+        target_branch_instance_id: &str,
+    ) -> Result<Option<BranchCloneEdgeRecord>, StateError> {
+        self.connection
+            .query_row(
+                "SELECT clone_edge_id,source_branch_instance_id,target_branch_instance_id,source_snapshot_uuid,clone_mode,source_chain_json,target_chain_json,policy_version,dependency_state,created_operation_id FROM branch_clone_edges WHERE target_branch_instance_id=?1",
+                [target_branch_instance_id],
+                map_branch_clone_edge,
+            )
+            .optional()
+            .map_err(StateError::from)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2071,6 +2109,23 @@ fn map_snapshot_backup(row: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotBack
     })
 }
 
+fn map_branch_clone_edge(row: &rusqlite::Row<'_>) -> rusqlite::Result<BranchCloneEdgeRecord> {
+    let source_chain: String = row.get(5)?;
+    let target_chain: String = row.get(6)?;
+    Ok(BranchCloneEdgeRecord {
+        clone_edge_id: row.get(0)?,
+        source_branch_instance_id: row.get(1)?,
+        target_branch_instance_id: row.get(2)?,
+        source_snapshot_uuid: row.get(3)?,
+        clone_mode: row.get(4)?,
+        source_chain: serde_json::from_str(&source_chain).map_err(json_sql_error)?,
+        target_chain: serde_json::from_str(&target_chain).map_err(json_sql_error)?,
+        policy_version: row.get(7)?,
+        dependency_state: row.get(8)?,
+        created_operation_id: row.get(9)?,
+    })
+}
+
 fn map_snapshot_test_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotTestRunRecord> {
     Ok(SnapshotTestRunRecord {
         test_run_id: row.get(0)?,
@@ -2420,9 +2475,93 @@ mod tests {
             ] {
                 connection.execute_batch(migration).unwrap();
             }
+            let store = StateStore { connection };
+            store
+                .save_project("migration-fixture", "recipe", &serde_json::json!({}))
+                .unwrap();
+            let iso = store
+                .save_iso_fingerprint(IsoFingerprint {
+                    canonical_path: "C:\\migration-fixture.iso",
+                    size_bytes: 1,
+                    sha256: "migration-iso",
+                    os_type_id: Some("Windows11_64"),
+                    os_version: None,
+                    os_flavor: None,
+                    languages: None,
+                    hints: None,
+                    unattended_supported: Some(true),
+                    images: &serde_json::json!([]),
+                    status: "READY",
+                    last_error: None,
+                })
+                .unwrap();
+            store
+                .ensure_native_base(NewNativeBase {
+                    project_id: "migration-fixture",
+                    base_id: "base",
+                    spec_hash: "base-spec",
+                    spec: &serde_json::json!({}),
+                    spec_source_path: "base.yaml",
+                    vm_name: "base",
+                    snapshot_name: "frozen-base",
+                    iso_id: &iso.iso_id,
+                    iso_sha256: &iso.sha256,
+                    ownership_marker: "owned",
+                })
+                .unwrap();
+            store
+                .ensure_native_branch(NewNativeBranch {
+                    project_id: "migration-fixture",
+                    branch_id: "branch",
+                    base_id: "base",
+                    clone_name: "branch",
+                    recipe_hash: "recipe",
+                    kb_number: None,
+                })
+                .unwrap();
+            let instance = store
+                .ensure_active_branch_instance("migration-fixture", "branch", None)
+                .unwrap();
+            let source_snapshot_uuid = "11111111-1111-1111-1111-111111111111";
+            store
+                .connection
+                .execute(
+                    "UPDATE branch_instances SET vm_uuid=?2,source_base_snapshot_uuid=?3 WHERE branch_instance_id=?1",
+                    params![
+                        instance.branch_instance_id,
+                        "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                        source_snapshot_uuid
+                    ],
+                )
+                .unwrap();
+            store
+                .connection
+                .execute(
+                    "UPDATE branch_resources_v2 SET vm_uuid=?3,snapshot_uuid=?4,branch_instance_id=?5,source_base_snapshot_uuid=NULL WHERE project_id=?1 AND branch_id=?2",
+                    params![
+                        "migration-fixture",
+                        "branch",
+                        "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                        source_snapshot_uuid,
+                        instance.branch_instance_id,
+                    ],
+                )
+                .unwrap();
         }
 
         let store = StateStore::open(&database_path).unwrap();
+        let migrated_source: Option<String> = store
+            .connection
+            .query_row(
+                "SELECT source_base_snapshot_uuid FROM branch_resources_v2 WHERE project_id='migration-fixture' AND branch_id='branch'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            migrated_source.as_deref(),
+            Some("11111111-1111-1111-1111-111111111111")
+        );
         let (source, target, backup_path, backup_sha256, integrity): (
             u32,
             u32,
@@ -2773,6 +2912,53 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.to_string().contains("MATERIALIZATION_DRIFT_STICKY"));
+        let pending_error = store
+            .verify_materialization(
+                &instance,
+                &materialization.materialization_id,
+                VerificationState::Pending,
+                &serde_json::json!({"retry":"must remain drifted"}),
+                Some(&operation),
+            )
+            .unwrap_err();
+        assert!(
+            pending_error
+                .to_string()
+                .contains("MATERIALIZATION_DRIFT_STICKY")
+        );
+    }
+
+    #[test]
+    fn pending_retry_evidence_keeps_materialization_pending_with_next_action() {
+        let (store, instance, operation) = fixture();
+        let materialization = store
+            .append_materialization(NewMaterialization {
+                branch_instance_id: &instance,
+                snapshot_uuid: None,
+                source_snapshot_uuid: None,
+                origin: MaterializationOrigin::Clone,
+                verification_state: VerificationState::Pending,
+                captured_lifecycle: Some("READY"),
+                restored_by_operation_id: Some(&operation),
+                working_fingerprint: "retry-pending",
+            })
+            .unwrap();
+        let evidence = serde_json::json!({
+            "phase":"backend_connect",
+            "retryable":true,
+            "next_actions":["winbranch snapshot verify --start-and-return"]
+        });
+        let pending = store
+            .verify_materialization(
+                &instance,
+                &materialization.materialization_id,
+                VerificationState::Pending,
+                &evidence,
+                Some(&operation),
+            )
+            .unwrap();
+        assert_eq!(pending.verification_state, VerificationState::Pending);
+        assert_eq!(pending.latest_verification_evidence, Some(evidence));
     }
 
     #[test]
@@ -3103,6 +3289,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
+                .branch_clone_edge_for_target(&target_instance.branch_instance_id)
+                .unwrap(),
+            Some(edge.clone())
+        );
+        assert_eq!(
+            store
                 .branch_destroy_audit(&source_instance)
                 .unwrap()
                 .active_source_clone_edges,
@@ -3131,6 +3323,14 @@ mod tests {
                 .snapshot_delete_blockers(snapshot_id)
                 .unwrap()
                 .is_empty()
+        );
+        assert_eq!(
+            store
+                .branch_clone_edge_for_target(&target_instance.branch_instance_id)
+                .unwrap()
+                .unwrap()
+                .dependency_state,
+            "RELEASED"
         );
     }
 }
