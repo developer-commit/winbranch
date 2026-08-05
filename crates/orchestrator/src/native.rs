@@ -15,11 +15,12 @@ use sha2::{Digest, Sha256};
 use std::os::windows::{fs::MetadataExt, process::CommandExt};
 use std::{
     cell::RefCell,
+    collections::HashSet,
     fs,
     io::{self, BufRead, BufReader, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -35,9 +36,9 @@ use winbranch_hypervisor::{
     UnattendedInstallRequest, discover_isos,
 };
 use winbranch_state::{
-    BranchDestroyAudit, IsoFingerprint, IsoResource, MaterializationOrigin, MaterializationRecord,
-    NewNativeBase, NewNativeBranch, NewOperationReceipt, OperationReceiptRecord, StateStore,
-    VerificationState,
+    ArtifactRecord, BranchDestroyAudit, BranchInstanceRecord, IsoFingerprint, IsoResource,
+    ManagedSnapshotRecord, MaterializationOrigin, MaterializationRecord, NewNativeBase,
+    NewNativeBranch, NewOperationReceipt, OperationReceiptRecord, StateStore, VerificationState,
 };
 
 const GUEST_CREDENTIAL_KIND: &str = "guest-admin";
@@ -51,8 +52,11 @@ const BRANCH_DESTROY_POLICY_VERSION: &str = "branch-destroy-v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IsoScanReport {
+    pub schema_version: u32,
+    pub scan_scope: PathBuf,
     pub environment: HostEnvironment,
     pub discovered: usize,
+    pub inspected: Vec<Value>,
     pub resources: Vec<IsoResource>,
     pub failures: Vec<Value>,
 }
@@ -63,6 +67,16 @@ pub struct CredentialReport {
     pub username: Option<String>,
     pub store_target: String,
     pub generated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CredentialStatusReport {
+    pub credential_id: String,
+    pub present: bool,
+    pub username: Option<String>,
+    pub scope: &'static str,
+    pub store_target: String,
+    pub secret_revealed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -165,6 +179,20 @@ pub struct BranchStopReport {
     pub method: String,
     pub force_progress: Option<ProgressReport>,
     pub machine_state: MachineStateInfo,
+    pub force_plan_hash: Option<String>,
+    pub receipt: Option<OperationReceiptRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BranchForceStopPlan {
+    pub schema_version: u32,
+    pub project: String,
+    pub branch_id: String,
+    pub vm_uuid: String,
+    pub machine_state: MachineStateInfo,
+    pub consequences: Vec<String>,
+    pub blockers: Vec<String>,
+    pub plan_hash: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -322,6 +350,25 @@ pub struct DestroyReport {
     pub branch_instance_id: Option<String>,
     pub preserved_snapshot_records: u64,
     pub released_clone_edges: Vec<String>,
+    pub plan_hash: String,
+    pub receipt: OperationReceiptRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BaseDestroyPlan {
+    pub schema_version: u32,
+    pub project: String,
+    pub base_id: String,
+    pub vm_uuid: String,
+    pub vm_name: String,
+    pub lifecycle: String,
+    pub sealed: bool,
+    pub machine_state: MachineStateInfo,
+    pub resource_directory: PathBuf,
+    pub estimated_reclaimed_bytes: u64,
+    pub dependent_branches: Vec<String>,
+    pub blockers: Vec<String>,
+    pub plan_hash: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -378,6 +425,32 @@ pub struct BranchDestroyReport {
     pub receipt: Option<OperationReceiptRecord>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BranchAbandonPlan {
+    pub schema_version: u32,
+    pub project: String,
+    pub branch_id: String,
+    pub branch_instance_id: Option<String>,
+    pub vm_uuid: Option<String>,
+    pub policy: String,
+    pub reason: String,
+    pub lifecycle_before: String,
+    pub machine_state: Option<MachineStateInfo>,
+    pub preserved: Vec<String>,
+    pub blockers: Vec<String>,
+    pub plan_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BranchAbandonReport {
+    pub schema_version: u32,
+    pub plan: BranchAbandonPlan,
+    pub lifecycle_after: String,
+    pub cursor_cleared: bool,
+    pub final_machine_state: Option<MachineStateInfo>,
+    pub receipt: OperationReceiptRecord,
+}
+
 enum KbCandidateSelection {
     Selected(Value),
     NeedsUserAction {
@@ -424,6 +497,98 @@ pub struct ArtifactCollectReport {
     pub manifest_path: PathBuf,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ArtifactCatalogEntry {
+    pub record: ArtifactRecord,
+    pub expected_path: PathBuf,
+    pub file_present: bool,
+    pub migration_guidance: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArtifactListReport {
+    pub schema_version: u32,
+    pub manifest_schema_version: u32,
+    pub project: String,
+    pub branch_id: String,
+    pub instances: Vec<BranchInstanceRecord>,
+    pub artifacts: Vec<ArtifactCatalogEntry>,
+    pub legacy_unscoped_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArtifactVerifyReport {
+    pub schema_version: u32,
+    pub project: String,
+    pub artifact: ArtifactRecord,
+    pub path: PathBuf,
+    pub present: bool,
+    pub size_matches: bool,
+    pub hash_matches: bool,
+    pub actual_size_bytes: Option<u64>,
+    pub actual_sha256: Option<String>,
+    pub verified: bool,
+    pub migration_guidance: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArtifactExportReport {
+    pub schema_version: u32,
+    pub project: String,
+    pub artifact: ArtifactRecord,
+    pub source_path: PathBuf,
+    pub export_root: PathBuf,
+    pub exported_path: PathBuf,
+    pub manifest_path: PathBuf,
+    pub receipt: OperationReceiptRecord,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ArtifactPruneCandidate {
+    pub relative_path: String,
+    pub absolute_path: PathBuf,
+    pub size_bytes: u64,
+    pub modified_unix_seconds: u64,
+    pub sha256: String,
+    pub reason: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArtifactPrunePlan {
+    pub schema_version: u32,
+    pub project: String,
+    pub branch_id: String,
+    pub candidates: Vec<ArtifactPruneCandidate>,
+    pub indexed_artifacts_preserved: usize,
+    pub plan_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArtifactPruneReport {
+    pub schema_version: u32,
+    pub plan: ArtifactPrunePlan,
+    pub removed_files: Vec<PathBuf>,
+    pub reclaimed_bytes: u64,
+    pub receipt: OperationReceiptRecord,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BranchInstanceHistory {
+    pub instance: BranchInstanceRecord,
+    pub audit: BranchDestroyAudit,
+    pub snapshots: Vec<ManagedSnapshotRecord>,
+    pub materializations: Vec<MaterializationRecord>,
+    pub artifacts: Vec<ArtifactCatalogEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BranchHistoryReport {
+    pub schema_version: u32,
+    pub project: String,
+    pub branch_id: String,
+    pub instances: Vec<BranchInstanceHistory>,
+}
+
 #[derive(Debug, Clone)]
 struct ArtifactWriteScope {
     branch_instance_id: String,
@@ -443,22 +608,24 @@ pub struct DebugControlReport {
     pub serial_port: SerialPortState,
     pub bcd_state: Option<String>,
     pub machine_state: MachineStateInfo,
-    pub host_debugger_state: String,
-    pub windbg_pid: Option<u32>,
+    pub host_debugger_management: &'static str,
     pub memory_policy: HostMemoryPolicyReport,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct DebugProcessReport {
+pub struct DebugPrepareReport {
+    pub schema_version: u32,
     pub project: String,
     pub branch_id: String,
-    pub state: String,
-    pub pid: Option<u32>,
-    pub adopted: bool,
-    pub reused: bool,
-    pub debugger_path: Option<PathBuf>,
-    pub pipe_name: Option<String>,
-    pub log_path: PathBuf,
+    pub vm_uuid: String,
+    pub lifecycle: String,
+    pub materialization_id: Option<String>,
+    pub materialization_state: Option<String>,
+    pub guest_debug_enabled: bool,
+    pub host_debugger_management: &'static str,
+    pub named_pipe: Option<String>,
+    pub privilege_handoff: Value,
+    pub next_actions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -467,7 +634,10 @@ pub struct DebugConnectionReport {
     pub branch_id: String,
     pub vm_uuid: String,
     pub transport: &'static str,
-    pub named_pipe: Option<String>,
+    pub named_pipe: String,
+    pub guest_debug_enabled: bool,
+    pub ready_to_connect: bool,
+    pub readiness_basis: &'static str,
     pub serial_debug_port: u32,
     pub serial_io_address: String,
     pub baud_rate: u32,
@@ -477,9 +647,17 @@ pub struct DebugConnectionReport {
     pub guest_username: String,
     pub credential_id: String,
     pub guest_password: Option<String>,
-    pub manual_host_command: Option<String>,
+    pub manual_host_command: String,
+    pub manual_kd_command: String,
     pub host_elevation_required: bool,
+    pub host_debugger_management: &'static str,
+    pub connection_verification: &'static str,
+    pub next_actions: Vec<String>,
     pub warning: &'static str,
+}
+
+fn debug_pipe_name(branch_id: &str) -> String {
+    format!(r"\\.\pipe\{branch_id}-kd")
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -650,28 +828,67 @@ impl NativeOrchestrator {
 
     pub fn scan_isos(&self) -> Result<IsoScanReport> {
         self.operation_checkpoint("iso_scan_started")?;
+        let operation_id = self.active_operation_id()?;
         let backend = (self.backend_factory)()?;
         let environment = backend.host_environment();
         if environment.architecture != "x86_64" {
             bail!("ENVIRONMENT_BLOCKED: Windows x64 ISOs require an x86_64 host");
         }
         let paths = discover_isos(&self.workspace)?;
+        self.store.append_operation_event(
+            &operation_id,
+            "INTENT",
+            "iso_scan_scope_discovered",
+            &json!({"scope":self.workspace,"discovered":paths.len()}),
+            None,
+            Some("iso-scan-scope"),
+        )?;
         let mut resources = Vec::new();
         let mut failures = Vec::new();
-        for path in &paths {
-            self.operation_checkpoint("iso_inspection")?;
+        let mut inspected = Vec::new();
+        for (offset, path) in paths.iter().enumerate() {
+            let index = offset + 1;
+            self.operation_checkpoint(&format!("iso_inspection_{index}_of_{}", paths.len()))?;
+            let requested_key = format!("iso-inspection-{index}-requested");
+            self.store.append_operation_event(
+                &operation_id,
+                "SIDE_EFFECT_REQUESTED",
+                "iso_inspection_requested",
+                &json!({"index":index,"total":paths.len(),"path":path}),
+                None,
+                Some(&requested_key),
+            )?;
             match backend.inspect_iso(path) {
-                Ok(inspection) => resources.push(self.persist_iso(&inspection)?),
-                Err(error) => failures.push(json!({
-                    "path": path,
-                    "code": "ISO_INSPECTION_FAILED",
-                    "message": format!("{error:#}"),
-                })),
+                Ok(inspection) => {
+                    resources.push(self.persist_iso(&inspection)?);
+                    inspected.push(json!({"index":index,"path":path,"status":"REGISTERED"}));
+                }
+                Err(error) => {
+                    let failure = json!({
+                        "path": path,
+                        "code": "ISO_INSPECTION_FAILED",
+                        "message": format!("{error:#}"),
+                    });
+                    inspected.push(json!({"index":index,"path":path,"status":"FAILED"}));
+                    failures.push(failure);
+                }
             }
+            let observed_key = format!("iso-inspection-{index}-observed");
+            self.store.append_operation_event(
+                &operation_id,
+                "SIDE_EFFECT_OBSERVED",
+                "iso_inspection_observed",
+                inspected.last().expect("inspection result was recorded"),
+                None,
+                Some(&observed_key),
+            )?;
         }
         Ok(IsoScanReport {
+            schema_version: 1,
+            scan_scope: self.workspace.clone(),
             environment,
             discovered: paths.len(),
+            inspected,
             resources,
             failures,
         })
@@ -742,6 +959,23 @@ impl NativeOrchestrator {
                 "sqlite:plaintext_credentials/{GUEST_CREDENTIAL_KIND}/{credential_id}"
             ),
             warning: "This command intentionally reveals a VM administrator password. The password is stored as plaintext in the project SQLite database by explicit product policy; protect the database and do not redirect this output to logs, CI artifacts, or shell history.",
+        })
+    }
+
+    pub fn credential_status(&self, credential_id: &str) -> Result<CredentialStatusReport> {
+        validate_identifier("credential", credential_id)?;
+        let credential = self
+            .store
+            .plaintext_credential(GUEST_CREDENTIAL_KIND, credential_id)?;
+        Ok(CredentialStatusReport {
+            credential_id: credential_id.to_owned(),
+            present: credential.is_some(),
+            username: credential.and_then(|value| value.username),
+            scope: "global guest-admin credential; not project- or branch-scoped",
+            store_target: format!(
+                "sqlite:plaintext_credentials/{GUEST_CREDENTIAL_KIND}/{credential_id}"
+            ),
+            secret_revealed: false,
         })
     }
 
@@ -876,6 +1110,544 @@ impl NativeOrchestrator {
         Ok(json!({"project": project, "current_branch": self.store.cursor(project)?}))
     }
 
+    pub fn branch_history(&self, project: &str, branch_id: &str) -> Result<BranchHistoryReport> {
+        validate_identifier("project", project)?;
+        validate_identifier("branch", branch_id)?;
+        let instances = self.store.branch_instances(project, branch_id)?;
+        if instances.is_empty() {
+            bail!("BRANCH_HISTORY_NOT_FOUND: branch {project}/{branch_id} has no instance history");
+        }
+        let mut history = Vec::with_capacity(instances.len());
+        for instance in instances {
+            let artifacts = self
+                .store
+                .artifacts_for_instance(&instance.branch_instance_id)?
+                .into_iter()
+                .map(|artifact| self.artifact_catalog_entry(artifact))
+                .collect::<Result<Vec<_>>>()?;
+            history.push(BranchInstanceHistory {
+                audit: self
+                    .store
+                    .branch_destroy_audit(&instance.branch_instance_id)?,
+                snapshots: self.store.managed_snapshots(&instance.branch_instance_id)?,
+                materializations: self
+                    .store
+                    .materializations_for_instance(&instance.branch_instance_id)?,
+                artifacts,
+                instance,
+            });
+        }
+        Ok(BranchHistoryReport {
+            schema_version: 1,
+            project: project.to_owned(),
+            branch_id: branch_id.to_owned(),
+            instances: history,
+        })
+    }
+
+    pub fn branch_abandon_plan(
+        &self,
+        project: &str,
+        branch_id: &str,
+        policy: &str,
+        reason: &str,
+    ) -> Result<BranchAbandonPlan> {
+        validate_identifier("project", project)?;
+        validate_identifier("branch", branch_id)?;
+        if !matches!(policy, "keep" | "archive") {
+            bail!("USAGE_ERROR: abandon policy must be keep or archive for this plan");
+        }
+        let reason = reason.trim();
+        if reason.is_empty() {
+            bail!("USAGE_ERROR: branch abandon requires a non-empty --reason");
+        }
+        let branch = self
+            .store
+            .native_branch(project, branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} does not exist"))?;
+        let machine_state = branch
+            .vm_uuid
+            .as_deref()
+            .map(|vm_uuid| (self.backend_factory)()?.machine_state(vm_uuid))
+            .transpose()?;
+        let mut blockers = Vec::new();
+        if policy == "archive"
+            && machine_state
+                .as_ref()
+                .is_some_and(|state| !state.powered_off || state.saved)
+        {
+            blockers.push(
+                "BRANCH_ARCHIVE_REQUIRES_COLD: stop the branch normally before archive".to_owned(),
+            );
+        }
+        let branch_instance_id = self
+            .store
+            .active_branch_instance(project, branch_id)?
+            .map(|instance| instance.branch_instance_id);
+        let mut plan = BranchAbandonPlan {
+            schema_version: 1,
+            project: project.to_owned(),
+            branch_id: branch_id.to_owned(),
+            branch_instance_id,
+            vm_uuid: branch.vm_uuid,
+            policy: policy.to_owned(),
+            reason: reason.to_owned(),
+            lifecycle_before: branch.state.to_string(),
+            machine_state,
+            preserved: vec![
+                "owned VM and media".to_owned(),
+                "branch instance and snapshot audit".to_owned(),
+                "materialization, operation receipts and artifacts".to_owned(),
+            ],
+            blockers,
+            plan_hash: String::new(),
+        };
+        plan.plan_hash = content_hash(&json!({
+            "policy_version":"branch-abandon-v1",
+            "project":plan.project,
+            "branch_id":plan.branch_id,
+            "branch_instance_id":plan.branch_instance_id,
+            "vm_uuid":plan.vm_uuid,
+            "policy":plan.policy,
+            "reason":plan.reason,
+            "lifecycle_before":plan.lifecycle_before,
+            "machine_state":plan.machine_state,
+            "blockers":plan.blockers,
+        }))?;
+        Ok(plan)
+    }
+
+    pub fn branch_abandon(
+        &self,
+        project: &str,
+        branch_id: &str,
+        policy: &str,
+        reason: &str,
+        confirm_plan: &str,
+    ) -> Result<BranchAbandonReport> {
+        self.operation_checkpoint("branch_abandon_preflight")?;
+        let operation_id = self.active_operation_id()?;
+        let plan = self.branch_abandon_plan(project, branch_id, policy, reason)?;
+        if plan.plan_hash != confirm_plan {
+            bail!("PLAN_STALE: expected --confirm-plan {}", plan.plan_hash);
+        }
+        if !plan.blockers.is_empty() {
+            bail!("BRANCH_ABANDON_BLOCKED: {}", plan.blockers.join("; "));
+        }
+        self.store.append_operation_event(
+            &operation_id,
+            "INTENT",
+            "branch_abandon_plan_verified",
+            &serde_json::to_value(&plan)?,
+            Some(&plan.plan_hash),
+            Some("branch-abandon-intent"),
+        )?;
+        let error = format!(
+            "BRANCH_ABANDONED_{}: {}",
+            policy.to_ascii_uppercase(),
+            reason.trim()
+        );
+        self.store.update_native_branch_state(
+            project,
+            branch_id,
+            NativeBranchState::Failed,
+            Some("branch_abandoned"),
+            Some(&error),
+            false,
+        )?;
+        let cursor_cleared = self.store.clear_cursor_if(project, branch_id)?;
+        let final_machine_state = plan
+            .vm_uuid
+            .as_deref()
+            .map(|vm_uuid| (self.backend_factory)()?.machine_state(vm_uuid))
+            .transpose()?;
+        let after = json!({
+            "lifecycle":"FAILED",
+            "abandon_policy":policy,
+            "cursor_cleared":cursor_cleared,
+            "machine_state":final_machine_state,
+        });
+        let request_hash = content_hash(&json!({"policy":policy,"reason":reason}))?;
+        let receipt = self.store.create_operation_receipt(NewOperationReceipt {
+            operation_id: &operation_id,
+            outcome: "SUCCEEDED",
+            subject_status: "ABANDONED",
+            request_hash: &request_hash,
+            plan_hash: Some(&plan.plan_hash),
+            before: &serde_json::to_value(&plan)?,
+            after: &after,
+            changes: &json!({"lifecycle":"FAILED","cursor_cleared":cursor_cleared}),
+            warnings: &json!([
+                "VM and durable evidence were preserved; use branch destroy --dry-run for deletion"
+            ]),
+            next_actions: &json!([
+                format!("winbranch branch history {branch_id} --project {project}"),
+                format!("winbranch branch destroy {branch_id} --dry-run --project {project}"),
+            ]),
+        })?;
+        Ok(BranchAbandonReport {
+            schema_version: 1,
+            plan,
+            lifecycle_after: "FAILED".to_owned(),
+            cursor_cleared,
+            final_machine_state,
+            receipt,
+        })
+    }
+
+    pub fn artifact_list(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+    ) -> Result<ArtifactListReport> {
+        let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        let instances = self.store.branch_instances(project, &branch_id)?;
+        let artifacts = self
+            .store
+            .artifacts(project, &branch_id)?
+            .into_iter()
+            .map(|artifact| self.artifact_catalog_entry(artifact))
+            .collect::<Result<Vec<_>>>()?;
+        if instances.is_empty() && artifacts.is_empty() {
+            bail!(
+                "ARTIFACT_BRANCH_NOT_FOUND: branch {project}/{branch_id} has no instance or legacy artifact history"
+            );
+        }
+        let legacy_unscoped_count = artifacts
+            .iter()
+            .filter(|entry| entry.record.legacy_unscoped)
+            .count();
+        Ok(ArtifactListReport {
+            schema_version: 1,
+            manifest_schema_version: 1,
+            project: project.to_owned(),
+            branch_id,
+            instances,
+            artifacts,
+            legacy_unscoped_count,
+        })
+    }
+
+    pub fn artifact_verify(
+        &self,
+        project: &str,
+        artifact_id: &str,
+    ) -> Result<ArtifactVerifyReport> {
+        let artifact = self.store.artifact(artifact_id)?.ok_or_else(|| {
+            anyhow!("ARTIFACT_NOT_FOUND: artifact {artifact_id:?} does not exist")
+        })?;
+        if artifact.project_id != project {
+            bail!(
+                "ARTIFACT_PROJECT_MISMATCH: artifact {artifact_id} belongs to project {}",
+                artifact.project_id
+            );
+        }
+        let path = self.artifact_record_path(&artifact)?;
+        let metadata = fs::metadata(&path).ok();
+        let actual_size_bytes = metadata.as_ref().map(fs::Metadata::len);
+        let actual_sha256 = metadata
+            .as_ref()
+            .filter(|metadata| metadata.is_file())
+            .map(|_| sha256_file(&path))
+            .transpose()?;
+        let size_matches = actual_size_bytes == Some(artifact.size_bytes);
+        let hash_matches = actual_sha256.as_deref() == Some(artifact.sha256.as_str());
+        Ok(ArtifactVerifyReport {
+            schema_version: 1,
+            project: project.to_owned(),
+            artifact: artifact.clone(),
+            path,
+            present: metadata.is_some(),
+            size_matches,
+            hash_matches,
+            actual_size_bytes,
+            actual_sha256,
+            verified: size_matches && hash_matches,
+            migration_guidance: artifact.legacy_unscoped.then_some(
+                "legacy unscoped artifact is read-only; export it to a scoped manifest instead of mutating its catalog row",
+            ),
+        })
+    }
+
+    pub fn artifact_export(
+        &self,
+        project: &str,
+        artifact_id: &str,
+        destination: &Path,
+    ) -> Result<ArtifactExportReport> {
+        let operation_id = self.active_operation_id()?;
+        if !destination.is_absolute() {
+            bail!("ARTIFACT_EXPORT_PATH_INVALID: --destination must be an absolute directory");
+        }
+        let verified = self.artifact_verify(project, artifact_id)?;
+        if !verified.verified {
+            bail!(
+                "ARTIFACT_VERIFY_FAILED: artifact {artifact_id} must pass size and SHA-256 verification before export"
+            );
+        }
+        ensure_host_existing_ancestors_no_reparse(destination)?;
+        let export_root = destination.join(artifact_id);
+        if export_root.exists() {
+            bail!(
+                "ARTIFACT_EXPORT_CONFLICT: export directory already exists: {}",
+                export_root.display()
+            );
+        }
+        fs::create_dir_all(destination)?;
+        ensure_host_existing_ancestors_no_reparse(destination)?;
+        let partial_root = destination.join(format!(
+            ".{artifact_id}.{operation_id}.{}.partial",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir(&partial_root)?;
+        let relative = safe_artifact_relative_path(&verified.artifact.relative_path)?;
+        let exported_path = export_root.join(&relative);
+        let partial_exported_path = partial_root.join(&relative);
+        if let Some(parent) = partial_exported_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let partial = artifact_partial_path(&partial_exported_path, &operation_id)?;
+        let mut source = fs::File::open(&verified.path)?;
+        let mut target = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&partial)?;
+        io::copy(&mut source, &mut target)?;
+        target.flush()?;
+        target.sync_all()?;
+        drop(target);
+        let copied_hash = sha256_file(&partial)?;
+        if copied_hash != verified.artifact.sha256 {
+            bail!(
+                "ARTIFACT_EXPORT_HASH_MISMATCH: copied payload is quarantined at {}",
+                partial.display()
+            );
+        }
+        fs::rename(&partial, &partial_exported_path)?;
+        let manifest_path = export_root.join("manifest.json");
+        let partial_manifest_path = partial_root.join("manifest.json");
+        let manifest = json!({
+            "schema_version":1,
+            "kind":"winbranch-artifact-export",
+            "artifact":verified.artifact,
+            "exported_relative_path":path_to_forward_slashes(&relative),
+            "sha256":copied_hash,
+            "size_bytes":verified.artifact.size_bytes,
+            "exported_at":Utc::now(),
+        });
+        write_json_artifact_atomic(&partial_manifest_path, &manifest, &operation_id)?;
+        ensure_host_existing_ancestors_no_reparse(&partial_root)?;
+        ensure_host_existing_ancestors_no_reparse(destination)?;
+        fs::rename(&partial_root, &export_root)?;
+        let receipt = self.store.create_operation_receipt(NewOperationReceipt {
+            operation_id: &operation_id,
+            outcome: "SUCCEEDED",
+            subject_status: "EXPORTED",
+            request_hash: &content_hash(&json!({
+                "artifact_id":artifact_id,
+                "destination":destination,
+            }))?,
+            plan_hash: None,
+            before: &serde_json::to_value(&verified)?,
+            after: &manifest,
+            changes: &json!({
+                "export_root":export_root,
+                "exported_path":exported_path,
+                "manifest_path":manifest_path,
+            }),
+            warnings: &json!([]),
+            next_actions: &json!([format!(
+                "winbranch artifact verify {artifact_id} --project {project}"
+            )]),
+        })?;
+        Ok(ArtifactExportReport {
+            schema_version: 1,
+            project: project.to_owned(),
+            artifact: verified.artifact,
+            source_path: verified.path,
+            export_root,
+            exported_path,
+            manifest_path,
+            receipt,
+        })
+    }
+
+    pub fn artifact_prune_plan(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+    ) -> Result<ArtifactPrunePlan> {
+        let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        let instances = self.store.branch_instances(project, &branch_id)?;
+        let artifact_root = self.workspace.join("artifacts");
+        let mut roots = instances
+            .iter()
+            .map(|instance| artifact_root.join(&instance.branch_instance_id))
+            .collect::<Vec<_>>();
+        roots.push(artifact_root.join(&branch_id));
+        roots.sort();
+        roots.dedup();
+        let indexed_artifacts = self.store.artifacts(project, &branch_id)?;
+        if instances.is_empty() && indexed_artifacts.is_empty() {
+            bail!(
+                "ARTIFACT_BRANCH_NOT_FOUND: branch {project}/{branch_id} has no instance or legacy artifact history"
+            );
+        }
+        let indexed_paths = indexed_artifacts
+            .iter()
+            .map(|artifact| self.artifact_record_path(artifact))
+            .collect::<Result<HashSet<_>>>()?;
+        let mut candidates = Vec::new();
+        for root in roots {
+            collect_artifact_prune_candidates(
+                &artifact_root,
+                &root,
+                &indexed_paths,
+                &mut candidates,
+            )?;
+        }
+        candidates.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+        candidates.dedup_by(|left, right| left.absolute_path == right.absolute_path);
+        let indexed_artifacts_preserved = indexed_artifacts.len();
+        let plan_hash = content_hash(&json!({
+            "policy":"artifact-partial-prune-v1",
+            "project":project,
+            "branch_id":branch_id,
+            "candidates":candidates,
+            "indexed_artifacts_preserved":indexed_artifacts_preserved,
+        }))?;
+        Ok(ArtifactPrunePlan {
+            schema_version: 1,
+            project: project.to_owned(),
+            branch_id,
+            candidates,
+            indexed_artifacts_preserved,
+            plan_hash,
+        })
+    }
+
+    pub fn artifact_prune(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        confirm_plan: &str,
+    ) -> Result<ArtifactPruneReport> {
+        let operation_id = self.active_operation_id()?;
+        let plan = self.artifact_prune_plan(project, requested_branch)?;
+        if plan.plan_hash != confirm_plan {
+            bail!("PLAN_STALE: expected --confirm-plan {}", plan.plan_hash);
+        }
+        self.store.append_operation_event(
+            &operation_id,
+            "INTENT",
+            "artifact_prune_plan_verified",
+            &serde_json::to_value(&plan)?,
+            Some(&plan.plan_hash),
+            Some("artifact-prune-intent"),
+        )?;
+        let artifact_root = self.workspace.join("artifacts");
+        let mut removed_files = Vec::new();
+        let mut reclaimed_bytes = 0_u64;
+        for candidate in &plan.candidates {
+            ensure_host_existing_ancestors_no_reparse(&candidate.absolute_path)?;
+            let current = artifact_prune_candidate(&artifact_root, &candidate.absolute_path)?
+                .ok_or_else(|| anyhow!("PLAN_STALE: prune candidate disappeared"))?;
+            if &current != candidate {
+                bail!(
+                    "PLAN_STALE: prune candidate changed: {}",
+                    candidate.absolute_path.display()
+                );
+            }
+            let candidate_hash = content_hash(&serde_json::to_value(candidate)?)?;
+            let requested_key = format!("artifact-prune-{candidate_hash}-requested");
+            self.store.append_operation_event(
+                &operation_id,
+                "SIDE_EFFECT_REQUESTED",
+                "artifact_prune_file_requested",
+                &serde_json::to_value(candidate)?,
+                Some(&candidate_hash),
+                Some(&requested_key),
+            )?;
+            fs::remove_file(&candidate.absolute_path)?;
+            let observed_key = format!("artifact-prune-{candidate_hash}-observed");
+            self.store.append_operation_event(
+                &operation_id,
+                "SIDE_EFFECT_OBSERVED",
+                "artifact_prune_file_observed",
+                &json!({
+                    "absolute_path":candidate.absolute_path,
+                    "removed":!candidate.absolute_path.exists(),
+                    "size_bytes":candidate.size_bytes,
+                }),
+                Some(&candidate_hash),
+                Some(&observed_key),
+            )?;
+            reclaimed_bytes = reclaimed_bytes.saturating_add(candidate.size_bytes);
+            removed_files.push(candidate.absolute_path.clone());
+        }
+        let receipt = self.store.create_operation_receipt(NewOperationReceipt {
+            operation_id: &operation_id,
+            outcome: "SUCCEEDED",
+            subject_status: "PARTIALS_PRUNED",
+            request_hash: &content_hash(&serde_json::to_value(&plan)?)?,
+            plan_hash: Some(&plan.plan_hash),
+            before: &serde_json::to_value(&plan.candidates)?,
+            after: &json!({"removed_files":removed_files,"reclaimed_bytes":reclaimed_bytes}),
+            changes: &json!({
+                "removed_unindexed_partials":removed_files.len(),
+                "reclaimed_bytes":reclaimed_bytes,
+                "indexed_artifacts_removed":0,
+            }),
+            warnings: &json!(["indexed artifacts and immutable catalog rows were preserved"]),
+            next_actions: &json!([format!(
+                "winbranch artifact list --branch {} --project {project}",
+                plan.branch_id
+            )]),
+        })?;
+        Ok(ArtifactPruneReport {
+            schema_version: 1,
+            plan,
+            removed_files,
+            reclaimed_bytes,
+            receipt,
+        })
+    }
+
+    fn artifact_catalog_entry(&self, artifact: ArtifactRecord) -> Result<ArtifactCatalogEntry> {
+        let expected_path = self.artifact_record_path(&artifact)?;
+        Ok(ArtifactCatalogEntry {
+            file_present: expected_path.is_file(),
+            migration_guidance: artifact.legacy_unscoped.then_some(
+                "read-only legacy scope; verify/export is allowed, in-place catalog migration and prune are not",
+            ),
+            record: artifact,
+            expected_path,
+        })
+    }
+
+    fn artifact_record_path(&self, artifact: &ArtifactRecord) -> Result<PathBuf> {
+        let relative = safe_artifact_relative_path(&artifact.relative_path)?;
+        if artifact.legacy_unscoped {
+            return Ok(self
+                .workspace
+                .join("artifacts")
+                .join(&artifact.branch_id)
+                .join(relative));
+        }
+        let instance = artifact.branch_instance_id.as_deref().ok_or_else(|| {
+            anyhow!("ARTIFACT_SCOPE_INVALID: scoped artifact omitted branch_instance_id")
+        })?;
+        let namespace = artifact.provenance_namespace.as_deref().ok_or_else(|| {
+            anyhow!("ARTIFACT_SCOPE_INVALID: scoped artifact omitted provenance_namespace")
+        })?;
+        Ok(self
+            .workspace
+            .join("artifacts")
+            .join(safe_artifact_relative_path(instance)?)
+            .join(safe_artifact_relative_path(namespace)?)
+            .join(relative))
+    }
+
     pub fn status(&self, project: &str, requested_branch: Option<&str>) -> Result<Value> {
         validate_identifier("project", project)?;
         let backend = (self.backend_factory)()?;
@@ -952,8 +1724,9 @@ impl NativeOrchestrator {
                     "pipe": branch.debug_pipe,
                 },
                 "host_debugger": {
-                    "state": branch.host_debugger_state,
-                    "pid": branch.windbg_pid,
+                    "management": "EXTERNAL_USER_MANAGED",
+                    "observed": false,
+                    "pid": Value::Null,
                 },
             });
             let memory_policy = self.memory_policy_for_branch(project, &branch)?;
@@ -1363,6 +2136,8 @@ impl NativeOrchestrator {
                 method: "already_powered_off".to_owned(),
                 force_progress: None,
                 machine_state: initial_state,
+                force_plan_hash: None,
+                receipt: None,
             });
         }
         if !initial_state.running {
@@ -1394,6 +2169,8 @@ impl NativeOrchestrator {
                 method: "owned_force_power_off".to_owned(),
                 force_progress: Some(progress),
                 machine_state,
+                force_plan_hash: None,
+                receipt: None,
             });
         }
         let base = self
@@ -1454,7 +2231,100 @@ impl NativeOrchestrator {
             method: method.to_owned(),
             force_progress: None,
             machine_state,
+            force_plan_hash: None,
+            receipt: None,
         })
+    }
+
+    pub fn branch_force_stop_plan(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+    ) -> Result<BranchForceStopPlan> {
+        let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        let branch = self.native_branch_with_project_hint(project, &branch_id)?;
+        let vm_uuid = branch
+            .vm_uuid
+            .clone()
+            .ok_or_else(|| anyhow!("branch VM UUID is missing"))?;
+        let machine_state = (self.backend_factory)()?.machine_state(&vm_uuid)?;
+        let mut blockers = Vec::new();
+        if machine_state.saved {
+            blockers
+                .push("SAVED_STATE_PRESERVED: force stop never discards a Saved state".to_owned());
+        } else if !machine_state.running && !machine_state.powered_off {
+            blockers.push(
+                "BRANCH_FORCE_STOP_STATE_INVALID: branch must be Running or PoweredOff".to_owned(),
+            );
+        }
+        let mut plan = BranchForceStopPlan {
+            schema_version: 1,
+            project: project.to_owned(),
+            branch_id,
+            vm_uuid,
+            machine_state,
+            consequences: vec![
+                "guest applications do not receive a normal shutdown".to_owned(),
+                "branch lifecycle, materialization and artifacts are preserved".to_owned(),
+                "final state must be cold PoweredOff".to_owned(),
+            ],
+            blockers,
+            plan_hash: String::new(),
+        };
+        plan.plan_hash = content_hash(&json!({
+            "policy_version":"branch-force-stop-v1",
+            "project":plan.project,
+            "branch_id":plan.branch_id,
+            "vm_uuid":plan.vm_uuid,
+            "machine_state":plan.machine_state,
+            "blockers":plan.blockers,
+        }))?;
+        Ok(plan)
+    }
+
+    pub fn stop_branch_with_plan(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        confirm_plan: &str,
+    ) -> Result<BranchStopReport> {
+        self.operation_checkpoint("branch_force_stop_preflight")?;
+        let plan = self.branch_force_stop_plan(project, requested_branch)?;
+        if plan.plan_hash != confirm_plan {
+            bail!("PLAN_STALE: expected --confirm-plan {}", plan.plan_hash);
+        }
+        if !plan.blockers.is_empty() {
+            bail!("BRANCH_FORCE_STOP_BLOCKED: {}", plan.blockers.join("; "));
+        }
+        let mut report = if plan.machine_state.powered_off {
+            self.stop_branch(project, Some(&plan.branch_id), false)?
+        } else {
+            self.stop_branch(project, Some(&plan.branch_id), true)?
+        };
+        let operation_id = self.active_operation_id()?;
+        let request_hash = content_hash(&json!({
+            "project":project,
+            "branch_id":plan.branch_id,
+            "force":true,
+        }))?;
+        let receipt = self.store.create_operation_receipt(NewOperationReceipt {
+            operation_id: &operation_id,
+            outcome: "SUCCEEDED",
+            subject_status: "POWERED_OFF",
+            request_hash: &request_hash,
+            plan_hash: Some(&plan.plan_hash),
+            before: &serde_json::to_value(&plan.machine_state)?,
+            after: &serde_json::to_value(&report.machine_state)?,
+            changes: &json!({"forced":report.forced,"method":report.method}),
+            warnings: &json!(["forced power-off may lose unflushed guest state"]),
+            next_actions: &json!([format!(
+                "winbranch status --branch {} --project {project}",
+                plan.branch_id
+            )]),
+        })?;
+        report.force_plan_hash = Some(plan.plan_hash);
+        report.receipt = Some(receipt);
+        Ok(report)
     }
 
     pub fn start_branch(
@@ -2138,6 +3008,113 @@ impl NativeOrchestrator {
         })
     }
 
+    /// Collects read-only, content-bound evidence for guest exchange paths.
+    /// The VM must already be running; this method never starts it, upgrades the
+    /// agent, creates a directory, or persists state.
+    pub fn branch_file_guest_evidence(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        relative_paths: &[String],
+    ) -> Result<Value> {
+        if relative_paths.is_empty() || relative_paths.len() > MAX_EXCHANGE_FILES {
+            bail!("guest overwrite evidence requires 1..={MAX_EXCHANGE_FILES} relative paths");
+        }
+        let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        self.ensure_branch_materialization_verified(project, &branch_id)?;
+        let relative_paths = relative_paths
+            .iter()
+            .map(|path| normalize_exchange_relative(path))
+            .collect::<Result<Vec<_>>>()?;
+        let branch = self
+            .store
+            .native_branch(project, &branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} does not exist"))?;
+        ensure_file_exchange_branch_state(branch.state)?;
+        let vm_uuid = branch
+            .vm_uuid
+            .clone()
+            .ok_or_else(|| anyhow!("branch VM UUID is missing"))?;
+        let base = self
+            .store
+            .native_base(project, &branch.base_id)?
+            .ok_or_else(|| anyhow!("branch base {project}/{} does not exist", branch.base_id))?;
+        let base_spec: BaseSpec =
+            serde_json::from_value(base.spec).context("stored base specification is invalid")?;
+        let backend = (self.backend_factory)()?;
+        let machine_state = backend.machine_state(&vm_uuid)?;
+        if !machine_state.running || machine_state.saved {
+            bail!(
+                "FILE_OVERWRITE_PLAN_REQUIRES_RUNNING: branch {project}/{branch_id} must already be Running and non-Saved so the dry-run can bind guest file hashes without changing VM power; run `winbranch branch start --branch {branch_id} --project {project}` and repeat --dry-run"
+            );
+        }
+        let credential = self.ensure_credential(
+            &base_spec.windows.credential_id,
+            &base_spec.windows.username,
+        )?;
+        let password = self.credential_password(&base_spec.windows.credential_id)?;
+        let authentication = GuestAuthentication {
+            machine_id: &vm_uuid,
+            user: credential
+                .username
+                .as_deref()
+                .unwrap_or(&base_spec.windows.username),
+            password: &password,
+        };
+        let mut evidence = self
+            .agent_service_call(
+                backend.as_ref(),
+                &authentication,
+                "file.exchange.evidence",
+                json!({
+                    "project":project,
+                    "branch":branch_id,
+                    "relative_paths":relative_paths,
+                }),
+                Duration::from_secs(300),
+            )?
+            .data;
+        drop(password);
+        let paths = evidence
+            .get("paths")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("agent file evidence response omitted paths"))?;
+        if paths.len() != relative_paths.len() {
+            bail!("agent file evidence response count drifted from the request");
+        }
+        let expected_root = exchange_guest_root(project, &branch_id)?;
+        for (entry, requested) in paths.iter().zip(&relative_paths) {
+            let actual_root = entry
+                .get("exchange_root")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("agent file evidence omitted exchange_root"))?;
+            let actual_path = entry
+                .get("guest_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("agent file evidence omitted guest_path"))?;
+            let echoed = entry
+                .get("requested_relative_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("agent file evidence omitted requested_relative_path"))?;
+            let expected_path = exchange_guest_path(project, &branch_id, requested)?;
+            if !actual_root.eq_ignore_ascii_case(&expected_root)
+                || !actual_path.eq_ignore_ascii_case(&expected_path)
+                || normalize_exchange_relative(echoed)? != *requested
+            {
+                bail!("agent file evidence escaped or drifted from the requested exchange path");
+            }
+        }
+        let evidence_object = evidence
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("agent file evidence response is not an object"))?;
+        evidence_object.insert("project".to_owned(), json!(project));
+        evidence_object.insert("branch_id".to_owned(), json!(branch_id));
+        evidence_object.insert("vm_uuid".to_owned(), json!(vm_uuid));
+        evidence_object.insert("machine_state".to_owned(), json!(machine_state));
+        evidence_object.insert("read_semantics".to_owned(), json!("live-probe-no-persist"));
+        Ok(evidence)
+    }
+
     pub fn branch_file_put(
         &self,
         project: &str,
@@ -2708,9 +3685,6 @@ impl NativeOrchestrator {
         }
         if vm_uuid.eq_ignore_ascii_case("e0b26239-4e20-4e3d-bff0-e44798844d54") {
             blockers.push("UNRELATED_VM: refusing to delete the Kali VM".to_owned());
-        }
-        if branch.host_debugger_state != "STOPPED" || branch.windbg_pid.is_some() {
-            blockers.push("DEBUGGER_ACTIVE: stop WinDbg before destroying the VM".to_owned());
         }
         if machine_state
             .as_ref()
@@ -3486,15 +4460,16 @@ impl NativeOrchestrator {
         base_id: &str,
         confirm: bool,
     ) -> Result<DestroyReport> {
-        self.operation_checkpoint("base_destroy_preflight")?;
         if !confirm {
-            bail!("base destroy requires --confirm");
+            bail!("base destroy requires --dry-run, --confirm-plan HASH, or --confirm");
         }
+        let plan = self.base_destroy_plan(project, base_id)?;
+        self.destroy_base_with_plan(project, base_id, &plan.plan_hash)
+    }
+
+    pub fn base_destroy_plan(&self, project: &str, base_id: &str) -> Result<BaseDestroyPlan> {
         validate_identifier("project", project)?;
         validate_identifier("base", base_id)?;
-        if !self.store.native_branches(project)?.is_empty() {
-            bail!("base destroy requires all project branches to be destroyed first");
-        }
         let base = self
             .store
             .native_base(project, base_id)?
@@ -3504,6 +4479,96 @@ impl NativeOrchestrator {
             .clone()
             .ok_or_else(|| anyhow!("base VM UUID is missing"))?;
         let backend = (self.backend_factory)()?;
+        let machine_state = backend.machine_state(&vm_uuid)?;
+        let dependent_branches = self
+            .store
+            .native_branches(project)?
+            .into_iter()
+            .filter(|branch| branch.base_id == base_id)
+            .map(|branch| branch.branch_id)
+            .collect::<Vec<_>>();
+        let mut blockers = Vec::new();
+        if !dependent_branches.is_empty() {
+            blockers.push(format!(
+                "BASE_HAS_BRANCHES: destroy dependent branches first: {}",
+                dependent_branches.join(", ")
+            ));
+        }
+        if machine_state.running && base.sealed {
+            blockers.push("BASE_RUNNING_SEALED: stop the sealed base before deletion".to_owned());
+        }
+        if machine_state.saved
+            || (!machine_state.running && !machine_state.powered_off && !machine_state.aborted)
+        {
+            blockers.push(
+                "BASE_NOT_COLD: base destroy requires Running unsealed recovery, PoweredOff, or Aborted"
+                    .to_owned(),
+            );
+        }
+        let resource_root = self.workspace.join("state").join("vms").join(project);
+        let resource_directory = resource_root.join(base_id);
+        let resource_directory = validate_owned_resource_directory_allow_missing(
+            &resource_root,
+            &resource_directory,
+            base_id,
+        )?;
+        let estimated_reclaimed_bytes = if resource_directory.exists() {
+            directory_size(&resource_directory)?
+        } else {
+            0
+        };
+        let mut plan = BaseDestroyPlan {
+            schema_version: 1,
+            project: project.to_owned(),
+            base_id: base_id.to_owned(),
+            vm_uuid,
+            vm_name: base.vm_name,
+            lifecycle: base.state.to_string(),
+            sealed: base.sealed,
+            machine_state,
+            resource_directory,
+            estimated_reclaimed_bytes,
+            dependent_branches,
+            blockers,
+            plan_hash: String::new(),
+        };
+        plan.plan_hash = content_hash(&json!({
+            "policy_version":"base-destroy-v1",
+            "project":plan.project,
+            "base_id":plan.base_id,
+            "vm_uuid":plan.vm_uuid,
+            "lifecycle":plan.lifecycle,
+            "sealed":plan.sealed,
+            "machine_state":plan.machine_state,
+            "resource_directory":plan.resource_directory,
+            "estimated_reclaimed_bytes":plan.estimated_reclaimed_bytes,
+            "dependent_branches":plan.dependent_branches,
+            "blockers":plan.blockers,
+        }))?;
+        Ok(plan)
+    }
+
+    pub fn destroy_base_with_plan(
+        &self,
+        project: &str,
+        base_id: &str,
+        confirm_plan: &str,
+    ) -> Result<DestroyReport> {
+        self.operation_checkpoint("base_destroy_preflight")?;
+        let operation_id = self.active_operation_id()?;
+        let plan = self.base_destroy_plan(project, base_id)?;
+        if plan.plan_hash != confirm_plan {
+            bail!("PLAN_STALE: expected --confirm-plan {}", plan.plan_hash);
+        }
+        if !plan.blockers.is_empty() {
+            bail!("BASE_DESTROY_BLOCKED: {}", plan.blockers.join("; "));
+        }
+        let base = self
+            .store
+            .native_base(project, base_id)?
+            .ok_or_else(|| anyhow!("base {project}/{base_id} does not exist"))?;
+        let vm_uuid = plan.vm_uuid.clone();
+        let backend = (self.backend_factory)()?;
         let ownership = OwnedMachineDeleteSpec {
             machine_id: vm_uuid.clone(),
             expected_name: base.vm_name.clone(),
@@ -3511,42 +4576,76 @@ impl NativeOrchestrator {
             ownership_key: "WinBranch/Ownership".to_owned(),
             expected_ownership_value: base.ownership_marker.clone(),
         };
-        let state = backend.machine_state(&vm_uuid)?;
+        self.store.append_operation_event(
+            &operation_id,
+            "INTENT",
+            "base_destroy_plan_verified",
+            &serde_json::to_value(&plan)?,
+            Some(&plan.plan_hash),
+            Some("base-destroy-intent"),
+        )?;
+        let state = plan.machine_state.clone();
         if state.running {
-            if base.sealed {
-                bail!("running sealed base deletion is forbidden");
-            }
+            self.store.append_operation_event(
+                &operation_id,
+                "SIDE_EFFECT_REQUESTED",
+                "base_destroy_force_stop_requested",
+                &json!({"vm_uuid":vm_uuid}),
+                Some(&plan.plan_hash),
+                Some("base-destroy-force-stop-requested"),
+            )?;
             backend.force_power_off_owned_machine(&ownership)?;
             let powered_off = backend.machine_state(&vm_uuid)?;
             if !powered_off.powered_off || powered_off.saved {
                 bail!("confirmed failed base did not reach PoweredOff after recovery cleanup");
             }
-        } else if (!state.powered_off && !state.aborted) || state.saved {
-            bail!("base destroy requires cold PoweredOff or failed Aborted state");
         }
-        let resource_root = self.workspace.join("state").join("vms").join(project);
-        let resource_directory = resource_root.join(base_id);
-        let validated_directory =
-            validate_owned_resource_directory(&resource_root, &resource_directory, base_id)?;
-        let reclaimed_bytes = directory_size(&validated_directory)?;
+        self.store.append_operation_event(
+            &operation_id,
+            "SIDE_EFFECT_REQUESTED",
+            "base_destroy_vbox_requested",
+            &json!({"vm_uuid":vm_uuid,"resource_directory":plan.resource_directory}),
+            Some(&plan.plan_hash),
+            Some("base-destroy-vbox-requested"),
+        )?;
         let delete_progress = backend.delete_owned_machine(&ownership)?;
-        if validated_directory.exists() {
-            fs::remove_dir_all(&validated_directory)?;
+        if plan.resource_directory.exists() {
+            fs::remove_dir_all(&plan.resource_directory)?;
         }
         self.store.delete_native_base_record(project, base_id)?;
+        let after = json!({
+            "base_record_present":false,
+            "machine_registered":false,
+            "resource_directory_present":plan.resource_directory.exists(),
+        });
+        let request_hash = content_hash(&json!({"project":project,"base_id":base_id}))?;
+        let receipt = self.store.create_operation_receipt(NewOperationReceipt {
+            operation_id: &operation_id,
+            outcome: "SUCCEEDED",
+            subject_status: "DESTROYED",
+            request_hash: &request_hash,
+            plan_hash: Some(&plan.plan_hash),
+            before: &serde_json::to_value(&plan)?,
+            after: &after,
+            changes: &json!({"reclaimed_bytes":plan.estimated_reclaimed_bytes}),
+            warnings: &json!([]),
+            next_actions: &json!([format!("winbranch project current")]),
+        })?;
         Ok(DestroyReport {
             project: project.to_owned(),
             resource_kind: "base".to_owned(),
             resource_id: base_id.to_owned(),
             vm_uuid,
-            reclaimed_bytes,
+            reclaimed_bytes: plan.estimated_reclaimed_bytes,
             delete_progress: Some(delete_progress),
             cleanup_complete: true,
             next_step: None,
-            resource_directory: validated_directory,
+            resource_directory: plan.resource_directory.clone(),
             branch_instance_id: None,
             preserved_snapshot_records: 0,
             released_clone_edges: Vec::new(),
+            plan_hash: plan.plan_hash,
+            receipt,
         })
     }
 
@@ -5032,9 +6131,70 @@ impl NativeOrchestrator {
             serial_port,
             bcd_state,
             machine_state,
-            host_debugger_state: branch.host_debugger_state,
-            windbg_pid: branch.windbg_pid,
+            host_debugger_management: "EXTERNAL_USER_MANAGED",
             memory_policy,
+        })
+    }
+
+    pub fn debug_prepare(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+    ) -> Result<DebugPrepareReport> {
+        let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        let branch = self
+            .store
+            .native_branch(project, &branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} does not exist"))?;
+        let vm_uuid = branch
+            .vm_uuid
+            .clone()
+            .ok_or_else(|| anyhow!("branch VM UUID is missing"))?;
+        let materialization = self
+            .store
+            .active_branch_instance(project, &branch_id)?
+            .map(|instance| {
+                self.store
+                    .current_materialization(&instance.branch_instance_id)
+            })
+            .transpose()?
+            .flatten();
+        let materialization_state = materialization
+            .as_ref()
+            .map(|record| record.verification_state.to_string());
+        let mut next_actions = Vec::new();
+        if materialization_state.as_deref() != Some("VERIFIED") {
+            next_actions.push(format!(
+                "winbranch snapshot verify --branch {branch_id} --start-and-return --project {project}"
+            ));
+        } else if !branch.guest_debug_enabled {
+            next_actions.push(format!(
+                "winbranch debug guest enable --branch {branch_id} --project {project}"
+            ));
+        } else {
+            next_actions.push(format!(
+                "winbranch debug connection --branch {branch_id} --project {project}"
+            ));
+        }
+        Ok(DebugPrepareReport {
+            schema_version: 1,
+            project: project.to_owned(),
+            branch_id,
+            vm_uuid,
+            lifecycle: branch.state.to_string(),
+            materialization_id: materialization
+                .as_ref()
+                .map(|record| record.materialization_id.clone()),
+            materialization_state,
+            guest_debug_enabled: branch.guest_debug_enabled,
+            host_debugger_management: "EXTERNAL_USER_MANAGED",
+            named_pipe: branch.debug_pipe,
+            privilege_handoff: json!({
+                "guest":"normal non-Administrator PowerShell; owns VirtualBox and Guest Control",
+                "connection":"print-only; never reveals credentials by default and never starts a debugger",
+                "external_host_debugger":"user launches and controls KD/WinDbg in the host context required by that debugger",
+            }),
+            next_actions,
         })
     }
 
@@ -5058,10 +6218,25 @@ impl NativeOrchestrator {
             .native_base(project, &branch.base_id)?
             .ok_or_else(|| anyhow!("branch base {} is missing", branch.base_id))?;
         let base_spec: BaseSpec = serde_json::from_value(base.spec)?;
-        let pipe = branch.debug_pipe.clone();
-        let manual_host_command = pipe
-            .as_ref()
-            .map(|pipe| format!("windbg.exe -k com:pipe,port={pipe},resets=0,reconnect"));
+        let ready_to_connect = branch.guest_debug_enabled && branch.debug_pipe.is_some();
+        let pipe = branch
+            .debug_pipe
+            .clone()
+            .unwrap_or_else(|| debug_pipe_name(&branch_id));
+        let transport = format!("com:pipe,port={pipe},baud=115200,resets=0,reconnect");
+        let manual_host_command = format!("windbg.exe -k \"{transport}\"");
+        let manual_kd_command = format!("kd.exe -k \"{transport}\"");
+        let next_actions = if ready_to_connect {
+            vec![
+                "launch one printed command yourself in the required host context".to_owned(),
+                "verify the connection and target break-in inside KD or WinDbg".to_owned(),
+            ]
+        } else {
+            vec![
+                format!("winbranch debug guest enable --branch {branch_id} --project {project}"),
+                format!("winbranch debug connection --branch {branch_id} --project {project}"),
+            ]
+        };
         let guest_password = if show_credential {
             Some(self.credential_password(&base_spec.windows.credential_id)?)
         } else {
@@ -5073,6 +6248,9 @@ impl NativeOrchestrator {
             vm_uuid,
             transport: "virtualbox_uart_named_pipe",
             named_pipe: pipe,
+            guest_debug_enabled: branch.guest_debug_enabled,
+            ready_to_connect,
+            readiness_basis: "STORED_GUEST_AND_UART_CONFIGURATION_ONLY",
             serial_debug_port: 1,
             serial_io_address: "0x3F8".to_owned(),
             baud_rate: 115_200,
@@ -5083,11 +6261,17 @@ impl NativeOrchestrator {
             credential_id: base_spec.windows.credential_id,
             guest_password,
             manual_host_command,
+            manual_kd_command,
             host_elevation_required: true,
-            warning: if show_credential {
-                "The VM administrator password is intentionally revealed. Do not redirect this output to logs or CI artifacts. WinBranch does not start the host debugger."
+            host_debugger_management: "EXTERNAL_USER_MANAGED",
+            connection_verification: "USER_VERIFIES_IN_KD_OR_WINDBG",
+            next_actions,
+            warning: if !ready_to_connect {
+                "Guest debugging is not configured. The printed commands are an exact preview but must not be run until `debug guest enable` succeeds. WinBranch never launches, inspects, or stops the host debugger."
+            } else if show_credential {
+                "The VM administrator password is intentionally revealed. Do not redirect this output to logs or CI artifacts. WinBranch never launches, inspects, or stops the host debugger."
             } else {
-                "No TCP debugger port or debugger password exists for serial named-pipe mode. Pass --show-credential only when the VM administrator password must be displayed."
+                "No TCP debugger port or debugger password exists for serial named-pipe mode. WinBranch prints connection commands but never launches, inspects, or stops the host debugger."
             },
         })
     }
@@ -5170,7 +6354,7 @@ impl NativeOrchestrator {
         if powered_off.saved {
             bail!("debug configuration shutdown reached Saved instead of PoweredOff");
         }
-        let pipe_name = format!(r"\\.\pipe\{branch_id}-kd");
+        let pipe_name = debug_pipe_name(&branch_id);
         let serial_deadline = Instant::now()
             .checked_add(Duration::from_secs(60))
             .ok_or_else(|| anyhow!("serial configuration retry deadline overflow"))?;
@@ -5250,159 +6434,11 @@ impl NativeOrchestrator {
             serial_port,
             bcd_state: Some(after_reboot.stdout),
             machine_state,
-            host_debugger_state: branch.host_debugger_state,
-            windbg_pid: branch.windbg_pid,
+            host_debugger_management: "EXTERNAL_USER_MANAGED",
             memory_policy: self.resolved_host_memory_policy(
                 u64::from(base_spec.vm.memory_mb),
                 base_spec.resources.min_host_free_after_start_mb,
             ),
-        })
-    }
-
-    pub fn debug_start(
-        &self,
-        project: &str,
-        requested_branch: Option<&str>,
-    ) -> Result<DebugProcessReport> {
-        self.operation_checkpoint("debug_host_start_preflight")?;
-        let branch_id = self.resolve_branch_id(project, requested_branch)?;
-        self.ensure_branch_materialization_verified(project, &branch_id)?;
-        let branch = self
-            .store
-            .native_branch(project, &branch_id)?
-            .ok_or_else(|| anyhow!("branch {project}/{branch_id} does not exist"))?;
-        if !branch.guest_debug_enabled {
-            bail!("guest debug is not enabled for branch {branch_id:?}");
-        }
-        let pipe_name = branch
-            .debug_pipe
-            .clone()
-            .ok_or_else(|| anyhow!("debug-enabled branch has no stored pipe"))?;
-        let log_path = self
-            .workspace
-            .join("artifacts")
-            .join(&branch_id)
-            .join("debug")
-            .join("windbg.log");
-        if let Some(parent) = log_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let running = running_kd_pids()?;
-        if let Some(pid) = branch.windbg_pid
-            && running.contains(&pid)
-        {
-            return Ok(DebugProcessReport {
-                project: project.to_owned(),
-                branch_id,
-                state: branch.host_debugger_state,
-                pid: Some(pid),
-                adopted: false,
-                reused: true,
-                debugger_path: None,
-                pipe_name: Some(pipe_name),
-                log_path,
-            });
-        }
-        if !running.is_empty() {
-            bail!(
-                "unowned kd.exe processes are running ({running:?}); WinBranch will not adopt or stop them"
-            );
-        }
-        if !host_process_is_elevated()? {
-            bail!(
-                "ENVIRONMENT_BLOCKED: Microsoft requires an elevated debugger for VM serial-pipe kernel debugging; restart the terminal as Administrator"
-            );
-        }
-        let debugger = find_kd_executable()?;
-        let transport = format!("com:pipe,port={pipe_name},resets=0,reconnect");
-        let mut command = Command::new(&debugger);
-        command
-            .args([
-                "-k",
-                &transport,
-                "-c",
-                "g",
-                "-loga",
-                &log_path.to_string_lossy(),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000);
-        let child = command
-            .spawn()
-            .with_context(|| format!("failed to start kernel debugger {}", debugger.display()))?;
-        let pid = child.id();
-        drop(child);
-        thread::sleep(Duration::from_secs(2));
-        if !running_kd_pids()?.contains(&pid) {
-            bail!("kernel debugger process {pid} exited immediately");
-        }
-        self.store.set_native_branch_host_debugger(
-            project,
-            &branch_id,
-            "WAITING_FOR_TARGET",
-            Some(pid),
-        )?;
-        // Elevated debugger process control is deliberately isolated from the
-        // non-elevated VirtualBox control plane.  This command never starts or
-        // queries the VM and never claims a kernel connection from a PID or
-        // pipe alone.  Run `branch start` separately from a normal terminal.
-        let state = "WAITING_FOR_TARGET";
-        self.store
-            .set_native_branch_host_debugger(project, &branch_id, state, Some(pid))?;
-        Ok(DebugProcessReport {
-            project: project.to_owned(),
-            branch_id,
-            state: state.to_owned(),
-            pid: Some(pid),
-            adopted: false,
-            reused: false,
-            debugger_path: Some(debugger),
-            pipe_name: Some(pipe_name),
-            log_path,
-        })
-    }
-
-    pub fn debug_stop(
-        &self,
-        project: &str,
-        requested_branch: Option<&str>,
-    ) -> Result<DebugProcessReport> {
-        self.operation_checkpoint("debug_host_stop_preflight")?;
-        let branch_id = self.resolve_branch_id(project, requested_branch)?;
-        let branch = self
-            .store
-            .native_branch(project, &branch_id)?
-            .ok_or_else(|| anyhow!("branch {project}/{branch_id} does not exist"))?;
-        let log_path = self
-            .workspace
-            .join("artifacts")
-            .join(&branch_id)
-            .join("debug")
-            .join("windbg.log");
-        let running = running_kd_pids()?;
-        let pid = match branch.windbg_pid {
-            Some(pid) if running.contains(&pid) => Some(pid),
-            Some(_) => None,
-            None => None,
-        };
-        if let Some(pid) = pid {
-            stop_owned_kd_process(pid)?;
-        }
-        self.store
-            .set_native_branch_host_debugger(project, &branch_id, "STOPPED", None)?;
-        Ok(DebugProcessReport {
-            project: project.to_owned(),
-            branch_id,
-            state: "STOPPED".to_owned(),
-            pid: None,
-            adopted: false,
-            reused: pid.is_none(),
-            debugger_path: None,
-            pipe_name: branch.debug_pipe,
-            log_path,
         })
     }
 
@@ -5743,9 +6779,8 @@ impl NativeOrchestrator {
         let backend = (self.backend_factory)()?;
         let initial_state = backend.machine_state(&vm_uuid)?;
         // The branch guest is the kernel-debug target, not the debugger host.
-        // Classic windbg.exe/kd.exe remain a host prerequisite for explicit
-        // legacy serial `debug start`; no debugger package is installed in the
-        // base guest.
+        // Classic windbg.exe/kd.exe are external user-managed host tools; no
+        // debugger package is installed in the base guest.
         if record.sealed || record.state == BaseState::Sealed {
             if !initial_state.powered_off || initial_state.saved {
                 bail!("BASE_DIRTY: sealed base is not in cold PoweredOff state");
@@ -7446,104 +8481,6 @@ fn ensure_host_memory_capacity(guest_memory_mb: u64, reserve_mb: u64) -> Result<
     Ok(memory)
 }
 
-fn host_process_is_elevated() -> Result<bool> {
-    let script = "$identity = [Security.Principal.WindowsIdentity]::GetCurrent(); $principal = [Security.Principal.WindowsPrincipal]::new($identity); $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)";
-    let mut command = Command::new("powershell.exe");
-    command.args([
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        script,
-    ]);
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000);
-    let output = command
-        .output()
-        .context("failed to determine whether the host process is elevated")?;
-    if !output.status.success() {
-        bail!(
-            "host elevation probe failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    match String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        value => bail!("host elevation probe returned an unexpected value {value:?}"),
-    }
-}
-
-fn stop_owned_kd_process(pid: u32) -> Result<()> {
-    let output = Command::new("taskkill.exe")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .output()
-        .context("failed to execute PID-scoped taskkill for kernel debugger")?;
-    if !output.status.success() && running_kd_pids()?.contains(&pid) {
-        bail!(
-            "failed to stop kernel debugger PID {pid}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(())
-}
-
-fn running_kd_pids() -> Result<Vec<u32>> {
-    let output = Command::new("tasklist.exe")
-        .args(["/FI", "IMAGENAME eq kd.exe", "/FO", "CSV", "/NH"])
-        .output()
-        .context("failed to query kernel debugger processes")?;
-    if !output.status.success() {
-        bail!(
-            "tasklist failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    let body = String::from_utf8_lossy(&output.stdout);
-    let mut pids = Vec::new();
-    for line in body.lines() {
-        let columns = line
-            .split(',')
-            .map(|value| value.trim().trim_matches('"'))
-            .collect::<Vec<_>>();
-        if columns
-            .first()
-            .is_some_and(|name| name.eq_ignore_ascii_case("kd.exe"))
-            && let Some(pid) = columns.get(1).and_then(|value| value.parse::<u32>().ok())
-        {
-            pids.push(pid);
-        }
-    }
-    Ok(pids)
-}
-
-fn find_kd_executable() -> Result<PathBuf> {
-    let program_files_x86 = std::env::var_os("ProgramFiles(x86)")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
-    let debugger_root = program_files_x86
-        .join("Windows Kits")
-        .join("10")
-        .join("Debuggers")
-        .join("x64");
-    let candidate = debugger_root.join("kd.exe");
-    let candidate = fs::canonicalize(&candidate).with_context(|| {
-        format!(
-            "classic Windows SDK x64 kd.exe was not found at {}",
-            candidate.display()
-        )
-    })?;
-    let debugger_root = fs::canonicalize(&debugger_root)?;
-    if !candidate.is_file() || candidate.parent() != Some(debugger_root.as_path()) {
-        bail!("classic debugger path failed canonical ownership validation");
-    }
-    Ok(candidate)
-}
-
 pub(crate) fn wait_for_powered_off(
     backend: &dyn HypervisorBackend,
     machine_id: &str,
@@ -7836,6 +8773,89 @@ fn copy_from_guest(
             }
         }
     }
+}
+
+fn collect_artifact_prune_candidates(
+    artifact_root: &Path,
+    directory: &Path,
+    indexed_paths: &HashSet<PathBuf>,
+    candidates: &mut Vec<ArtifactPruneCandidate>,
+) -> Result<()> {
+    if !directory.exists() {
+        return Ok(());
+    }
+    let metadata = fs::symlink_metadata(directory)?;
+    reject_host_reparse(directory, &metadata)?;
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        reject_host_reparse(&path, &metadata)?;
+        if metadata.is_dir() {
+            collect_artifact_prune_candidates(artifact_root, &path, indexed_paths, candidates)?;
+        } else if metadata.is_file()
+            && !indexed_paths.contains(&path)
+            && let Some(candidate) = artifact_prune_candidate(artifact_root, &path)?
+        {
+            candidates.push(candidate);
+        }
+    }
+    Ok(())
+}
+
+fn artifact_prune_candidate(
+    artifact_root: &Path,
+    path: &Path,
+) -> Result<Option<ArtifactPruneCandidate>> {
+    artifact_prune_candidate_with_minimum_age(artifact_root, path, Duration::from_secs(60 * 60))
+}
+
+fn artifact_prune_candidate_with_minimum_age(
+    artifact_root: &Path,
+    path: &Path,
+    minimum_age: Duration,
+) -> Result<Option<ArtifactPruneCandidate>> {
+    let relative = path.strip_prefix(artifact_root).map_err(|_| {
+        anyhow!(
+            "ARTIFACT_PRUNE_SCOPE_INVALID: {} is outside {}",
+            path.display(),
+            artifact_root.display()
+        )
+    })?;
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("");
+    if !file_name.ends_with(".partial") {
+        return Ok(None);
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    reject_host_reparse(path, &metadata)?;
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let modified = metadata.modified()?;
+    let age = std::time::SystemTime::now()
+        .duration_since(modified)
+        .unwrap_or_default();
+    if age < minimum_age {
+        return Ok(None);
+    }
+    let modified_unix_seconds = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    Ok(Some(ArtifactPruneCandidate {
+        relative_path: path_to_forward_slashes(relative),
+        absolute_path: path.to_path_buf(),
+        size_bytes: metadata.len(),
+        modified_unix_seconds,
+        sha256: sha256_file(path)?,
+        reason: "unindexed-stale-partial",
+    }))
 }
 
 fn artifact_partial_path(destination: &Path, operation_id: &str) -> Result<PathBuf> {
@@ -10373,7 +11393,7 @@ mod tests {
             ("pub fn driver_inventory", "pub fn driver_collect"),
             ("pub fn driver_collect", "pub fn collect"),
             ("pub fn collect", "pub fn debug_status"),
-            ("pub fn debug_set_enabled", "pub fn debug_start"),
+            ("pub fn debug_set_enabled", "pub fn create_base"),
         ] {
             let start = source.find(start_marker).unwrap();
             let end = source[start..].find(end_marker).unwrap() + start;
@@ -10660,20 +11680,34 @@ windows: { username: vmadmin, credential_id: lab-admin }
     }
 
     #[test]
-    fn elevated_debugger_process_path_never_initializes_or_controls_virtualbox() {
+    fn host_debugger_process_lifecycle_is_external_and_connection_guidance_is_product_owned() {
         let source = include_str!("native.rs");
-        let start = source.find("pub fn debug_start").unwrap();
+        for forbidden in [
+            concat!("pub fn debug_", "start"),
+            concat!("pub fn debug_", "stop"),
+            concat!("taskkill", ".exe"),
+            concat!("tasklist", ".exe"),
+            concat!("set_native_branch_", "host_debugger"),
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "forbidden host control: {forbidden}"
+            );
+        }
+        let start = source.find("pub fn debug_connection").unwrap();
         let end = source[start..]
-            .find("pub fn debug_stop")
+            .find("pub fn debug_set_enabled")
             .map(|offset| start + offset)
             .unwrap();
         let implementation = &source[start..end];
-        assert!(implementation.contains("host_process_is_elevated"));
-        assert!(implementation.contains("WAITING_FOR_TARGET"));
+        assert!(implementation.contains("EXTERNAL_USER_MANAGED"));
+        assert!(implementation.contains("manual_host_command"));
+        assert!(implementation.contains("manual_kd_command"));
+        assert!(implementation.contains("ready_to_connect"));
+        assert!(implementation.contains("debug guest enable"));
         assert!(!implementation.contains("backend_factory"));
         assert!(!implementation.contains("start_machine"));
-        assert!(!implementation.contains("machine_state"));
-        assert!(!implementation.contains("serial_port_state"));
+        assert!(!implementation.contains("Command::new"));
     }
 
     #[test]
@@ -10966,5 +12000,258 @@ windows: { username: vmadmin, credential_id: lab-admin }
                 &json!([]),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn artifact_catalog_paths_are_instance_scoped_and_legacy_is_read_only() {
+        fn unavailable_backend() -> Result<Box<dyn HypervisorBackend>> {
+            bail!("artifact catalog must not initialize VirtualBox")
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let orchestrator = NativeOrchestrator::new(
+            StateStore::open_memory().unwrap(),
+            directory.path(),
+            unavailable_backend,
+        );
+        let scoped = ArtifactRecord {
+            artifact_id: "artifact-1".to_owned(),
+            project_id: "lab".to_owned(),
+            branch_id: "branch".to_owned(),
+            branch_instance_id: Some("instance-1".to_owned()),
+            snapshot_uuid: None,
+            materialization_id: Some("materialization-1".to_owned()),
+            provenance_namespace: Some(
+                "materializations/materialization-1/operations/op-1".to_owned(),
+            ),
+            legacy_unscoped: false,
+            relative_path: "system/inventory.json".to_owned(),
+            sha256: "a".repeat(64),
+            size_bytes: 1,
+            source_branch_uuid: "vm-1".to_owned(),
+            recipe_hash: "recipe".to_owned(),
+            created_at: Utc::now(),
+        };
+        assert_eq!(
+            orchestrator.artifact_record_path(&scoped).unwrap(),
+            directory
+                .path()
+                .join("artifacts")
+                .join("instance-1")
+                .join("materializations")
+                .join("materialization-1")
+                .join("operations")
+                .join("op-1")
+                .join("system")
+                .join("inventory.json")
+        );
+        let legacy = ArtifactRecord {
+            legacy_unscoped: true,
+            branch_instance_id: None,
+            materialization_id: None,
+            provenance_namespace: None,
+            ..scoped
+        };
+        let entry = orchestrator.artifact_catalog_entry(legacy).unwrap();
+        assert!(entry.migration_guidance.unwrap().contains("read-only"));
+        assert!(
+            entry
+                .expected_path
+                .ends_with("artifacts/branch/system/inventory.json")
+        );
+    }
+
+    #[test]
+    fn artifact_prune_candidate_is_partial_only_age_bound_and_scope_bound() {
+        let directory = tempfile::tempdir().unwrap();
+        let artifact_root = directory.path().join("artifacts");
+        let instance = artifact_root.join("instance-1");
+        fs::create_dir_all(&instance).unwrap();
+        let partial = instance.join(".inventory.op-1.partial");
+        fs::write(&partial, b"partial evidence").unwrap();
+        assert!(
+            artifact_prune_candidate(&artifact_root, &partial)
+                .unwrap()
+                .is_none()
+        );
+        let candidate =
+            artifact_prune_candidate_with_minimum_age(&artifact_root, &partial, Duration::ZERO)
+                .unwrap()
+                .unwrap();
+        assert_eq!(candidate.reason, "unindexed-stale-partial");
+        assert_eq!(candidate.sha256.len(), 64);
+
+        let final_file = instance.join("inventory.json");
+        fs::write(&final_file, b"verified").unwrap();
+        assert!(
+            artifact_prune_candidate_with_minimum_age(&artifact_root, &final_file, Duration::ZERO)
+                .unwrap()
+                .is_none()
+        );
+        let outside = directory.path().join("outside.partial");
+        fs::write(&outside, b"outside").unwrap();
+        assert!(
+            artifact_prune_candidate_with_minimum_age(&artifact_root, &outside, Duration::ZERO)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn artifact_catalog_verify_and_export_preserve_immutable_source() {
+        fn unavailable_backend() -> Result<Box<dyn HypervisorBackend>> {
+            bail!("artifact operations must not initialize VirtualBox")
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let store = StateStore::open_memory().unwrap();
+        store.save_project("lab", "recipe", &json!({})).unwrap();
+        let iso = store
+            .save_iso_fingerprint(IsoFingerprint {
+                canonical_path: "C:\\fixture.iso",
+                size_bytes: 1,
+                sha256: "aa",
+                os_type_id: Some("Windows11_64"),
+                os_version: None,
+                os_flavor: None,
+                languages: None,
+                hints: None,
+                unattended_supported: Some(true),
+                images: &json!([]),
+                status: "READY",
+                last_error: None,
+            })
+            .unwrap();
+        store
+            .ensure_native_base(NewNativeBase {
+                project_id: "lab",
+                base_id: "base",
+                spec_hash: "base-spec",
+                spec: &json!({}),
+                spec_source_path: "base.yaml",
+                vm_name: "base",
+                snapshot_name: "frozen-base",
+                iso_id: &iso.iso_id,
+                iso_sha256: &iso.sha256,
+                ownership_marker: "owned",
+            })
+            .unwrap();
+        store
+            .ensure_native_branch(NewNativeBranch {
+                project_id: "lab",
+                branch_id: "branch",
+                base_id: "base",
+                clone_name: "branch",
+                recipe_hash: "recipe",
+                kb_number: None,
+            })
+            .unwrap();
+        let instance = store
+            .ensure_active_branch_instance("lab", "branch", None)
+            .unwrap();
+        let source_operation = store
+            .begin_operation(
+                winbranch_state::NewOperation {
+                    project_id: "lab",
+                    branch_id: Some("branch"),
+                    operation: "collect",
+                    request: &json!({}),
+                    previous_lifecycle: Some("READY"),
+                    checkpoint: "accepted",
+                    owner_pid: 1,
+                    owner_process_started_at: Some(1),
+                    owner_user_sid: Some("sid"),
+                    safe_state: "NO_SIDE_EFFECTS_STARTED",
+                    cancellable: true,
+                },
+                &["project/lab/branch/branch".to_owned()],
+            )
+            .unwrap();
+        let materialization = store
+            .append_materialization(winbranch_state::NewMaterialization {
+                branch_instance_id: &instance.branch_instance_id,
+                snapshot_uuid: None,
+                source_snapshot_uuid: None,
+                origin: MaterializationOrigin::ExternalReconcile,
+                verification_state: VerificationState::Verified,
+                captured_lifecycle: Some("READY"),
+                restored_by_operation_id: Some(&source_operation.operation_id),
+                working_fingerprint: "artifact-export-fixture",
+            })
+            .unwrap();
+        let namespace = format!(
+            "materializations/{}/operations/{}",
+            materialization.materialization_id, source_operation.operation_id
+        );
+        let source_path = directory
+            .path()
+            .join("artifacts")
+            .join(&instance.branch_instance_id)
+            .join(&namespace)
+            .join("system")
+            .join("inventory.json");
+        fs::create_dir_all(source_path.parent().unwrap()).unwrap();
+        fs::write(&source_path, br#"{"status":"verified"}"#).unwrap();
+        let source_hash = sha256_file(&source_path).unwrap();
+        let artifact = store
+            .record_artifact(winbranch_state::NewArtifact {
+                project_id: "lab",
+                branch_id: "branch",
+                branch_instance_id: &instance.branch_instance_id,
+                snapshot_uuid: None,
+                materialization_id: &materialization.materialization_id,
+                provenance_namespace: &namespace,
+                relative_path: "system/inventory.json",
+                sha256: &source_hash,
+                size_bytes: fs::metadata(&source_path).unwrap().len(),
+                source_branch_uuid: "vm-fixture",
+                recipe_hash: "recipe",
+            })
+            .unwrap();
+        store
+            .complete_operation(&source_operation.operation_id, None)
+            .unwrap();
+        let export_operation = store
+            .begin_operation(
+                winbranch_state::NewOperation {
+                    project_id: "lab",
+                    branch_id: Some("branch"),
+                    operation: "artifact.export",
+                    request: &json!({"artifact_id":artifact.artifact_id}),
+                    previous_lifecycle: None,
+                    checkpoint: "accepted",
+                    owner_pid: 1,
+                    owner_process_started_at: Some(1),
+                    owner_user_sid: Some("sid"),
+                    safe_state: "NO_SIDE_EFFECTS_STARTED",
+                    cancellable: true,
+                },
+                &[format!("artifact/{}", artifact.artifact_id)],
+            )
+            .unwrap();
+        let orchestrator = NativeOrchestrator::new(store, directory.path(), unavailable_backend);
+        orchestrator.set_active_operation(Some(export_operation.operation_id.clone()));
+        let catalog = orchestrator.artifact_list("lab", Some("branch")).unwrap();
+        assert_eq!(catalog.artifacts.len(), 1);
+        assert!(catalog.artifacts[0].file_present);
+        assert!(
+            orchestrator
+                .artifact_verify("lab", &artifact.artifact_id)
+                .unwrap()
+                .verified
+        );
+        let destination = directory.path().join("exports");
+        let exported = orchestrator
+            .artifact_export("lab", &artifact.artifact_id, &destination)
+            .unwrap();
+        assert!(exported.exported_path.is_file());
+        assert!(exported.manifest_path.is_file());
+        assert_eq!(sha256_file(&exported.exported_path).unwrap(), source_hash);
+        assert!(source_path.is_file());
+        assert_eq!(
+            orchestrator
+                .store()
+                .artifact(&artifact.artifact_id)
+                .unwrap()
+                .unwrap(),
+            artifact
+        );
     }
 }

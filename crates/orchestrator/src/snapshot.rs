@@ -221,6 +221,10 @@ pub struct BranchSnapshotCloneReport {
     pub clone: BranchCloneResult,
     pub clone_edge: BranchCloneEdgeRecord,
     pub materialization: MaterializationRecord,
+    pub cursor_before: Option<String>,
+    pub cursor_after: Option<String>,
+    pub cursor_changed: bool,
+    pub mandatory_verification: String,
     pub receipt: OperationReceiptRecord,
 }
 
@@ -575,6 +579,7 @@ impl NativeOrchestrator {
         checkpoint_name: Option<&str>,
         target_branch: &str,
         mode: BranchCloneMode,
+        select_target: bool,
     ) -> Result<BranchSnapshotCloneReport> {
         let operation_id = self.active_operation_id()?;
         validate_snapshot_name(target_branch)?;
@@ -954,6 +959,28 @@ impl NativeOrchestrator {
             "target_branch":target_branch,
             "mode":mode,
         }))?;
+        let cursor_before = self.store().cursor(project)?;
+        if select_target {
+            self.store().set_cursor(project, target_branch)?;
+        }
+        let cursor_after = self.store().cursor(project)?;
+        let cursor_changed = cursor_before != cursor_after;
+        self.store().append_operation_event(
+            &operation_id,
+            "DB_COMMITTED",
+            "branch_clone_cursor_selection",
+            &json!({
+                "select_target":select_target,
+                "cursor_before":cursor_before,
+                "cursor_after":cursor_after,
+                "cursor_changed":cursor_changed,
+            }),
+            Some(&target_fingerprints.working),
+            Some("branch-clone-cursor-selection"),
+        )?;
+        let mandatory_verification = format!(
+            "winbranch snapshot verify --branch {target_branch} --start-and-return --project {project}"
+        );
         let receipt = self.store().create_operation_receipt(NewOperationReceipt {
             operation_id: &operation_id,
             outcome: "SUCCEEDED",
@@ -966,11 +993,14 @@ impl NativeOrchestrator {
                 "target_branch":target_branch,
                 "target_vm_uuid":clone.machine.id,
                 "clone_edge_id":clone_edge.clone_edge_id,
+                "cursor_before":cursor_before,
+                "cursor_after":cursor_after,
+                "cursor_changed":cursor_changed,
             }),
-            warnings: &json!(["target guest lifecycle is blocked until start-and-return verification"]),
-            next_actions: &json!([format!(
-                "winbranch snapshot verify --branch {target_branch} --start-and-return --project {project}"
-            )]),
+            warnings: &json!([
+                "target guest lifecycle is blocked until start-and-return verification"
+            ]),
+            next_actions: &json!([mandatory_verification]),
         })?;
         Ok(BranchSnapshotCloneReport {
             schema_version: 1,
@@ -986,6 +1016,10 @@ impl NativeOrchestrator {
             clone,
             clone_edge,
             materialization,
+            cursor_before,
+            cursor_after,
+            cursor_changed,
+            mandatory_verification,
             receipt,
         })
     }
@@ -1947,12 +1981,23 @@ impl NativeOrchestrator {
             .iter()
             .find(|node| node.snapshot_id == target.snapshot_uuid)
             .ok_or_else(|| anyhow!("MISSING_MANAGED: target is absent from VirtualBox"))?;
-        if live.current_snapshot_id.as_deref() == Some(&target.snapshot_uuid)
-            || !node.child_snapshot_ids.is_empty()
-            || snapshot_is_current_ancestor(&live, &target.snapshot_uuid)
-        {
+        if live.current_snapshot_id.as_deref() == Some(&target.snapshot_uuid) {
             bail!(
-                "SNAPSHOT_DELETE_UNSAFE: only a non-current leaf outside current lineage may be deleted"
+                "SNAPSHOT_DELETE_CURRENT: snapshot {} is the current snapshot",
+                target.snapshot_uuid
+            );
+        }
+        if !node.child_snapshot_ids.is_empty() {
+            bail!(
+                "SNAPSHOT_DELETE_HAS_CHILDREN: snapshot {} has child snapshots {:?}",
+                target.snapshot_uuid,
+                node.child_snapshot_ids
+            );
+        }
+        if snapshot_is_current_ancestor(&live, &target.snapshot_uuid) {
+            bail!(
+                "SNAPSHOT_DELETE_CURRENT_ANCESTOR: snapshot {} is in the current lineage",
+                target.snapshot_uuid
             );
         }
         let blockers = self
@@ -1991,10 +2036,17 @@ impl NativeOrchestrator {
     ) -> Result<SnapshotDeleteReport> {
         let operation_id = self.active_operation_id()?;
         let plan = self.snapshot_delete_plan(project, requested_branch, reference)?;
-        if !plan.blockers.is_empty() {
+        if !plan.blockers.protection_reasons.is_empty() {
             bail!(
-                "SNAPSHOT_PROTECTED: delete blocked by protections {:?} and linked clones {:?}",
-                plan.blockers.protection_reasons,
+                "SNAPSHOT_DELETE_PROTECTED: snapshot {} is protected by {:?}",
+                plan.target.snapshot_uuid,
+                plan.blockers.protection_reasons
+            );
+        }
+        if !plan.blockers.active_linked_clone_edges.is_empty() {
+            bail!(
+                "SNAPSHOT_DELETE_CLONE_DEPENDENCY: snapshot {} is referenced by active linked-clone edges {:?}",
+                plan.target.snapshot_uuid,
                 plan.blockers.active_linked_clone_edges
             );
         }
@@ -2911,7 +2963,13 @@ impl NativeOrchestrator {
                 Some(&json!({"test":test_result,"stop_error":format!("{error:#}")})),
                 false,
             )?;
-            bail!("REVERT_REQUIRED: snapshot test target did not stop normally: {error:#}");
+            bail!(
+                "REVERT_REQUIRED: run={} disposable_branch={} disposable_instance={} result_root={} recovery=stop-revert-destroy-then-test-recover: {error:#}",
+                test_run.test_run_id,
+                target_branch,
+                target.instance.branch_instance_id,
+                results_root.display(),
+            );
         }
         let result_manifest = json!({
             "schema_version":1,
@@ -2945,7 +3003,13 @@ impl NativeOrchestrator {
                     Some(&result_manifest),
                     false,
                 )?;
-                bail!("RESULT_EXPORT_REQUIRED: {error:#}");
+                bail!(
+                    "RESULT_EXPORT_REQUIRED: run={} disposable_branch={} disposable_instance={} result_root={} recovery=export-preserved-manifest-then-revert-destroy-test-recover: {error:#}",
+                    test_run.test_run_id,
+                    target_branch,
+                    target.instance.branch_instance_id,
+                    results_root.display(),
+                );
             }
         };
         test_run = self.store().update_snapshot_test_run(
@@ -2991,7 +3055,13 @@ impl NativeOrchestrator {
                     None,
                     false,
                 )?;
-                return Err(error).context("REVERT_REQUIRED: snapshot test restore failed");
+                bail!(
+                    "REVERT_REQUIRED: run={} disposable_branch={} disposable_instance={} result={} recovery=revert-destroy-then-test-recover: {error:#}",
+                    test_run.test_run_id,
+                    target_branch,
+                    target.instance.branch_instance_id,
+                    result_path.display(),
+                );
             }
         };
         let restored_fingerprints = snapshot_fingerprints(&restore.after)?;
@@ -3020,7 +3090,13 @@ impl NativeOrchestrator {
                     None,
                     false,
                 )?;
-                return Err(error).context("REVERT_REQUIRED: reverted target verification failed");
+                bail!(
+                    "REVERT_REQUIRED: run={} disposable_branch={} disposable_instance={} result={} recovery=verify-destroy-then-test-recover: {error:#}",
+                    test_run.test_run_id,
+                    target_branch,
+                    target.instance.branch_instance_id,
+                    result_path.display(),
+                );
             }
         };
         let revert_evidence = json!({
@@ -3039,7 +3115,13 @@ impl NativeOrchestrator {
                     None,
                     false,
                 )?;
-                return Err(error).context("CLEANUP_REQUIRED: reverted test target remains");
+                bail!(
+                    "CLEANUP_REQUIRED: run={} disposable_branch={} disposable_instance={} result={} recovery=destroy-then-test-recover: {error:#}",
+                    test_run.test_run_id,
+                    target_branch,
+                    target.instance.branch_instance_id,
+                    result_path.display(),
+                );
             }
         };
         let terminal_status = if test_passed {
@@ -3076,10 +3158,12 @@ impl NativeOrchestrator {
         })?;
         if !test_passed {
             bail!(
-                "SNAPSHOT_TEST_FAILED: run {} failed; result={}, receipt={}",
+                "SNAPSHOT_TEST_FAILED: run={} disposable_branch={} disposable_instance={} disposable_status=DESTROYED result={} recovery=none receipt={}",
                 test_run.test_run_id,
+                target_branch,
+                target.instance.branch_instance_id,
                 result_path.display(),
-                receipt.receipt_id
+                receipt.receipt_id,
             );
         }
         Ok(SnapshotTestReport {
@@ -3919,6 +4003,11 @@ impl NativeOrchestrator {
                         serde_json::from_value(source.request.get("mode").cloned().ok_or_else(
                             || anyhow!("source clone operation has no persisted mode"),
                         )?)?,
+                        !source
+                            .request
+                            .get("no_use")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
                     )?;
                 return Ok(json!({
                     "schema_version":1,
@@ -4791,6 +4880,11 @@ impl NativeOrchestrator {
                                     anyhow!("source clone operation has no persisted mode")
                                 })?,
                             )?,
+                            !source
+                                .request
+                                .get("no_use")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
                         )?,
                     )?
                 }
@@ -5056,9 +5150,6 @@ impl NativeOrchestrator {
                 context.branch.state
             );
         }
-        if context.branch.host_debugger_state != "STOPPED" || context.branch.windbg_pid.is_some() {
-            bail!("HOST_DEBUGGER_ACTIVE: stop the host debugger before snapshot mutation");
-        }
         Ok(())
     }
 
@@ -5140,12 +5231,6 @@ impl NativeOrchestrator {
         }
         self.store()
             .set_native_branch_debug_state(project, &context.branch_id, false, None)?;
-        self.store().set_native_branch_host_debugger(
-            project,
-            &context.branch_id,
-            "STOPPED",
-            None,
-        )?;
         if let Some(transport) = self
             .store()
             .branch_agent_transport(project, &context.branch_id)?
@@ -5903,7 +5988,7 @@ impl NativeOrchestrator {
             "kb_state":context.branch.kb_state,
             "guest_debug_enabled":context.branch.guest_debug_enabled,
             "guest_bcd_debug_enabled":guest_bcd_debug_enabled,
-            "host_debugger_state":"STOPPED",
+            "host_debugger_management":"EXTERNAL_USER_MANAGED",
         });
         ensure_snapshot_payload_secret_free(&bundle)?;
         Ok(bundle)
@@ -7732,5 +7817,23 @@ mod tests {
         let state_source = include_str!("../../state/src/snapshot.rs");
         assert!(state_source.contains("WINBRANCH_TEST_ABORT_AFTER_OPERATION_EVENT"));
         assert!(state_source.contains("std::process::abort()"));
+    }
+
+    #[test]
+    fn external_host_debugger_process_state_is_not_a_snapshot_gate() {
+        let source = include_str!("snapshot.rs");
+        let start = source.find("fn ensure_snapshot_checkout_allowed").unwrap();
+        let end = source[start..]
+            .find("fn ensure_live_mutation_safe")
+            .map(|offset| start + offset)
+            .unwrap();
+        let gate = &source[start..end];
+        for forbidden in ["host_debugger", "windbg_pid", "legacy_"] {
+            assert!(
+                !gate.contains(forbidden),
+                "external host process state must not block snapshot mutation: {forbidden}"
+            );
+        }
+        assert!(!source.contains(concat!("set_native_branch_", "host_debugger")));
     }
 }

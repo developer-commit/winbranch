@@ -19,3 +19,6 @@ thiserror.workspace = true
 windows-service.workspace = true
 wait-timeout.workspace = true
 rustls.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

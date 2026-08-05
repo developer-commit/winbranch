@@ -49,7 +49,7 @@
    구현되지 않은 기능은 실패가 아니라 `NOT_RUN_IMPLEMENTATION_PENDING`으로 기록한다. 기능이 노출됐지만 계획서의 상태·안전 계약과 다르면 `BLOCKED_CONTRACT_MISMATCH`로 기록한다.
 
 2. **cold-only**  
-   snapshot mutation은 `PoweredOff`, non-Saved에서만 수행한다. host debugger가 연결됐거나 live state가 불안정하면 중지한다.
+   snapshot mutation은 `PoweredOff`, non-Saved에서만 수행한다. host debugger가 연결됐거나 live state가 불안정하면 사용자가 debugger를 먼저 종료하고 중지한다. WinBranch는 외부 debugger process/PID를 탐지하거나 종료하지 않는다.
 
 3. **materialization 우선**  
    checkout과 clone 직후에는 guest lifecycle을 신뢰하지 않는다. materialization 검증이 완료되기 전에는 branch start, PowerShell, KB, debug, file 등 guest-dependent mutation을 허용하지 않는다.

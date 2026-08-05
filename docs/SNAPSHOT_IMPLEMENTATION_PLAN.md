@@ -81,7 +81,7 @@
 ## 5. R3 — checkout와 materialization verify hardening
 
 - [x] checkout restore 직후 VirtualBox에서 되살아난 UART와 NAT redirect를 다시 읽고 비활성화한 뒤 `PENDING`을 commit한다.
-- [x] host debugger와 agent transport DB 상태도 target 검증 전까지 disabled/untrusted로 유지한다.
+- [x] UART와 agent transport DB 상태를 target 검증 전까지 disabled/untrusted로 유지한다. 외부 host debugger process는 제품이 관찰·제어하지 않으며 legacy PID/state는 snapshot gate에 사용하지 않는다.
 - [x] guest boot 전 checkout materialization은 current UUID, `current_state_modified=false`, power/session과 controller/port/device/medium root 계약을 모두 확인한다.
 - [x] clone materialization은 clone edge의 target attachment chain, source snapshot UUID, recipe/base/ownership과 target local tree absence를 다시 확인한다.
 - [x] start-and-return verify에서 captured Windows identity뿐 아니라 KB state, guest debug state, Guest Additions/agent readiness와 transport 기대값을 검증한다.

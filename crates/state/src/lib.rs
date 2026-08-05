@@ -149,9 +149,9 @@ impl StateStore {
         let connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 15 {
+        if version > 16 {
             return Err(StateError::Invariant(format!(
-                "state database schema v{version} is newer than this build supports (v15)"
+                "state database schema v{version} is newer than this build supports (v16)"
             )));
         }
         let migration_backup = if (1..15).contains(&version) {
@@ -263,6 +263,10 @@ impl StateStore {
         }
         if version < 15 {
             self.migrate_snapshot_v15(migration_backup)?;
+            version = 15;
+        }
+        if version < 16 {
+            self.migrate_native_v16()?;
         }
         Ok(())
     }
@@ -337,7 +341,7 @@ impl StateStore {
             "INSERT INTO artifacts(artifact_id,project_id,branch_id,relative_path,sha256,size_bytes,source_branch_uuid,recipe_hash,created_at,branch_instance_id,snapshot_uuid,materialization_id,provenance_namespace,legacy_unscoped) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0)",
             params![artifact_id,artifact.project_id,artifact.branch_id,artifact.relative_path,artifact.sha256,artifact.size_bytes,artifact.source_branch_uuid,artifact.recipe_hash,Utc::now().to_rfc3339(),artifact.branch_instance_id,artifact.snapshot_uuid,artifact.materialization_id,artifact.provenance_namespace],
         )?;
-        self.artifact_by_id(&artifact_id)?.ok_or_else(|| {
+        self.artifact(&artifact_id)?.ok_or_else(|| {
             StateError::Invariant("artifact disappeared after immutable insert".to_owned())
         })
     }
@@ -374,7 +378,7 @@ impl StateStore {
             .map_err(StateError::from)
     }
 
-    fn artifact_by_id(&self, artifact_id: &str) -> Result<Option<ArtifactRecord>, StateError> {
+    pub fn artifact(&self, artifact_id: &str) -> Result<Option<ArtifactRecord>, StateError> {
         self.connection
             .query_row(
                 &format!("{} WHERE artifact_id=?1", ARTIFACT_SELECT),
@@ -382,6 +386,20 @@ impl StateStore {
                 map_artifact,
             )
             .optional()
+            .map_err(StateError::from)
+    }
+
+    pub fn artifacts_for_instance(
+        &self,
+        branch_instance_id: &str,
+    ) -> Result<Vec<ArtifactRecord>, StateError> {
+        let mut statement = self.connection.prepare(&format!(
+            "{} WHERE branch_instance_id=?1 ORDER BY legacy_unscoped DESC,provenance_namespace,relative_path,created_at,artifact_id",
+            ARTIFACT_SELECT
+        ))?;
+        statement
+            .query_map([branch_instance_id], map_artifact)?
+            .collect::<Result<Vec<_>, _>>()
             .map_err(StateError::from)
     }
 

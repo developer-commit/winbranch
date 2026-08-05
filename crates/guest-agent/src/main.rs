@@ -275,6 +275,18 @@ struct ExchangeInspection {
     total_size_bytes: u64,
 }
 
+#[derive(Debug, Serialize)]
+struct ExchangePathEvidence {
+    exchange_root: String,
+    guest_path: String,
+    requested_relative_path: String,
+    exists: bool,
+    kind: Option<&'static str>,
+    size_bytes: Option<u64>,
+    sha256: Option<String>,
+    inspection: Option<ExchangeInspection>,
+}
+
 fn main() {
     if let Err(error) = run() {
         eprintln!("winbranch-agent: {error}");
@@ -1416,6 +1428,35 @@ fn execute(
                 data: serde_json::to_value(inspection)?,
             })
         }
+        "file.exchange.evidence" => {
+            let project = required_string(args, "project")?;
+            let branch = required_string(args, "branch")?;
+            let relative_paths = args
+                .get("relative_paths")
+                .and_then(Value::as_array)
+                .ok_or(AgentError::Argument("relative_paths"))?;
+            if relative_paths.is_empty() || relative_paths.len() > MAX_EXCHANGE_FILES {
+                return Err(AgentError::ExchangePath(format!(
+                    "evidence request must contain 1..={MAX_EXCHANGE_FILES} relative paths"
+                )));
+            }
+            let mut evidence = Vec::with_capacity(relative_paths.len());
+            for relative_path in relative_paths {
+                let relative_path = relative_path
+                    .as_str()
+                    .ok_or(AgentError::Argument("relative_paths[]"))?;
+                evidence.push(exchange_path_evidence(&project, &branch, relative_path)?);
+            }
+            Ok(OperationResult {
+                changed: false,
+                output: None,
+                reboot_required: false,
+                data: json!({
+                    "policy_version":"file-exchange-evidence-v1",
+                    "paths":evidence,
+                }),
+            })
+        }
         "file.exchange.commit" => {
             let project = required_string(args, "project")?;
             let branch = required_string(args, "branch")?;
@@ -2098,6 +2139,13 @@ fn inspect_exchange_path(
     relative_path: &str,
 ) -> Result<ExchangeInspection, AgentError> {
     let root = ensure_exchange_root(project, branch, false)?;
+    inspect_exchange_path_at(&root, relative_path)
+}
+
+fn inspect_exchange_path_at(
+    root: &Path,
+    relative_path: &str,
+) -> Result<ExchangeInspection, AgentError> {
     let relative = exchange_relative_path(relative_path)?;
     let target = root.join(&relative);
     ensure_existing_ancestors_have_no_reparse(&target)?;
@@ -2110,7 +2158,7 @@ fn inspect_exchange_path(
         )));
     }
     let mut inspection = ExchangeInspection {
-        exchange_root: path_string(&root)?,
+        exchange_root: path_string(root)?,
         guest_path: path_string(&target)?,
         requested_relative_path: relative_path.to_owned(),
         kind: if metadata.is_file() {
@@ -2128,6 +2176,71 @@ fn inspect_exchange_path(
         walk_exchange_directory(&target, &target, &mut inspection)?;
     }
     Ok(inspection)
+}
+
+fn exchange_path_evidence(
+    project: &str,
+    branch: &str,
+    relative_path: &str,
+) -> Result<ExchangePathEvidence, AgentError> {
+    validate_exchange_identifier(project, "project")?;
+    validate_exchange_identifier(branch, "branch")?;
+    let root = Path::new(EXCHANGE_ROOT).join(project).join(branch);
+    exchange_path_evidence_at(&root, relative_path)
+}
+
+fn exchange_path_evidence_at(
+    root: &Path,
+    relative_path: &str,
+) -> Result<ExchangePathEvidence, AgentError> {
+    let relative = exchange_relative_path(relative_path)?;
+    let target = root.join(&relative);
+    ensure_existing_ancestors_have_no_reparse(&target)?;
+    match fs::symlink_metadata(&target) {
+        Ok(metadata) => {
+            reject_reparse_metadata(&target, &metadata)?;
+            if metadata.is_file() {
+                Ok(ExchangePathEvidence {
+                    exchange_root: path_string(root)?,
+                    guest_path: path_string(&target)?,
+                    requested_relative_path: relative_path.to_owned(),
+                    exists: true,
+                    kind: Some("file"),
+                    size_bytes: Some(metadata.len()),
+                    sha256: Some(sha256(&target)?),
+                    inspection: None,
+                })
+            } else if metadata.is_dir() {
+                let inspection = inspect_exchange_path_at(root, relative_path)?;
+                Ok(ExchangePathEvidence {
+                    exchange_root: path_string(root)?,
+                    guest_path: path_string(&target)?,
+                    requested_relative_path: relative_path.to_owned(),
+                    exists: true,
+                    kind: Some("directory"),
+                    size_bytes: Some(inspection.total_size_bytes),
+                    sha256: None,
+                    inspection: Some(inspection),
+                })
+            } else {
+                Err(AgentError::ExchangePath(format!(
+                    "exchange evidence target is not a regular file or directory: {}",
+                    target.display()
+                )))
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ExchangePathEvidence {
+            exchange_root: path_string(root)?,
+            guest_path: path_string(&target)?,
+            requested_relative_path: relative_path.to_owned(),
+            exists: false,
+            kind: None,
+            size_bytes: None,
+            sha256: None,
+            inspection: None,
+        }),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn walk_exchange_directory(
@@ -2725,6 +2838,35 @@ mod tests {
             ".winbranch-upload-0123456789abcdef.tmp"
         ));
         assert!(!valid_upload_temporary_name("user-file.tmp"));
+    }
+
+    #[test]
+    fn overwrite_evidence_is_read_only_and_content_bound() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("exchange");
+        fs::create_dir_all(root.join("folder")).unwrap();
+        fs::write(root.join("folder").join("sample.bin"), b"before").unwrap();
+
+        let first = exchange_path_evidence_at(&root, "folder/sample.bin").unwrap();
+        assert!(first.exists);
+        assert_eq!(first.kind, Some("file"));
+        assert_eq!(first.size_bytes, Some(6));
+        let first_hash = first.sha256.unwrap();
+
+        fs::write(root.join("folder").join("sample.bin"), b"after").unwrap();
+        let second = exchange_path_evidence_at(&root, "folder/sample.bin").unwrap();
+        assert_ne!(second.sha256.as_deref(), Some(first_hash.as_str()));
+
+        let directory = exchange_path_evidence_at(&root, "folder").unwrap();
+        assert_eq!(directory.kind, Some("directory"));
+        let inspection = directory.inspection.unwrap();
+        assert_eq!(inspection.files.len(), 1);
+        assert_eq!(inspection.total_size_bytes, 5);
+
+        let missing = exchange_path_evidence_at(&root, "folder/missing.bin").unwrap();
+        assert!(!missing.exists);
+        assert_eq!(missing.kind, None);
+        assert!(!root.join("folder").join("missing.bin").exists());
     }
 
     #[test]

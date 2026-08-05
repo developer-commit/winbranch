@@ -1369,6 +1369,27 @@ impl StateStore {
             .map(Option::flatten)
     }
 
+    pub fn materializations_for_instance(
+        &self,
+        branch_instance_id: &str,
+    ) -> Result<Vec<MaterializationRecord>, StateError> {
+        let mut statement = self.connection.prepare(
+            "SELECT materialization_id FROM branch_materializations WHERE branch_instance_id=?1 ORDER BY created_at,materialization_id",
+        )?;
+        let ids = statement
+            .query_map([branch_instance_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        ids.into_iter()
+            .map(|id| {
+                self.materialization(&id)?.ok_or_else(|| {
+                    StateError::Invariant(
+                        "branch materialization disappeared during history read".to_owned(),
+                    )
+                })
+            })
+            .collect()
+    }
+
     pub fn materializations_restored_by_operation(
         &self,
         operation_id: &str,
@@ -2552,7 +2573,7 @@ mod tests {
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
         assert_eq!(store.foreign_key_violations().unwrap(), 0);
         let synchronous: u32 = store
             .connection
@@ -2857,6 +2878,12 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+        assert_eq!(store.artifact(&first.artifact_id).unwrap().unwrap(), first);
+        assert_eq!(store.artifacts_for_instance(&instance).unwrap().len(), 2);
+        assert_eq!(
+            store.materializations_for_instance(&instance).unwrap(),
+            vec![materialization]
         );
     }
 

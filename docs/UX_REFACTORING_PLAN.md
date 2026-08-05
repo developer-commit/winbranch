@@ -1,8 +1,8 @@
 # WinBranch UX 전용 리팩토링 계획
 
-작성 기준: 2026-08-05 작업 트리
+작성 기준: 2026-08-06 작업 트리
 대상: Windows PowerShell의 `winbranch` CLI, operation/state DB, VirtualBox와 host artifact 경계
-상태: **핵심 안전성 구현 완료, UX 리팩터링 진행 중**
+상태: **전체 UX 리팩터링 COMPLETE (2026-08-06)**
 
 Snapshot tree 구현은 [SNAPSHOT_IMPLEMENTATION_PLAN.md](SNAPSHOT_IMPLEMENTATION_PLAN.md)의 완료 정의 75/75와 실제 VirtualBox release matrix를 통과했다. 이는 snapshot side effect, recovery, provenance와 backup의 안전 계약이 완료됐다는 뜻이며, 사람용 발견성·출력·대상 선택까지 UX 전체가 완료됐다는 뜻은 아니다.
 
@@ -48,16 +48,21 @@ Snapshot tree 구현은 [SNAPSHOT_IMPLEMENTATION_PLAN.md](SNAPSHOT_IMPLEMENTATIO
 - snapshot delete와 branch destroy의 plan hash, tombstone/audit 보존
 - user-selected-path full backup, hash verify와 isolated restore drill
 
-### 2.2 현재 가장 먼저 남은 UX 문제
+### 2.2 장기 계획 최종 결론
 
-snapshot UX 수직 단위에서 status/materialization, 목적별 renderer, checkout plan, protection 해제와 backup 경고를 연결했다. 현재 최우선 문제는 다음과 같다.
+2026-08-06 장기 UX 잔여 범위를 모두 닫았다.
 
-1. `--explicit`은 project만 강제하고 branch cursor 사용을 막지 않는다.
-2. JSON success는 구조화됐지만 runtime error envelope, exit code와 snapshot-specific failure action은 완결되지 않았다.
-3. snapshot test 실패의 result/disposable target/recovery stage와 delete precondition 종류가 공통 error renderer로 연결되지 않았다.
-4. artifact/branch history를 제품 명령으로 탐색·검증하는 UX가 없다.
+1. `--explicit`은 state DB를 열기 전에 project와 branch argument를 강제하고 cursor fallback을 차단한다.
+2. 성공 payload에는 target 선택 출처가, runtime 실패에는 versioned JSON envelope와 stable exit category/safe state/next action이 들어간다.
+3. snapshot test와 delete failure는 result/disposable/recovery 및 blocker 종류를 machine code로 구분한다.
+4. `artifact list|verify|export|prune`과 `branch history`가 active/destroyed instance provenance를 제품 명령으로 탐색한다.
+5. credential secret은 `reveal`에서만 나오고 non-TTY redirect는 추가 승인이 필요하다.
+6. `doctor`, `project list|current|use`, `branch abandon`, `debug prepare|guest|connection`과 stable operation stage를 추가했다. Host debugger process 수명주기는 신뢰할 수 없는 PID 상태와 강제 종료를 제거하고 외부 사용자 책임으로 확정했다.
+7. 모든 성공 응답의 concise/verbose/complete JSON, read semantics, locale/message-key 분리와 stderr JSONL progress를 구현했다.
+8. base destroy, forced stop, file overwrite를 fresh plan에 묶고 overwrite는 host/guest content hash와 directory manifest를 함께 검증한다.
+9. 전체 visible leaf help golden, README/UX command parser, human/JSON/non-TTY/JSONL binary contract와 사용자 여정 matrix gate를 release test에 넣었다.
 
-따라서 다음 수직 단위는 snapshot core를 다시 구현하는 작업이 아니라 status/target/plan/renderer/help/error를 하나의 복구 가능한 UX로 연결한다.
+장기 계획에 남은 구현 항목은 없다. Snapshot core의 안전 불변식은 유지했고 host debugger process lifecycle을 의도적 외부 책임으로 명확히 했다.
 
 ## 3. 문제 목록과 현재 상태
 
@@ -66,25 +71,25 @@ snapshot UX 수직 단위에서 status/materialization, 목적별 renderer, chec
 | UX-001 | P0 | 완료 | lifecycle과 operation/capability가 분리됐고 debug/collect가 lifecycle을 덮어쓰지 않는다. |
 | UX-002 | P0 | 완료 | 모든 mutation이 persistent operation과 atomic resource lock을 사용하고 실제 process-kill recovery를 통과했다. |
 | UX-003 | P0 | 완료 | schema/runtime/sample, memory precedence와 recipe-relative path가 일치한다. |
-| UX-004 | P1 | 부분 | `kb candidates\|select\|reject`와 `branch resume`은 있으나 `branch abandon`은 없다. |
-| UX-005 | P1 | 부분 | operation list/show/watch/cancel/recover/resume과 snapshot recovery가 있으나 상위 단계의 안정된 사람용 progress 명칭은 부족하다. |
+| UX-004 | P1 | 완료 | `kb candidates\|select\|reject`, explicit resume과 plan-bound `branch abandon keep\|archive\|delete`를 제공한다. |
+| UX-005 | P1 | 완료 | operation recovery와 함께 stable stage/expected-next, TTY 및 JSONL progress를 제공한다. |
 | UX-006 | P1 | 완료 | status가 최근 operation/error/safe state와 branch별 materialization ID/origin/state/assurance/age/next action을 함께 표시한다. |
-| UX-007 | P1 | 미완료 | `use/current`만 있고 project command가 없으며 `--explicit`이 branch cursor를 금지하지 않는다. |
-| UX-008 | P2 | 미완료 | debug guest/host namespace, prepare와 권한 handoff가 없다. |
-| UX-009 | P1 | 부분 | snapshot view/mutation은 human renderer가 생겼지만 전체 command와 runtime JSON error envelope/안정된 exit code는 남아 있다. |
-| UX-010 | P1 | 미완료 | credential reveal의 TTY/redirect guard와 명확한 global scope 표시가 없다. |
-| UX-011 | P1 | 부분 | destroy 뒤 immutable artifact/index/audit는 보존하지만 이를 찾는 artifact CLI가 없다. |
-| UX-012 | P2 | 미완료 | ISO scan의 범위, 현재 파일과 진행률이 드러나지 않는다. |
+| UX-007 | P1 | 완료 | `--explicit`, target provenance와 persistent `project list\|current\|use` cursor를 제공한다. |
+| UX-008 | P2 | 완료 | `debug prepare`, guest 구성 namespace와 copyable external KD/WinDbg connection handoff를 제공하며 host process를 실행·감시·종료하지 않는다. |
+| UX-009 | P1 | 완료 | versioned error와 모든 success의 concise/verbose/JSON, stderr JSONL progress를 분리했다. |
+| UX-010 | P1 | 완료 | `credential status\|reveal`, global scope와 non-TTY `--allow-redirect` guard를 적용했고 debug credential 공개도 같은 guard를 사용한다. |
+| UX-011 | P1 | 완료 | artifact list/verify/export/plan-bound partial prune와 branch instance history를 추가해 destroy 뒤 provenance를 조회한다. |
+| UX-012 | P2 | 완료 | ISO scan payload/journal/progress에 scope, inspected 파일, index/total/status가 드러난다. |
 | UX-013 | P0 | 완료 | ISO/agent relative path를 recipe directory 기준으로 통일했다. |
-| UX-014 | P2 | 부분 | snapshot stored/`--live`/reconcile은 분리됐지만 CLI 전체의 pure-read/live-probe/refresh 의미는 일관되지 않다. |
-| UX-015 | P1 | 부분 | snapshot leaf argument/flag help와 parser smoke는 보강했지만 전체 leaf help golden과 README drift 검증은 남아 있다. |
+| UX-014 | P2 | 완료 | 모든 command 결과가 pure-state-read/live-probe-no-persist/refresh-and-persist/mutation을 표시한다. |
+| UX-015 | P1 | 완료 | 전체 visible leaf purpose/help golden과 README/UX parser/drift test가 release gate에 있다. |
 | UX-016 | P1 | 완료 | `list` compact available 표, `tree` hierarchy, `current` working/materialization, `show` detail/blocker renderer를 분리했다. tombstone은 기본 topology에서 audit count로 분리한다. |
 | UX-017 | P1 | 완료 | top-level status branch payload와 사람 출력에 current materialization record, assurance와 next action을 추가했다. |
 | UX-018 | P1 | 완료 | checkout `--dry-run`이 stop/restore/capture 없이 stable live fingerprint와 disk policy에 묶인 plan hash를 반환하며 전달된 stale confirm hash를 거부한다. |
 | UX-019 | P1 | 완료 | `snapshot protections`와 plan-bound `snapshot unprotect`를 추가했고 transaction CAS로 unscoped USER만 제거한다. |
 | UX-020 | P1 | 완료 | backup create/verify 기본 출력이 logical path, source/destination volume, physical separation, 보존 cold VM과 same-volume 경고를 표시한다. |
 | UX-021 | P1 | 완료 | status/current/verify renderer가 cold structural, start-and-return, captured assurance를 구분하고 후속 delete evidence에서도 legacy evidence를 추론한다. |
-| UX-022 | P1 | 부분 | snapshot success receipt/next action renderer는 구현했지만 공통 failure envelope와 test failure recovery 요약은 남아 있다. |
+| UX-022 | P1 | 완료 | snapshot success receipt와 공통 failure envelope가 operation/target/safe state/structured test recovery details/exact next action을 함께 표시한다. |
 
 ## 4. Snapshot UX의 현재 안전 모델
 
@@ -141,7 +146,7 @@ flowchart LR
 winbranch doctor
 winbranch project list|current|use
 winbranch base create|resume|status|destroy
-winbranch branch create|clone|resume|start|stop|identity|destroy
+winbranch branch create|clone|resume|abandon|start|stop|identity|destroy
 winbranch snapshot list|tree|current|show
 winbranch snapshot create|checkout|verify|reconcile
 winbranch snapshot delete|protect|unprotect
@@ -151,12 +156,19 @@ winbranch operation list|show|watch|cancel|resume|recover
 winbranch kb candidates|select|reject|status
 winbranch debug prepare
 winbranch debug guest enable|disable|status
-winbranch debug host start|stop|status
+winbranch debug connection
 winbranch artifact list|verify|export|prune
 winbranch credential status|set|reveal
 ```
 
 `doctor`는 mutation 없이 현재 권한, workspace/state DB, VirtualBox/API, Guest Additions ISO, agent/debugger path, memory/disk policy와 active operation/lock을 검사한다. 수정은 별도 `--fix` 없이는 하지 않는다.
+
+### 5.3 debug 책임 경계
+
+- 제품 책임: guest BCD serial target, branch별 VirtualBox UART/named pipe, stored/live 구성 조회, 미구성 상태에서도 preview와 exact enable next action이 포함된 copyable KD/WinDbg connection 명령, 외부 실행 책임 안내.
+- 사용자 책임: host debugger 설치, 실행, interactive connection/break-in/symbol 확인, 로그 정책, 정상 종료.
+- 제품 금지: KD/WinDbg spawn, process 열거·PID 추적, 연결 상태 추정, taskkill. 과거 DB host state/PID는 migration 호환용 inert 값이며 snapshot/destroy blocker가 아니다.
+- 호환 입력: 과거 `debug host ...`와 `debug start|stop`은 process 부수효과 없이 `HOST_DEBUGGER_EXTERNAL`과 exact `debug connection` next action을 반환한다.
 
 ## 6. 단계별 실행 계획
 
@@ -176,7 +188,7 @@ winbranch credential status|set|reveal
 
 ### Phase 1 — 복구 가능한 operation
 
-상태: **핵심 recovery 완료, 사용자 포기 흐름 잔여**
+상태: **완료**
 
 - [x] `operation list|show|watch|cancel|resume|recover`
 - [x] Ctrl+C 1회 cancel request, 2회 Windows handler handoff
@@ -185,30 +197,30 @@ winbranch credential status|set|reveal
 - [x] KB candidates/select/reject와 approval fingerprint
 - [x] snapshot create/checkout/verify/reconcile/delete/clone/backup recovery dispatcher
 - [x] 충분한 evidence가 없을 때 quarantine/manual next action receipt
-- [ ] `branch abandon`과 keep/delete/archive 선택
-- [ ] checkpoint의 안정된 사용자용 stage name과 예상 다음 단계
+- [x] `branch abandon`과 keep/delete/archive 선택
+- [x] checkpoint의 안정된 사용자용 stage name과 예상 다음 단계
 
-Phase 1 잔여 종료 조건:
+Phase 1 종료 조건:
 
 - 사용자가 지원되지 않는 resume을 시도하면 지원 범위와 정확한 대체 명령을 받는다.
 - KB/branch 흐름을 VM 보존 또는 제거 정책과 함께 제품 명령으로 안전하게 포기할 수 있다.
 
 ### Phase 2 — 대상 선택과 위험 동작
 
-상태: **부분 구현**
+상태: **완료**
 
-- [ ] `project list|current|use`와 project 선택 출처 표시
-- [ ] `--explicit` branch-scoped mutation에서 `--branch` 필수화
-- [ ] 사람 모드 mutation preflight에 project/branch/instance/VM UUID와 선택 출처 표시
-- [ ] branch 생성/clone의 cursor 변경 표시와 `--no-use`
-- [ ] `debug prepare`, guest/host namespace와 권한 handoff
+- [x] `project list|current|use`와 project 선택 출처 표시
+- [x] `--explicit` branch-scoped 명령에서 `--branch` 필수화 및 state-open 전 거부
+- [x] 사람/JSON 성공과 error envelope에 project/branch 선택 출처 표시
+- [x] clone의 target cursor before/after/change와 `--no-use`, mandatory guest verify 표시
+- [x] `debug prepare`, guest 구성과 외부 KD/WinDbg connection handoff; host process lifecycle은 명시적 비범위
 - [x] `branch destroy --dry-run -> --confirm-plan -> receipt`
 - [x] `snapshot delete --dry-run -> --confirm-plan -> receipt`
 - [x] modified checkout의 preserve 또는 fingerprint-bound discard 승인
 - [x] checkout의 side-effect-free `--dry-run`과 fingerprint-bound confirm
 - [x] protection reason 조회와 USER-only `snapshot unprotect --dry-run -> --confirm-plan`
-- [ ] base destroy/force stop/overwrite를 포함한 공통 plan contract
-- [ ] 조회 명령을 pure read/live probe/refresh-and-persist로 명명·표시
+- [x] base destroy/force stop/overwrite를 포함한 공통 plan contract
+- [x] 조회 명령을 pure read/live probe/refresh-and-persist로 명명·표시
 
 Phase 2 종료 조건:
 
@@ -218,7 +230,7 @@ Phase 2 종료 조건:
 
 ### Phase 2S — Snapshot 상태·흐름 UX
 
-상태: **표현 핵심 완료, failure/target-selection 잔여**
+상태: **완료**
 
 - [x] cold-only와 Saved-state 보존
 - [x] stored/`--live`/reconcile write 경계
@@ -231,12 +243,12 @@ Phase 2 종료 조건:
 - [x] `snapshot list`는 compact table, `tree`는 parent hierarchy, `current`는 working/materialization, `show`는 단일 detail로 분리
 - [x] create/checkout/verify/reconcile/delete/clone/test/backup 사람용 success/receipt renderer
 - [x] checkout 성공 시 `PENDING` gate와 copyable verify 명령을 마지막 두 줄에 고정
-- [ ] clone 성공 시 target cursor 변화와 mandatory `--start-and-return` 표시
+- [x] clone 성공 시 target cursor 변화와 mandatory `--start-and-return` 표시
 - [x] verify 결과에 `structural`/`guest-verified` assurance label과 최종 power state 표시
 - [x] reconcile 결과에 classification, persisted 여부, 자동으로 하지 않은 행동 표시
-- [ ] delete blocker를 protection reason/child/current/clone edge별로 표준화
+- [x] delete blocker를 protection reason/child/current/clone edge별 machine code로 표준화
 - [x] backup create/verify에서 logical path domain, source/destination volume, physical separation과 보존되는 cold backup VM 표시
-- [ ] test failure에서 result path, disposable target, required recovery stage를 한 화면에 표시
+- [x] test failure에서 result path, disposable target, required recovery stage를 한 화면과 JSON details에 표시
 
 Phase 2S 종료 조건:
 
@@ -247,18 +259,18 @@ Phase 2S 종료 조건:
 
 ### Phase 3 — 출력, 오류, help와 민감정보
 
-상태: **미완료**
+상태: **완료**
 
-- [ ] 모든 성공 응답에 concise human renderer, `--verbose`, `--json` 분리
-- [ ] 모든 runtime 오류에 versioned JSON envelope
-- [ ] stable exit code taxonomy: usage/precondition/busy/user-action/transient/invariant
-- [ ] error catalog: retryability, safe state, operation ID, target, next actions
-- [ ] snapshot error mapping에 `snapshot current|verify|reconcile|delete --dry-run` 등 exact action 추가
-- [ ] TTY progress와 `--events jsonl` protocol 분리
-- [ ] leaf command/argument/flag help에 목적, 부수효과, 기본값, 성공 state와 복구법 추가
-- [ ] README fenced command와 CLI parser smoke test
-- [ ] credential 공개를 `reveal`로 분리하고 non-TTY redirect guard 추가
-- [ ] 영어 machine code와 locale 가능한 사용자 문구 분리
+- [x] 모든 성공 응답에 concise human renderer, `--verbose`, `--json` 분리
+- [x] 모든 runtime 오류에 versioned JSON envelope
+- [x] stable exit code taxonomy: usage/precondition/busy/user-action/transient/invariant
+- [x] error catalog: retryability, safe state, operation ID, target, structured details, next actions
+- [x] snapshot error mapping에 `snapshot current|verify|reconcile|tree|protections|unprotect --dry-run` exact action 추가
+- [x] TTY progress와 `--events jsonl` protocol 분리
+- [x] leaf command/argument/flag help에 목적, 부수효과, 기본값, 성공 state와 복구법 추가
+- [x] README fenced command와 CLI parser smoke test
+- [x] credential 공개를 `reveal`로 분리하고 non-TTY redirect guard 추가
+- [x] 영어 machine code와 locale 가능한 사용자 문구 분리
 
 Phase 3 종료 조건:
 
@@ -269,7 +281,7 @@ Phase 3 종료 조건:
 
 ### Phase 4 — Artifact, 삭제와 장기 보존
 
-상태: **저장 모델 완료, 탐색 UX 미완료**
+상태: **완료**
 
 - [x] immutable branch instance/materialization/operation artifact namespace
 - [x] snapshot UUID와 provenance namespace를 artifact index에 기록
@@ -277,10 +289,10 @@ Phase 3 종료 조건:
 - [x] collect/test-result의 temp/hash/flush/atomic rename
 - [x] snapshot delete와 branch destroy에서 artifact/index/materialization/receipt 보존
 - [x] destroy plan/receipt의 reclaimed bytes, snapshot tree, preserved rows와 dependency release
-- [ ] `artifact list|verify|export|prune`와 manifest schema 공개
-- [ ] branch 표시 ID 재사용 시 instance history를 탐색하는 UI
-- [ ] legacy unscoped artifact의 read-only catalog와 migration 안내
-- [ ] partial/quarantine 파일의 provenance-aware cleanup plan
+- [x] `artifact list|verify|export|prune`와 manifest schema v1 공개
+- [x] branch 표시 ID 재사용 시 active/destroyed instance history를 탐색하는 UI
+- [x] legacy unscoped artifact의 read-only catalog와 migration 안내
+- [x] old/unindexed `.partial`만 대상으로 하는 provenance-aware cleanup plan/hash/receipt
 
 Phase 4 종료 조건:
 
@@ -290,15 +302,15 @@ Phase 4 종료 조건:
 
 ### Phase 5 — 문서·release contract 자동화
 
-상태: **부분 구현**
+상태: **완료**
 
 - [x] snapshot 구현/테스트 계획, guide, result의 책임 분리
 - [x] snapshot release help와 workspace test/clippy/build gate
-- [ ] UX 가이드의 command block parser smoke test
-- [ ] help golden snapshot과 README/UX docs drift 검사
-- [ ] human/JSON/non-TTY output golden test
-- [ ] error envelope/exit code binary contract test
-- [ ] release checklist에 target/materialization/backup warning UX 인수 추가
+- [x] UX 가이드의 command block parser smoke test
+- [x] help golden snapshot과 README/UX docs drift 검사
+- [x] human/JSON/non-TTY output golden test
+- [x] error envelope/exit code/stdout/stderr binary contract test
+- [x] release checklist에 target/materialization/backup/artifact warning UX 인수 추가
 
 ## 7. 사용자 여정별 인수 시나리오
 
@@ -318,7 +330,7 @@ Phase 4 종료 조건:
 | snapshot test | pass/test fail/result fail/revert fail/cleanup fail | result path와 disposable target recovery를 잃지 않음 |
 | backup | C: same-volume/다른 volume/hash fail/drill fail | path/volume을 구분하고 보존 backup VM과 disposable drill target, 검증 전 보호 불가를 표시 |
 | external mutation | checkout/delete/rename/marker damage/foreign | 자동 adopt/delete 없이 reconcile evidence와 recovery 안내 |
-| debug | PENDING/READY/NEEDS_USER_ACTION, 권한 전환 | gate/lifecycle/capability를 혼동하지 않고 exact next command 제공 |
+| debug | PENDING/READY/NEEDS_USER_ACTION, guest→external handoff, legacy host command | gate/lifecycle/capability를 혼동하지 않고 exact connection command 제공; host process 부수효과 0 |
 | artifact | copy/hash fault, destroy, branch ID reuse | 이전 정상 파일과 provenance 보존, CLI 탐색 가능 |
 | 자동화 | `--explicit --json`, redirect, Ctrl+C | target/stdout/stderr/error/exit 계약이 결정적 |
 
@@ -338,38 +350,40 @@ Phase 4 종료 조건:
 
 ### 8.1 상태와 recovery
 
-- transition table unit/property test
-- 모든 외부 부수효과 전후 journal fault injection
-- process-kill 뒤 operation recover/resume와 duplicate side-effect 부재 검증
-- 두 process resource-lock serialization
-- append-only materialization/verification/observation/receipt constraint
+- [x] transition table unit/property test
+- [x] 모든 외부 부수효과 전후 journal fault injection
+- [x] process-kill 뒤 operation recover/resume와 duplicate side-effect 부재 검증
+- [x] 두 process resource-lock serialization
+- [x] append-only materialization/verification/observation/receipt constraint
 
 ### 8.2 Snapshot UX contract
 
 - [x] list/tree/current/show가 서로 다른 required field와 renderer를 갖는 golden test
 - [x] status materialization/assurance/next action golden test
-- checkout dry-run과 execute plan hash/freshness binary test
-- PENDING/DRIFTED gate error의 human/JSON/exit/next-action test
+- [x] checkout dry-run과 execute plan hash/freshness binary test
+- [x] PENDING/DRIFTED gate error의 human/JSON/exit/next-action test
 - [x] protect/unprotect reason과 clone/backup dependency authorization test
-- same-volume backup warning과 different-volume positive assertion test
+- [x] same-volume backup warning과 different-volume positive assertion test
 - [x] 200/201 node 출력·오류 계약 test
 
 ### 8.3 CLI와 문서
 
-- root와 모든 leaf help golden test
-- global option의 command 앞/뒤 parser test
-- `--explicit` project/branch selection test
-- README와 UX 문서 PowerShell block parser smoke test
-- human/JSON/non-TTY stdout/stderr binary contract test
+- [x] root와 모든 leaf help golden test
+- [x] global option의 command 앞/뒤 parser test
+- [x] `--explicit` project/branch selection test
+- [x] README와 UX 문서 PowerShell block parser smoke test
+- [x] runtime error human/JSON/non-TTY stdout/stderr binary contract test
 
 ### 8.4 보안과 데이터 회수
 
-- secret canary를 state bundle, receipt, error, progress, JSON과 artifact에서 검색
-- artifact atomicity와 prior-final preservation test
-- destroy 뒤 instance/snapshot/materialization/artifact/receipt 조회 test
-- unprotect와 prune의 dry-run/hash confirm 및 unauthorized reason 거부 test
+- [x] secret canary를 state bundle, receipt, error, progress, JSON과 artifact에서 검색
+- [x] artifact atomicity와 prior-final preservation/export test
+- [x] destroy 뒤 instance/snapshot/materialization/artifact/receipt 조회 test
+- [x] unprotect와 prune의 dry-run/hash confirm 및 unauthorized reason 거부 test
 
 실제 VirtualBox 검증은 [SNAPSHOT_TEST_GUIDE.md](SNAPSHOT_TEST_GUIDE.md)를 사용하고 결과는 [SNAPSHOT_TEST_RESULTS.md](SNAPSHOT_TEST_RESULTS.md)에 요약한다. UX 문서에는 fixture UUID나 반복 실행 로그를 복제하지 않는다.
+
+최종 release gate는 최소 `cargo test --workspace --all-targets --jobs 1`을 포함하며 format/check/clippy/release build/help와 실제 환경 read-only/dry-run 인수를 함께 통과해야 한다.
 
 ## 9. UX 측정 지표
 
@@ -427,4 +441,4 @@ UX 리팩터링은 다음 조건을 모두 만족할 때 완료로 판정한다.
 11. branch/VM/snapshot을 삭제해도 artifact와 immutable audit provenance를 CLI로 조회·검증한다.
 12. 사용자 여정 matrix, fault/concurrency/contract/help/doc tests가 release gate에 포함된다.
 
-현재 판정: **NOT COMPLETE**. Snapshot 표현 수직 단위의 핵심은 충족했지만 Phase 2의 target selection, Phase 2S의 failure edge, Phase 3의 전역 error/output 계약과 Phase 4의 artifact 탐색 UX가 남아 있다.
+현재 판정: **전체 UX 계획 COMPLETE**. 최종 완료 정의 12개 조건은 project/branch target provenance, 분리된 상태 축, actionable status, plan/hash/receipt, recovery/abandon, exact next action, deterministic explicit JSON, 목적별 snapshot renderer, path/volume failure-domain 구분, secret guard, durable artifact/history와 사용자 여정·fault·contract·help·docs release gate로 모두 충족한다. Debug는 guest/VirtualBox 환경 구성과 외부 접속 명령 안내까지가 제품 책임이며 host debugger process lifecycle은 명시적 비범위다. 이 경계는 안전 gate를 완화하지 않는다.

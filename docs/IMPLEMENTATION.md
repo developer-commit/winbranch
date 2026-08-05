@@ -26,14 +26,14 @@
 - optional mTLS agent TCP progress/cancel/replay/journal
 - safe file put/get exchange root
 - driver inventory/export/active binary와 artifact manifest
-- classic serial debug enable/disable/status/connection/start/stop
+- classic serial debug guest enable/disable/status와 external connection handoff
 - 항상 적용되는 recipe host memory admission과 `--safe <FREE_MIB>` invocation override
 
 ## Serial debugging 계약
 
-`debug enable`은 guest BCD에 serial debugport 1, 115200 baud를 적용하고 UART1을 IRQ 4, I/O `0x3F8`, named-pipe server mode로 구성한다. `debug status`는 guest debug flag, UART, VM state와 host debugger process를 별도 상태로 반환한다. `debug connection`은 수동 classic debugger 명령만 출력한다.
+`debug guest enable`은 guest BCD에 serial debugport 1, 115200 baud를 적용하고 UART1을 IRQ 4, I/O `0x3F8`, named-pipe server mode로 구성한다. `debug status`는 guest debug flag, UART와 VM state를 반환하지만 외부 host debugger process나 연결 상태를 관찰했다고 주장하지 않는다. `debug connection`은 branch별 named pipe에 맞춘 수동 KD/WinDbg 명령을 항상 출력하고, 구성이 미완료면 `ready_to_connect=false`와 exact enable next action으로 preview임을 명시한다.
 
-VM/Guest Control/UART 작업은 Medium-integrity 사용자에 고정된다. `debug start/stop`만 High-integrity 관리자 경로이며 이 경로는 VirtualBox backend를 초기화하지 않는다.
+VM/Guest Control/UART 작업은 Medium-integrity 사용자에 고정된다. Host KD/WinDbg 설치·실행·제어·종료는 사용자 책임이며, WinBranch는 관리자 host-debugger 실행 경로를 제공하지 않는다. 관리 권한이 필요하다면 사용자가 `debug connection`이 출력한 명령을 적절한 host context에서 직접 실행한다.
 
 ## KDNET 제거 내용
 

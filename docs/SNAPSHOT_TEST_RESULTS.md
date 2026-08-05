@@ -1,6 +1,6 @@
 # Branch snapshot implementation test results
 
-검증 일자: 2026-08-05 (Asia/Seoul)
+검증 일자: 2026-08-05, 최종 회귀 2026-08-06 (Asia/Seoul)
 기준: `SNAPSHOT_IMPLEMENTATION_PLAN.md`, `SNAPSHOT_TEST_GUIDE.md`
 
 ## 1. 최종 판정
@@ -13,7 +13,7 @@
 | R2 recovery/reconcile | PASS | 실제 process-kill 비중복 복구, 외부 mutation 전체 분류, backend `UNKNOWN` 보존 |
 | R3 materialization verify | PASS | identity/KB/debug/Additions/agent/transport, cold session 안정화와 secret canary |
 | R4 clone/delete/destroy | PASS | CloneTo 5경계 복구, leaf merge, plan-bound destroy와 dependency 해제 |
-| R5 backup/release | PASS | user-path full backup, 독립 re-hash, isolated restore drill, 140-test release gate |
+| R5 backup/release | PASS | user-path full backup, 독립 re-hash, isolated restore drill, 163-test release gate |
 
 ## 2. 구현 중 발견해 수정한 결함
 
@@ -31,12 +31,12 @@
 
 | 명령 | 결과 |
 |---|---|
-| `cargo test --workspace --all-targets` | PASS, 140 passed / 0 failed |
-| `cargo test --release --workspace --all-targets` | PASS, 140 passed / 0 failed |
+| `cargo test --workspace --all-targets` | PASS, 163 passed / 0 failed |
+| `cargo test --release --workspace --all-targets` | PASS, 163 passed / 0 failed |
 | `cargo test --workspace --doc` | PASS |
 | `cargo check --workspace --all-targets` | PASS |
 | `cargo fmt --all -- --check` | PASS |
-| `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | PASS |
 | `cargo build --release --workspace` | PASS |
 | release version/snapshot/backup/operation help | PASS, `winbranch 0.1.0` |
 | `git diff --check` | PASS |
@@ -97,7 +97,7 @@ disposable clone에서 계측한 대표 mutation:
 
 ## 8. Snapshot UX 수직 단위 회귀
 
-2026-08-05 UX 리팩터링 뒤 기존 canonical fixture에 mutation 없이 release CLI를 재적용했다.
+2026-08-05 snapshot renderer와 2026-08-06 잔여 UX 리팩터링 뒤 기존 canonical fixture에 destructive mutation 없이 release CLI를 재적용했다.
 
 | 검증 | 결과 | 핵심 증거 |
 |---|---|---|
@@ -107,5 +107,22 @@ disposable clone에서 계측한 대표 mutation:
 | protection UX | PASS | `BACKUP_REQUIRED:<backup-id>`와 `USER` 조회, USER-only unprotect plan `27ab34...a66462b6`; confirm 실행은 canonical 보호 보존을 위해 생략. |
 | backup renderer | PASS | 기존 26.9GB payload 독립 re-hash, operation `op-e0b3fd07fcb649c98238018c8ee038b5`; same-volume `physical separation: NO`와 장치 장애 격리 비주장 경고 표시. |
 | 보호 CAS/assurance 회귀 | PASS | invalid backup 선검증, exact blocker transaction CAS, ROLE/BACKUP reason 보존, delete 후 legacy assurance 추론 unit/integration 통과. |
+| explicit/error binary 계약 | PASS | state-open 전 branch 강제, JSON-only stdout·빈 stderr, exit `2/3/5`와 `USAGE_ERROR/ARTIFACT_NOT_FOUND/SECRET_REDIRECT_BLOCKED` 실제 binary 및 자동 회귀 통과. |
+| delete/test failure UX | PASS | current/child/ancestor/protection/clone-edge code 분리, test run/disposable/result/recovery structured details와 exact next action 회귀 통과. |
+| artifact/history | PASS | canonical active instance 1개, snapshot audit 7개, materialization 13개 read-only 조회; artifact 0개, prune 후보 0개/64자 plan hash로 불변. unknown branch는 `ARTIFACT_BRANCH_NOT_FOUND`/exit 3, temp fixture verify/export/hash/source 보존 통과. |
+| credential/help | PASS | non-TTY reveal guard와 `--allow-redirect`, artifact/credential/branch/base/ISO/agent/driver/file help parser/golden 회귀 통과. |
 
 최종 판정은 `SNAPSHOT_IMPLEMENTATION_PLAN.md`의 완료 정의를 충족한다.
+
+## 9. 장기 UX 완료 회귀 (2026-08-06)
+
+| 검증 | 결과 | 핵심 증거 |
+|---|---|---|
+| release/contract gate | PASS | Debug·Release 각 163개, doc/fmt/check/all-features clippy/release build 통과; visible leaf·argument help golden과 README/UX parser 통과. |
+| host debugger 책임 경계 | PASS | 공개 surface는 guest/connection만 제공. 미구성 canonical에서도 exact pipe·KD/WinDbg preview와 `ready_to_connect=false`/enable action을 반환했다. 구형 5개 입력은 `HOST_DEBUGGER_EXTERNAL`, operation 169→169·lock 0·KD/WinDbg process 0으로 무부작용이었다. |
+| discovery/output | PASS | `doctor=READY`, VirtualBox 7.2.6 PASS, project cursor 보존; human/verbose/JSON/JSONL/ko locale 및 stdout·stderr·exit contract 통과. |
+| plan 안전성 | PASS | base destroy·force stop·abandon dry-run, 정지 VM overwrite blocker, host/guest content evidence와 stale-state 거부를 검증. |
+| 실환경 overwrite | PASS | disposable linked clone에서 verify/start, agent upgrade, 양쪽 SHA-256 결합 dry-run, fresh hash 실제 교체, 전원 변경 후 이전 plan 거부를 확인. |
+| 회수/최종 상태 | PASS | disposable VM/media 3,625,983,776 bytes 회수, audit 보존; canonical `READY / PoweredOff / drift 0`, active lock 0, resource path 제거. |
+
+장기 UX 계획은 `UX_REFACTORING_PLAN.md`의 최종 완료 정의를 충족한다.

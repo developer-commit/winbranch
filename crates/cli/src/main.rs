@@ -1,23 +1,25 @@
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum, error::ErrorKind};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     env,
+    io::IsTerminal,
     path::{Path, PathBuf},
     process::Command as ProcessCommand,
     sync::{
+        Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{self, RecvTimeoutError, Sender},
     },
     thread::JoinHandle,
 };
-use winbranch_domain::content_hash;
+use winbranch_domain::{content_hash, sha256_file};
 use winbranch_hypervisor::BranchCloneMode;
 use winbranch_orchestrator::NativeOrchestrator;
-use winbranch_state::{NewOperation, OperationStatus, StateStore};
+use winbranch_state::{NewOperation, OperationRecord, OperationStatus, StateStore};
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, GetLastError,
@@ -27,7 +29,39 @@ use windows_sys::Win32::{
 };
 
 static JSON_OUTPUT: AtomicBool = AtomicBool::new(false);
+static VERBOSE_OUTPUT: AtomicBool = AtomicBool::new(false);
+static JSONL_EVENTS: AtomicBool = AtomicBool::new(false);
 static CTRL_C_COUNT: AtomicU32 = AtomicU32::new(0);
+static TARGET_SELECTION: Mutex<Option<TargetSelection>> = Mutex::new(None);
+static ERROR_OPERATION_ID: Mutex<Option<String>> = Mutex::new(None);
+static READ_SEMANTICS: Mutex<&'static str> = Mutex::new("unknown");
+static OUTPUT_LOCALE: Mutex<&'static str> = Mutex::new("en");
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct TargetSelection {
+    project_id: Option<String>,
+    project_source: &'static str,
+    branch_id: Option<String>,
+    branch_source: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct CliErrorEnvelope {
+    schema_version: u32,
+    kind: &'static str,
+    code: String,
+    category: &'static str,
+    locale: &'static str,
+    message_key: String,
+    message: String,
+    technical_message: String,
+    retryable: bool,
+    safe_state: &'static str,
+    operation_id: Option<String>,
+    target: Option<TargetSelection>,
+    details: BTreeMap<String, String>,
+    next_actions: Vec<String>,
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -42,12 +76,12 @@ struct Cli {
     /// SQLite state path, relative to the workspace unless absolute.
     #[arg(long, global = true, default_value = "state/winbranch.db")]
     state_db: PathBuf,
-    /// Project to operate on. In interactive mode it may be omitted when the
-    /// state database contains exactly one project.
+    /// Project to operate on. Interactive mode may use the workspace project
+    /// cursor or a unique project; explicit mode never does.
     #[arg(long, global = true, value_name = "PROJECT_ID")]
     project: Option<String>,
-    /// Automation contract: disable project auto-selection and require
-    /// --project on every project-scoped command.
+    /// Automation contract: require --project and disable branch cursor fallback;
+    /// branch-scoped commands must also pass --branch.
     #[arg(long, global = true)]
     explicit: bool,
     /// Override the recipe's host-memory reserve. Without this option every
@@ -60,28 +94,58 @@ struct Cli {
     )]
     safe: Option<u64>,
     /// Emit the complete stable machine-readable response instead of the
-    /// concise human summary available for status/cursor commands.
+    /// concise human summary.
     #[arg(long, global = true)]
     json: bool,
+    /// Show the concise human result followed by the complete structured payload.
+    #[arg(long, global = true, conflicts_with = "json")]
+    verbose: bool,
+    /// Stream schema-versioned progress events to stderr; final output remains on stdout.
+    #[arg(long, global = true, value_enum, value_name = "FORMAT")]
+    events: Option<EventFormatArg>,
+    /// Human-message locale. Machine codes and JSON field names always remain English.
+    #[arg(long, global = true, value_enum, default_value_t = LocaleArg::En)]
+    locale: LocaleArg,
     #[command(subcommand)]
     command: Command,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum EventFormatArg {
+    Jsonl,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum LocaleArg {
+    En,
+    Ko,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Diagnose workspace, state, VirtualBox, tool paths and active locks without fixing anything.
+    Doctor,
+    /// List and select the workspace project cursor used only by interactive convenience mode.
+    Project {
+        #[command(subcommand)]
+        command: ProjectCommand,
+    },
     /// Show the current Windows token and WinBranch privilege boundaries.
     Privilege {
         #[command(subcommand)]
         command: PrivilegeCommand,
     },
+    /// Manage the global guest-administrator credential; reveal is always explicit.
     Credential {
         #[command(subcommand)]
         command: CredentialCommand,
     },
+    /// Register, discover, and inspect host Windows installation media.
     Iso {
         #[command(subcommand)]
         command: IsoCommand,
     },
+    /// Create, resume, inspect, or destroy sealed base VMs from a recipe.
     Base {
         #[command(subcommand)]
         command: BaseCommand,
@@ -96,99 +160,179 @@ enum Command {
         #[command(subcommand)]
         command: KbCommand,
     },
+    /// Create and operate branch VMs, or inspect their immutable instance history.
     Branch {
         #[command(subcommand)]
         command: BranchCommand,
+    },
+    /// Explore, verify, export, and safely prune immutable artifact evidence.
+    Artifact {
+        #[command(subcommand)]
+        command: ArtifactCommand,
     },
     /// Manage the cold snapshot tree of a branch VM.
     Snapshot {
         #[command(subcommand)]
         command: SnapshotCommand,
     },
+    /// Inspect or explicitly control the allowlisted guest agent transport.
     Agent {
         #[command(subcommand)]
         command: AgentCommand,
     },
+    /// Select the current branch cursor for one project in interactive mode.
     Use {
+        /// Existing branch display ID to store as the project cursor.
         branch_id: String,
     },
+    /// Show the current interactive branch cursor for the selected project.
     Current,
+    /// Summarize lifecycle, capability, operations and materialization without mutation.
     Status {
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
     },
-    /// Configure and control classic WinDbg/KD over a VirtualBox serial named pipe.
+    /// Configure guest kernel debugging and print external KD/WinDbg connection guidance.
     Debug {
         #[command(subcommand)]
         command: DebugCommand,
     },
+    /// Inventory or collect signed driver evidence from a VERIFIED branch.
     Driver {
         #[command(subcommand)]
         command: DriverCommand,
     },
+    /// Transfer files through the bounded branch exchange root.
     File {
         #[command(subcommand)]
         command: FileCommand,
     },
+    /// Collect the allowlisted system artifact profile into immutable provenance storage.
     Collect {
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
     },
     /// Compatibility alias for `branch destroy`.
     Destroy {
+        /// Existing branch display ID; cursor fallback is intentionally disabled.
         branch_id: String,
+        /// Hidden compatibility acknowledgement; canonical flows use a fresh plan hash.
         #[arg(long, conflicts_with_all = ["dry_run", "confirm_plan"])]
         confirm: bool,
+        /// Print the complete destroy plan without creating an operation.
         #[arg(long, conflicts_with_all = ["confirm", "confirm_plan"])]
         dry_run: bool,
+        /// Execute only if the complete fresh destroy plan still matches this hash.
         #[arg(long, value_name = "HASH", conflicts_with_all = ["confirm", "dry_run"])]
         confirm_plan: Option<String>,
     },
 }
 
 #[derive(Debug, Subcommand)]
+enum ProjectCommand {
+    /// List every known project, its branch cursor, and whether it is the workspace current project.
+    List,
+    /// Show the workspace current project and its branch cursor without mutation.
+    Current,
+    /// Select an existing project for subsequent non-explicit interactive commands.
+    Use {
+        /// Existing project identifier to store as the workspace cursor.
+        project_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum PrivilegeCommand {
+    /// Inspect the current Windows identity, integrity level, and allowed process boundaries.
     Status,
 }
 
 #[derive(Debug, Subcommand)]
 enum CredentialCommand {
+    /// Store or replace the global guest-administrator credential after an interactive prompt.
     Set {
+        /// Global credential identifier referenced by base recipes.
         credential_id: String,
+        /// Optional guest username stored with the secret.
         #[arg(long)]
         username: Option<String>,
     },
+    /// Show presence, username, global scope and storage policy without revealing the password.
+    Status {
+        /// Global credential identifier whose metadata is inspected.
+        credential_id: String,
+    },
+    /// Intentionally reveal the password; redirected output requires an additional acknowledgement.
+    Reveal {
+        /// Global credential identifier whose secret is intentionally revealed.
+        credential_id: String,
+        /// Permit secret output when stdout is not an interactive terminal.
+        #[arg(long)]
+        allow_redirect: bool,
+    },
+    /// Compatibility alias for `credential reveal`; scheduled for removal after the documented transition.
+    #[command(hide = true)]
     Show {
         credential_id: String,
+        #[arg(long)]
+        allow_redirect: bool,
     },
 }
 
 #[derive(Debug, Subcommand)]
 enum IsoCommand {
-    Register { path: PathBuf },
+    /// Inspect and register one ISO path; does not start a VM.
+    Register {
+        /// Absolute path or workspace-relative ISO path.
+        path: PathBuf,
+    },
+    /// Scan the configured host scope and persist successfully inspected ISOs.
     Scan,
+    /// List stored ISO records without rescanning the host.
     List,
-    Inspect { iso_id: String },
+    /// Show one stored ISO record without rescanning the host.
+    Inspect {
+        /// ISO identifier returned by register or scan.
+        iso_id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 enum BaseCommand {
+    /// Create and seal a base VM; interrupted work must use `base resume`.
     Create {
+        /// Base recipe YAML path.
         #[arg(long)]
         spec: PathBuf,
     },
+    /// Resume a persisted incomplete base operation without creating a duplicate VM.
     Resume {
+        /// Existing base identifier.
         base_id: String,
+        /// Optional compatible recipe path; otherwise the persisted recipe is used.
         #[arg(long)]
         spec: Option<PathBuf>,
     },
+    /// Show the stored base record; this is a pure state-DB read.
     Status {
+        /// Existing base identifier.
         base_id: String,
     },
+    /// Destroy a project-owned base only after explicit acknowledgement.
     Destroy {
+        /// Existing base identifier.
         base_id: String,
-        #[arg(long)]
+        /// Compatibility acknowledgement; prefer --dry-run then --confirm-plan HASH.
+        #[arg(long, conflicts_with_all = ["dry_run", "confirm_plan"])]
         confirm: bool,
+        /// Print VM state, dependencies, reclaimed bytes and a fingerprint-bound plan.
+        #[arg(long, conflicts_with_all = ["confirm", "confirm_plan"])]
+        dry_run: bool,
+        /// Execute only if the complete fresh plan still matches this hash.
+        #[arg(long, value_name = "HASH", conflicts_with_all = ["confirm", "dry_run"])]
+        confirm_plan: Option<String>,
     },
 }
 
@@ -196,56 +340,78 @@ enum BaseCommand {
 enum OperationCommand {
     /// List persisted operations for the selected project.
     List {
+        /// Optional branch filter; omission lists every operation in the project.
         #[arg(long)]
         branch: Option<String>,
     },
     /// Show one operation and every resource lock it currently owns.
-    Show { operation_id: String },
+    Show {
+        /// Persisted `op-...` identifier.
+        operation_id: String,
+    },
     /// Wait until an operation reaches a terminal state or the timeout expires.
     Watch {
+        /// Persisted `op-...` identifier to poll until terminal or timeout.
         operation_id: String,
+        /// State-DB polling interval in milliseconds.
         #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(100..))]
         interval_ms: u64,
+        /// Optional maximum wait duration; omission waits until terminal.
         #[arg(long)]
         timeout_seconds: Option<u64>,
     },
     /// Request cancellation. The owner stops only at a persisted safe checkpoint.
-    Cancel { operation_id: String },
+    Cancel {
+        /// Running operation that should receive a cooperative cancel request.
+        operation_id: String,
+    },
     /// Recover a stale lock only after owner identity and heartbeat verification.
     Recover {
+        /// Running operation whose owner process and heartbeat are verified stale.
         operation_id: String,
+        /// Minimum heartbeat age before process-identity recovery is considered.
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(15..))]
         stale_after_seconds: u64,
     },
     /// Resume base/branch creation or recover a snapshot operation from journal and live evidence.
-    Resume { operation_id: String },
+    Resume {
+        /// Failed or interrupted source operation whose durable evidence is reused.
+        operation_id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 enum KbCommand {
     /// Show the stored candidate set, compatibility diagnostics, and decision fingerprint.
     Candidates {
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
     },
     /// Show the same persisted KB decision state as `kb candidates`.
     Status {
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
     },
     /// Approve exactly one GUID from the persisted candidate set.
     Select {
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
+        /// Exact GUID from the persisted eligible candidate set.
         #[arg(long)]
         guid: String,
     },
     /// Permanently reject one GUID for the current identity/catalog fingerprint.
     Reject {
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
+        /// Exact GUID from the persisted candidate set.
         #[arg(long)]
         guid: String,
+        /// Durable operator explanation for rejecting this candidate fingerprint.
         #[arg(long)]
         reason: String,
     },
@@ -255,64 +421,122 @@ enum KbCommand {
 enum BranchCommand {
     /// Create a new branch. Existing incomplete branches must use `branch resume`.
     Create {
+        /// Sealed base identifier used as the clone source.
         #[arg(long)]
         base: String,
+        /// Optional KB number; omit for the control branch.
         #[arg(long)]
         kb: Option<String>,
+        /// Optional branch display ID; otherwise a deterministic name is derived.
         #[arg(long)]
         name: Option<String>,
     },
     /// Clone an immutable point from an existing branch into a new branch.
     Clone {
+        /// Existing source branch display ID; never inferred from the target name.
         #[arg(long)]
         source_branch: String,
+        /// Managed immutable snapshot name, UUID, or unique UUID prefix.
         #[arg(long, conflicts_with = "source_working")]
         source_snapshot: Option<String>,
+        /// Capture the current working state as a protected checkpoint before cloning.
         #[arg(long, conflicts_with = "source_snapshot", requires = "checkpoint")]
         source_working: bool,
+        /// Visible checkpoint name required by --source-working.
         #[arg(long, requires = "source_working")]
         checkpoint: Option<String>,
+        /// New target branch display ID.
         #[arg(long)]
         name: String,
+        /// Linked preserves a source dependency; full requires independent disk capacity.
         #[arg(long, value_enum, default_value_t = BranchCloneModeArg::Linked)]
         mode: BranchCloneModeArg,
+        /// Stop a running source before the cold-only clone preflight.
         #[arg(long)]
         stop: bool,
+        /// Keep the current project cursor instead of selecting the new PENDING target.
+        #[arg(long)]
+        no_use: bool,
     },
     /// Resume an existing branch from its persisted recipe and resources.
-    Resume { branch_id: String },
+    Resume {
+        /// Existing incomplete branch display ID.
+        branch_id: String,
+    },
+    /// Safely abandon an incomplete branch while explicitly choosing resource retention.
+    Abandon {
+        /// Existing branch display ID to abandon.
+        branch_id: String,
+        /// Keep preserves current power; archive additionally requires cold PoweredOff; delete uses destroy policy.
+        #[arg(long, value_enum)]
+        policy: BranchAbandonPolicyArg,
+        /// Operator reason stored in immutable operation evidence.
+        #[arg(long)]
+        reason: String,
+        /// Print a side-effect-free, fingerprint-bound policy plan.
+        #[arg(long, conflicts_with = "confirm_plan")]
+        dry_run: bool,
+        /// Execute only when the fresh policy plan still matches this hash.
+        #[arg(long, value_name = "HASH", conflicts_with = "dry_run")]
+        confirm_plan: Option<String>,
+    },
+    /// Request a normal shutdown, or an explicitly forced stop, without changing lifecycle intent.
     Stop {
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
+        /// Permit the documented forced-stop fallback when normal shutdown cannot complete.
         #[arg(long)]
         force: bool,
+        /// Print the current VM state and force-stop consequences without stopping it.
+        #[arg(long, requires = "force", conflicts_with = "confirm_plan")]
+        dry_run: bool,
+        /// Force-stop only if the fresh VM-state-bound plan still matches this hash.
+        #[arg(
+            long,
+            value_name = "HASH",
+            requires = "force",
+            conflicts_with = "dry_run"
+        )]
+        confirm_plan: Option<String>,
     },
+    /// Start a VERIFIED branch subject to the resolved host-memory reserve.
     Start {
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
     },
     /// Show the branch guest Windows release/build/edition/architecture.
     /// Running VMs are queried live; stopped VMs use clearly marked stored data.
     Identity {
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
     },
+    /// Capture the branch display as an immutable artifact or an explicit host file.
     Screenshot {
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
+        /// Host destination; defaults to the immutable artifact namespace.
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// Run an allowlisted PowerShell profile through the verified guest path.
     Powershell {
+        /// Host PowerShell script path.
         #[arg(long)]
         script: PathBuf,
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
+        /// Guest execution timeout; failure preserves operation evidence.
         #[arg(long, default_value_t = 900)]
         timeout_seconds: u64,
     },
     /// Delete one project-owned branch VM and its differencing media.
     Destroy {
+        /// Existing branch display ID; cursor fallback is intentionally disabled.
         branch_id: String,
         /// Compatibility acknowledgement; prefer --dry-run followed by --confirm-plan HASH.
         #[arg(long, conflicts_with_all = ["dry_run", "confirm_plan"])]
@@ -324,6 +548,46 @@ enum BranchCommand {
         #[arg(long, value_name = "HASH", conflicts_with_all = ["confirm", "dry_run"])]
         confirm_plan: Option<String>,
     },
+    /// Show every immutable instance that has used a branch display ID.
+    History {
+        /// Branch display ID whose active and destroyed instances are listed.
+        branch_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ArtifactCommand {
+    /// List indexed artifacts across every active or destroyed instance of a branch ID.
+    List {
+        /// Branch display ID; cursor fallback is disabled by --explicit.
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// Re-hash one indexed artifact at its immutable provenance path.
+    Verify {
+        /// Immutable artifact identifier returned by `artifact list`.
+        artifact_id: String,
+    },
+    /// Export one verified artifact plus a schema-versioned manifest to a new directory.
+    Export {
+        /// Immutable artifact identifier returned by `artifact list`.
+        artifact_id: String,
+        /// Absolute parent directory; an artifact-ID child directory must not already exist.
+        #[arg(long)]
+        destination: PathBuf,
+    },
+    /// Remove only unindexed `.partial` files older than one hour; indexed evidence is preserved.
+    Prune {
+        /// Branch display ID; cursor fallback is disabled by --explicit.
+        #[arg(long)]
+        branch: Option<String>,
+        /// Produce a side-effect-free candidate list and fingerprint-bound plan hash.
+        #[arg(long, conflicts_with = "confirm_plan")]
+        dry_run: bool,
+        /// Execute only if the complete candidate set still matches this plan hash.
+        #[arg(long, value_name = "HASH", conflicts_with = "dry_run")]
+        confirm_plan: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, ValueEnum)]
@@ -331,6 +595,24 @@ enum BranchCommand {
 enum BranchCloneModeArg {
     Linked,
     Full,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+enum BranchAbandonPolicyArg {
+    Keep,
+    Archive,
+    Delete,
+}
+
+impl BranchAbandonPolicyArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Archive => "archive",
+            Self::Delete => "delete",
+        }
+    }
 }
 
 impl From<BranchCloneModeArg> for BranchCloneMode {
@@ -532,34 +814,61 @@ enum SnapshotBackupCommand {
 
 #[derive(Debug, Subcommand)]
 enum DebugCommand {
+    /// Inspect stored gates and print the exact guest/external-debugger handoff without mutation.
+    Prepare {
+        /// Branch display ID; defaults to the interactive project cursor.
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// Configure or inspect guest BCD and VirtualBox UART from a normal PowerShell.
+    Guest {
+        #[command(subcommand)]
+        command: DebugGuestCommand,
+    },
+    /// Reject legacy host-process control commands and point to `debug connection`.
+    #[command(hide = true)]
+    Host {
+        #[command(subcommand)]
+        command: DebugHostCommand,
+    },
     /// Enable guest kernel debugging and VirtualBox UART1 named-pipe transport.
+    #[command(hide = true)]
     Enable {
         #[arg(long)]
         branch: Option<String>,
     },
     /// Disable guest kernel debugging and VirtualBox UART1.
+    #[command(hide = true)]
     Disable {
         #[arg(long)]
         branch: Option<String>,
     },
-    /// Show guest BCD, UART, VM, and host debugger state separately.
+    /// Show guest BCD, UART, VM, and stored branch debug configuration separately.
     Status {
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
     },
-    /// Print the manual classic KD/WinDbg serial-pipe connection command.
+    /// Print copyable classic KD/WinDbg serial-pipe commands without launching either tool.
     Connection {
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
+        /// Intentionally include the guest administrator password in the result.
         #[arg(long)]
         show_credential: bool,
+        /// Permit credential output when stdout is not an interactive terminal.
+        #[arg(long, requires = "show_credential")]
+        allow_redirect: bool,
     },
-    /// Start the host classic debugger process. Requires an Administrator terminal.
+    /// Legacy compatibility command; WinBranch no longer starts host debuggers.
+    #[command(hide = true)]
     Start {
         #[arg(long)]
         branch: Option<String>,
     },
-    /// Stop only the project-owned host classic debugger process.
+    /// Legacy compatibility command; WinBranch no longer stops host debuggers.
+    #[command(hide = true)]
     Stop {
         #[arg(long)]
         branch: Option<String>,
@@ -567,13 +876,59 @@ enum DebugCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum DebugGuestCommand {
+    /// Enable guest BCD debugging, cold UART1 and verify the rebooted guest state.
+    Enable {
+        /// Branch display ID; defaults to the interactive project cursor.
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// Disable guest BCD debugging and cold UART1 after a verified guest shutdown.
+    Disable {
+        /// Branch display ID; defaults to the interactive project cursor.
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// Live-probe guest BCD/UART/VM state without persisting lifecycle changes.
+    Status {
+        /// Branch display ID; defaults to the interactive project cursor.
+        #[arg(long)]
+        branch: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DebugHostCommand {
+    /// Legacy compatibility command; returns external-responsibility guidance.
+    Start {
+        /// Branch whose external debugger connection guidance is requested.
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// Legacy compatibility command; returns external-responsibility guidance.
+    Stop {
+        /// Branch whose external debugger connection guidance is requested.
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// Legacy compatibility command; use `debug connection` for the handoff.
+    Status {
+        /// Branch whose stored guest/host handoff is inspected.
+        #[arg(long)]
+        branch: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum AgentCommand {
+    /// Explicitly manage the opt-in localhost-forwarded agent TCP transport.
     Tcp {
         #[command(subcommand)]
         command: AgentTcpCommand,
     },
     /// Read allowlisted agent service diagnostics through Guest Control.
     Diagnostics {
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
     },
@@ -581,33 +936,49 @@ enum AgentCommand {
 
 #[derive(Debug, Subcommand)]
 enum AgentTcpCommand {
+    /// Enable the persisted TCP transport after VERIFIED materialization checks.
     Enable {
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
+        /// Loopback host port forwarded through the existing branch NAT NIC.
         #[arg(long, default_value_t = 24_921)]
         host_port: u16,
+        /// Guest LocalSystem agent listener port.
         #[arg(long, default_value_t = 49_821)]
         guest_port: u16,
     },
+    /// Show persisted and live transport state without changing it.
     Status {
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
     },
+    /// Disable only the WinBranch-owned forwarding rule and agent listener.
     Disable {
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
     },
+    /// List active allowlisted requests without mutation.
     Active {
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
     },
+    /// Request cancellation of one active agent request at a safe checkpoint.
     Cancel {
+        /// Allowlisted agent request identifier returned by an earlier operation.
         request_id: String,
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
     },
+    /// Show the persisted request journal and terminal evidence.
     Journal {
+        /// Allowlisted agent request identifier whose journal is inspected.
         request_id: String,
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
     },
@@ -615,13 +986,18 @@ enum AgentTcpCommand {
 
 #[derive(Debug, Subcommand)]
 enum DriverCommand {
+    /// Inventory installed drivers and record immutable provenance.
     Inventory {
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
     },
+    /// Collect one active driver binary and package into immutable provenance storage.
     Collect {
+        /// Exact Windows service name whose correlated driver package is collected.
         #[arg(long)]
         service: String,
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
     },
@@ -629,33 +1005,80 @@ enum DriverCommand {
 
 #[derive(Debug, Subcommand)]
 enum FileCommand {
+    /// Show the bounded guest exchange root and prohibited path classes.
     Root {
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
     },
+    /// Copy a host file or directory into the bounded guest exchange root.
     Put {
+        /// Existing host regular file or directory; relative paths use the workspace.
         source: PathBuf,
+        /// Relative path below this branch's fixed guest exchange root.
         destination: String,
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
+        /// Create missing directories only below the bounded guest exchange root.
         #[arg(long)]
         create_dirs: bool,
+        /// Permit replacing regular files only through the plan/hash contract.
         #[arg(long)]
         overwrite: bool,
+        /// Probe host and guest content without writing, then print a hash-bound overwrite plan.
+        #[arg(long, requires = "overwrite", conflicts_with = "confirm_plan")]
+        dry_run: bool,
+        /// Overwrite only if fresh host and guest content evidence matches this hash.
+        #[arg(
+            long,
+            value_name = "HASH",
+            requires = "overwrite",
+            conflicts_with = "dry_run"
+        )]
+        confirm_plan: Option<String>,
     },
+    /// Copy a guest exchange file or directory to a host destination with hash verification.
     Get {
+        /// Existing relative file or directory below the fixed guest exchange root.
         source: String,
+        /// Host file or directory destination; relative paths use the workspace.
         destination: PathBuf,
+        /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
+        /// Create missing host parent directories within the selected destination.
         #[arg(long)]
         create_dirs: bool,
+        /// Permit replacing regular host files only through the plan/hash contract.
         #[arg(long)]
         overwrite: bool,
+        /// Probe guest source and host destination without writing, then print a hash-bound plan.
+        #[arg(long, requires = "overwrite", conflicts_with = "confirm_plan")]
+        dry_run: bool,
+        /// Overwrite only if fresh guest and host content evidence matches this hash.
+        #[arg(
+            long,
+            value_name = "HASH",
+            requires = "overwrite",
+            conflicts_with = "dry_run"
+        )]
+        confirm_plan: Option<String>,
     },
 }
 
 fn main() {
+    JSON_OUTPUT.store(
+        env::args_os().any(|argument| argument == "--json"),
+        Ordering::Relaxed,
+    );
+    let raw_arguments = env::args_os().collect::<Vec<_>>();
+    if raw_arguments
+        .windows(2)
+        .any(|pair| pair[0] == "--locale" && pair[1].to_string_lossy().eq_ignore_ascii_case("ko"))
+    {
+        *OUTPUT_LOCALE.lock().expect("output locale lock") = "ko";
+    }
     let worker = std::thread::Builder::new()
         .name("winbranch-cli".to_owned())
         .stack_size(16 * 1024 * 1024)
@@ -666,14 +1089,63 @@ fn main() {
         Err(panic) => std::panic::resume_unwind(panic),
     };
     if let Err(error) = result {
-        eprintln!("error: {error:#}");
-        std::process::exit(1);
+        let envelope = cli_error_envelope(&format!("{error:#}"));
+        if JSON_OUTPUT.load(Ordering::Relaxed) {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&envelope)
+                    .expect("CLI error envelope must be serializable")
+            );
+        } else {
+            eprintln!(
+                "Error [{} / {}]: {}",
+                envelope.code, envelope.category, envelope.message
+            );
+            eprintln!("Safe state: {}", envelope.safe_state);
+            if let Some(operation_id) = envelope.operation_id.as_deref() {
+                eprintln!("Operation: {operation_id}");
+            }
+            if let Some(target) = envelope.target.as_ref() {
+                eprintln!("Target: {}", target_selection_summary(target));
+            }
+            for (key, value) in &envelope.details {
+                eprintln!("{}: {}", key.replace('_', " "), value);
+            }
+            for action in &envelope.next_actions {
+                eprintln!("Next: {action}");
+            }
+        }
+        std::process::exit(cli_error_exit_code(&envelope));
     }
 }
 
 fn run() -> Result<()> {
-    let cli = Cli::parse();
+    *TARGET_SELECTION.lock().expect("target selection lock") = None;
+    *ERROR_OPERATION_ID.lock().expect("error operation lock") = None;
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) =>
+        {
+            error.print()?;
+            return Ok(());
+        }
+        Err(error) => bail!("USAGE_ERROR: {}", error.to_string().trim()),
+    };
     JSON_OUTPUT.store(cli.json, Ordering::Relaxed);
+    VERBOSE_OUTPUT.store(cli.verbose, Ordering::Relaxed);
+    JSONL_EVENTS.store(cli.events.is_some(), Ordering::Relaxed);
+    *OUTPUT_LOCALE.lock().expect("output locale lock") = match cli.locale {
+        LocaleArg::En => "en",
+        LocaleArg::Ko => "ko",
+    };
+    *READ_SEMANTICS.lock().expect("read semantics lock") = command_read_semantics(&cli.command);
+    configure_syntactic_target_selection(&cli);
+    enforce_explicit_project_argument(&cli)?;
+    enforce_explicit_branch_argument(&cli)?;
     let host_context = detect_host_process_context()?;
     enforce_privilege_boundary(&cli.command, &host_context)?;
     if matches!(
@@ -701,6 +1173,7 @@ fn run() -> Result<()> {
     } else {
         None
     };
+    configure_target_selection(&cli, &store, selected_project.as_deref())?;
     match privilege_requirement(&cli.command) {
         PrivilegeRequirement::NonElevatedVirtualBox => {
             store.claim_host_execution_context(
@@ -711,7 +1184,7 @@ fn run() -> Result<()> {
                 host_context.elevated,
             )?;
         }
-        PrivilegeRequirement::Any | PrivilegeRequirement::ElevatedDebugger => {}
+        PrivilegeRequirement::Any => {}
     }
     let orchestrator = NativeOrchestrator::new(
         store,
@@ -744,6 +1217,17 @@ fn run() -> Result<()> {
         .transpose()?;
     if let Some(session) = &operation_session {
         orchestrator.set_active_operation(Some(session.record().operation_id.clone()));
+        *ERROR_OPERATION_ID.lock().expect("error operation lock") =
+            Some(session.record().operation_id.clone());
+        if let Some(branch_id) = session.record().branch_id.as_ref() {
+            let mut target = TARGET_SELECTION.lock().expect("target selection lock");
+            if let Some(target) = target.as_mut()
+                && target.branch_id.is_none()
+            {
+                target.branch_id = Some(branch_id.clone());
+                target.branch_source = Some("resolved-resource");
+            }
+        }
     }
     let ctrl_handler_installed = operation_session
         .as_ref()
@@ -767,10 +1251,45 @@ fn run() -> Result<()> {
     } else {
         None
     };
+    let progress_mode = if JSONL_EVENTS.load(Ordering::Relaxed) {
+        Some(ProgressOutputMode::Jsonl)
+    } else if !cli.json && std::io::stderr().is_terminal() {
+        Some(ProgressOutputMode::Human)
+    } else {
+        None
+    };
+    let mut progress_relay = operation_session
+        .as_ref()
+        .zip(progress_mode)
+        .map(|(session, mode)| {
+            OperationProgressRelay::spawn(&state_path, session.record().operation_id.clone(), mode)
+        })
+        .transpose()?;
 
     let result = (|| -> Result<()> {
         match cli.command {
             Command::Privilege { .. } => unreachable!("privilege status returns before DB setup"),
+            Command::Doctor => print(&doctor_report(
+                &orchestrator,
+                &workspace,
+                &state_path,
+                &host_context,
+            )),
+            Command::Project { command } => match command {
+                ProjectCommand::List => print(&project_list_report(orchestrator.store())?),
+                ProjectCommand::Current => print(&project_current_report(orchestrator.store())?),
+                ProjectCommand::Use { project_id } => {
+                    orchestrator.store().set_current_project(&project_id)?;
+                    *TARGET_SELECTION.lock().expect("target selection lock") =
+                        Some(TargetSelection {
+                            project_id: Some(project_id.clone()),
+                            project_source: "argument",
+                            branch_id: orchestrator.store().cursor(&project_id)?,
+                            branch_source: Some("project-cursor"),
+                        });
+                    print(&project_current_report(orchestrator.store())?)
+                }
+            },
             Command::Credential { command } => match command {
                 CredentialCommand::Set {
                     credential_id,
@@ -785,14 +1304,29 @@ fn run() -> Result<()> {
                     drop(password);
                     print(&report)
                 }
-                CredentialCommand::Show { credential_id } => {
+                CredentialCommand::Status { credential_id } => {
+                    print(&orchestrator.credential_status(&credential_id)?)
+                }
+                CredentialCommand::Reveal {
+                    credential_id,
+                    allow_redirect,
+                }
+                | CredentialCommand::Show {
+                    credential_id,
+                    allow_redirect,
+                } => {
+                    ensure_secret_output_allowed(allow_redirect)?;
                     print(&orchestrator.show_credential(&credential_id)?)
                 }
             },
             Command::Iso { command } => match command {
                 IsoCommand::Register { path } => print(&orchestrator.register_iso(&path)?),
                 IsoCommand::Scan => print(&orchestrator.scan_isos()?),
-                IsoCommand::List => print(&orchestrator.iso_resources()?),
+                IsoCommand::List => print(&json!({
+                    "schema_version":1,
+                    "kind":"iso_catalog",
+                    "resources":orchestrator.iso_resources()?,
+                })),
                 IsoCommand::Inspect { iso_id } => print(&orchestrator.iso_resource(&iso_id)?),
             },
             Command::Base { command } => match command {
@@ -808,15 +1342,26 @@ fn run() -> Result<()> {
                             anyhow::anyhow!("base {project}/{base_id} does not exist")
                         })?,
                 ),
-                BaseCommand::Destroy { base_id, confirm } => {
-                    print(&orchestrator.destroy_base(project, &base_id, confirm)?)
+                BaseCommand::Destroy {
+                    base_id,
+                    confirm,
+                    dry_run,
+                    confirm_plan,
+                } => {
+                    if dry_run {
+                        print(&orchestrator.base_destroy_plan(project, &base_id)?)
+                    } else if let Some(plan_hash) = confirm_plan.as_deref() {
+                        print(&orchestrator.destroy_base_with_plan(project, &base_id, plan_hash)?)
+                    } else {
+                        print(&orchestrator.destroy_base(project, &base_id, confirm)?)
+                    }
                 }
             },
             Command::Operation { command } => match command {
                 OperationCommand::List { branch } => print(&json!({
                     "project": project,
                     "branch": branch,
-                    "operations": orchestrator.store().operations(project, branch.as_deref())?,
+                    "operations": operations_with_stage(orchestrator.store().operations(project, branch.as_deref())?),
                     "resource_locks": orchestrator.store().active_resource_locks(project)?,
                 })),
                 OperationCommand::Show { operation_id } => {
@@ -828,6 +1373,7 @@ fn run() -> Result<()> {
                                 anyhow::anyhow!("operation {operation_id:?} does not exist")
                             })?;
                     print(&json!({
+                    "stage": operation_stage_value(&operation.checkpoint, &operation.status.to_string()),
                     "operation": operation,
                     "resource_locks": orchestrator
                         .store()
@@ -900,6 +1446,7 @@ fn run() -> Result<()> {
                         name,
                         mode,
                         stop,
+                        no_use,
                     },
             } => {
                 if stop {
@@ -913,14 +1460,84 @@ fn run() -> Result<()> {
                     checkpoint.as_deref(),
                     &name,
                     mode.into(),
+                    !no_use,
                 )?)
             }
             Command::Branch {
                 command: BranchCommand::Resume { branch_id },
             } => print(&orchestrator.resume_branch(project, &branch_id)?),
             Command::Branch {
-                command: BranchCommand::Stop { branch, force },
-            } => print(&orchestrator.stop_branch(project, branch.as_deref(), force)?),
+                command:
+                    BranchCommand::Abandon {
+                        branch_id,
+                        policy,
+                        reason,
+                        dry_run,
+                        confirm_plan,
+                    },
+            } => {
+                if matches!(policy, BranchAbandonPolicyArg::Delete) {
+                    if dry_run {
+                        print(&orchestrator.branch_destroy_plan(project, &branch_id)?)
+                    } else {
+                        let plan_hash = confirm_plan.as_deref().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "USAGE_ERROR: branch abandon --policy delete requires --dry-run or --confirm-plan HASH"
+                            )
+                        })?;
+                        print(
+                            &orchestrator
+                                .destroy_branch_with_plan(project, &branch_id, plan_hash)?,
+                        )
+                    }
+                } else if dry_run {
+                    print(&orchestrator.branch_abandon_plan(
+                        project,
+                        &branch_id,
+                        policy.as_str(),
+                        &reason,
+                    )?)
+                } else {
+                    let plan_hash = confirm_plan.as_deref().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "USAGE_ERROR: branch abandon requires --dry-run or --confirm-plan HASH"
+                        )
+                    })?;
+                    print(&orchestrator.branch_abandon(
+                        project,
+                        &branch_id,
+                        policy.as_str(),
+                        &reason,
+                        plan_hash,
+                    )?)
+                }
+            }
+            Command::Branch {
+                command:
+                    BranchCommand::Stop {
+                        branch,
+                        force,
+                        dry_run,
+                        confirm_plan,
+                    },
+            } => {
+                if force && dry_run {
+                    print(&orchestrator.branch_force_stop_plan(project, branch.as_deref())?)
+                } else if force {
+                    let plan_hash = confirm_plan.as_deref().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "USAGE_ERROR: branch stop --force requires --dry-run or --confirm-plan HASH"
+                        )
+                    })?;
+                    print(&orchestrator.stop_branch_with_plan(
+                        project,
+                        branch.as_deref(),
+                        plan_hash,
+                    )?)
+                } else {
+                    print(&orchestrator.stop_branch(project, branch.as_deref(), false)?)
+                }
+            }
             Command::Branch {
                 command: BranchCommand::Start { branch },
             } => print(&orchestrator.start_branch(project, branch.as_deref())?),
@@ -963,6 +1580,41 @@ fn run() -> Result<()> {
                 dry_run,
                 confirm_plan.as_deref(),
             ),
+            Command::Branch {
+                command: BranchCommand::History { branch_id },
+            } => print(&orchestrator.branch_history(project, &branch_id)?),
+            Command::Artifact { command } => match command {
+                ArtifactCommand::List { branch } => {
+                    print(&orchestrator.artifact_list(project, branch.as_deref())?)
+                }
+                ArtifactCommand::Verify { artifact_id } => {
+                    print(&orchestrator.artifact_verify(project, &artifact_id)?)
+                }
+                ArtifactCommand::Export {
+                    artifact_id,
+                    destination,
+                } => print(&orchestrator.artifact_export(project, &artifact_id, &destination)?),
+                ArtifactCommand::Prune {
+                    branch,
+                    dry_run,
+                    confirm_plan,
+                } => {
+                    if dry_run {
+                        print(&orchestrator.artifact_prune_plan(project, branch.as_deref())?)
+                    } else {
+                        let confirm_plan = confirm_plan.as_deref().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "USAGE_ERROR: artifact prune requires --dry-run or --confirm-plan HASH"
+                            )
+                        })?;
+                        print(&orchestrator.artifact_prune(
+                            project,
+                            branch.as_deref(),
+                            confirm_plan,
+                        )?)
+                    }
+                }
+            },
             Command::Snapshot { command } => match command {
                 SnapshotCommand::List { branch, live } => print_snapshot_view(
                     &orchestrator.snapshot_view(project, branch.as_deref(), live)?,
@@ -1224,15 +1876,51 @@ fn run() -> Result<()> {
                         branch,
                         create_dirs,
                         overwrite,
+                        dry_run,
+                        confirm_plan,
                     },
-            } => print(&orchestrator.branch_file_put(
-                project,
-                branch.as_deref(),
-                &source,
-                &destination,
-                create_dirs,
-                overwrite,
-            )?),
+            } => {
+                if !overwrite {
+                    let result = orchestrator.branch_file_put(
+                        project,
+                        branch.as_deref(),
+                        &source,
+                        &destination,
+                        create_dirs,
+                        overwrite,
+                    )?;
+                    print(&result)
+                } else {
+                    let plan = file_overwrite_plan(
+                        &orchestrator,
+                        "put",
+                        project,
+                        branch.as_deref(),
+                        &workspace,
+                        &source,
+                        &destination,
+                        create_dirs,
+                    )?;
+                    if dry_run {
+                        print(&plan)
+                    } else {
+                        verify_confirmation_plan(
+                            &plan,
+                            confirm_plan.as_deref(),
+                            "file put --overwrite",
+                        )?;
+                        let result = orchestrator.branch_file_put(
+                            project,
+                            branch.as_deref(),
+                            &source,
+                            &destination,
+                            create_dirs,
+                            true,
+                        )?;
+                        print(&json!({"schema_version":1,"plan":plan,"result":result}))
+                    }
+                }
+            }
             Command::File {
                 command:
                     FileCommand::Get {
@@ -1241,15 +1929,81 @@ fn run() -> Result<()> {
                         branch,
                         create_dirs,
                         overwrite,
+                        dry_run,
+                        confirm_plan,
                     },
-            } => print(&orchestrator.branch_file_get(
-                project,
-                branch.as_deref(),
-                &source,
-                &destination,
-                create_dirs,
-                overwrite,
-            )?),
+            } => {
+                if !overwrite {
+                    let result = orchestrator.branch_file_get(
+                        project,
+                        branch.as_deref(),
+                        &source,
+                        &destination,
+                        create_dirs,
+                        overwrite,
+                    )?;
+                    print(&result)
+                } else {
+                    let plan = file_overwrite_plan(
+                        &orchestrator,
+                        "get",
+                        project,
+                        branch.as_deref(),
+                        &workspace,
+                        &destination,
+                        &source,
+                        create_dirs,
+                    )?;
+                    if dry_run {
+                        print(&plan)
+                    } else {
+                        verify_confirmation_plan(
+                            &plan,
+                            confirm_plan.as_deref(),
+                            "file get --overwrite",
+                        )?;
+                        let result = orchestrator.branch_file_get(
+                            project,
+                            branch.as_deref(),
+                            &source,
+                            &destination,
+                            create_dirs,
+                            true,
+                        )?;
+                        print(&json!({"schema_version":1,"plan":plan,"result":result}))
+                    }
+                }
+            }
+            Command::Debug {
+                command: DebugCommand::Prepare { branch },
+            } => print(&orchestrator.debug_prepare(project, branch.as_deref())?),
+            Command::Debug {
+                command:
+                    DebugCommand::Guest {
+                        command: DebugGuestCommand::Enable { branch },
+                    },
+            } => print(&orchestrator.debug_set_enabled(project, branch.as_deref(), true)?),
+            Command::Debug {
+                command:
+                    DebugCommand::Guest {
+                        command: DebugGuestCommand::Disable { branch },
+                    },
+            } => print(&orchestrator.debug_set_enabled(project, branch.as_deref(), false)?),
+            Command::Debug {
+                command:
+                    DebugCommand::Guest {
+                        command: DebugGuestCommand::Status { branch },
+                    },
+            } => print(&orchestrator.debug_status(project, branch.as_deref())?),
+            Command::Debug {
+                command:
+                    DebugCommand::Host {
+                        command:
+                            DebugHostCommand::Start { branch }
+                            | DebugHostCommand::Stop { branch }
+                            | DebugHostCommand::Status { branch },
+                    },
+            } => reject_host_debugger_process_control(project, branch.as_deref()),
             Command::Debug {
                 command: DebugCommand::Enable { branch },
             } => print(&orchestrator.debug_set_enabled(project, branch.as_deref(), true)?),
@@ -1264,18 +2018,21 @@ fn run() -> Result<()> {
                     DebugCommand::Connection {
                         branch,
                         show_credential,
+                        allow_redirect,
                     },
-            } => print(&orchestrator.debug_connection(
-                project,
-                branch.as_deref(),
-                show_credential,
-            )?),
+            } => {
+                if show_credential {
+                    ensure_secret_output_allowed(allow_redirect)?;
+                }
+                print(&orchestrator.debug_connection(
+                    project,
+                    branch.as_deref(),
+                    show_credential,
+                )?)
+            }
             Command::Debug {
-                command: DebugCommand::Start { branch },
-            } => print(&orchestrator.debug_start(project, branch.as_deref())?),
-            Command::Debug {
-                command: DebugCommand::Stop { branch },
-            } => print(&orchestrator.debug_stop(project, branch.as_deref())?),
+                command: DebugCommand::Start { branch } | DebugCommand::Stop { branch },
+            } => reject_host_debugger_process_control(project, branch.as_deref()),
             Command::Collect { branch } => {
                 print(&orchestrator.collect(project, branch.as_deref())?)
             }
@@ -1302,7 +2059,7 @@ fn run() -> Result<()> {
     }
     orchestrator.set_active_operation(None);
 
-    match (operation_session, result) {
+    let final_result = match (operation_session, result) {
         (Some(session), Ok(())) => {
             session.succeed(None)?;
             Ok(())
@@ -1313,6 +2070,7 @@ fn run() -> Result<()> {
             let operation_id = session.record().operation_id.clone();
             let next_actions = operation_failure_next_actions(
                 &error_code,
+                &message,
                 &operation_id,
                 &session.record().project_id,
                 session.record().branch_id.as_deref(),
@@ -1331,7 +2089,11 @@ fn run() -> Result<()> {
             Err(error)
         }
         (None, result) => result,
+    };
+    if let Some(relay) = &mut progress_relay {
+        relay.stop();
     }
+    final_result
 }
 
 fn execute_branch_destroy(
@@ -1354,10 +2116,457 @@ fn execute_branch_destroy(
     bail!("branch destroy requires --dry-run, --confirm-plan HASH, or --confirm")
 }
 
+fn project_list_report(store: &StateStore) -> Result<Value> {
+    let current = store.current_project()?;
+    let mut projects = Vec::new();
+    for project_id in store.project_ids()? {
+        projects.push(json!({
+            "project_id":project_id,
+            "selected":current.as_deref() == Some(project_id.as_str()),
+            "branch_cursor":store.cursor(&project_id)?,
+            "base_count":store.native_bases(&project_id)?.len(),
+            "branch_count":store.native_branches(&project_id)?.len(),
+        }));
+    }
+    Ok(json!({
+        "schema_version":1,
+        "kind":"project_catalog",
+        "current_project":current,
+        "projects":projects,
+        "selection_policy":{
+            "interactive":"--project, then workspace project cursor, then unique project",
+            "explicit":"--project is always required",
+        },
+    }))
+}
+
+fn operations_with_stage(operations: Vec<OperationRecord>) -> Vec<Value> {
+    operations
+        .into_iter()
+        .map(|operation| {
+            let stage = operation_stage_value(&operation.checkpoint, &operation.status.to_string());
+            let mut value = serde_json::to_value(operation).expect("operation must serialize");
+            if let Some(object) = value.as_object_mut() {
+                object.insert("stage".to_owned(), stage);
+            }
+            value
+        })
+        .collect()
+}
+
+fn project_current_report(store: &StateStore) -> Result<Value> {
+    let current = store.current_project()?;
+    let branch_cursor = current
+        .as_deref()
+        .map(|project| store.cursor(project))
+        .transpose()?
+        .flatten();
+    Ok(json!({
+        "schema_version":1,
+        "kind":"project_cursor",
+        "current_project":current,
+        "branch_cursor":branch_cursor,
+        "next_actions":if current.is_some() {
+            json!([])
+        } else {
+            json!(["winbranch project list", "winbranch project use <PROJECT_ID>"])
+        },
+    }))
+}
+
+fn reject_host_debugger_process_control(project: &str, branch: Option<&str>) -> Result<()> {
+    let connection = branch.map_or_else(
+        || format!("winbranch debug connection --project {project}"),
+        |branch| format!("winbranch debug connection --branch {branch} --project {project}"),
+    );
+    bail!(
+        "HOST_DEBUGGER_EXTERNAL: WinBranch configures the guest BCD and VirtualBox named-pipe transport, but it does not launch, inspect, or stop host KD/WinDbg processes; run `{connection}` and start the printed command yourself"
+    )
+}
+
+fn doctor_report(
+    orchestrator: &NativeOrchestrator,
+    workspace: &Path,
+    state_path: &Path,
+    host: &HostProcessContext,
+) -> Value {
+    let store = orchestrator.store();
+    let projects = store.project_ids().unwrap_or_default();
+    let active_locks = projects
+        .iter()
+        .filter_map(|project| store.active_resource_locks(project).ok())
+        .flatten()
+        .count();
+    let virtualbox = match winbranch_vbox_backend::connect_default_backend() {
+        Ok(backend) => match backend.list_machines() {
+            Ok(machines) => json!({
+                "status":"PASS",
+                "host":backend.host_environment(),
+                "registered_machines":machines.len(),
+            }),
+            Err(error) => {
+                json!({"status":"FAIL","code":"VIRTUALBOX_API_UNAVAILABLE","message":format!("{error:#}")})
+            }
+        },
+        Err(error) => {
+            json!({"status":"FAIL","code":"VIRTUALBOX_CONNECT_FAILED","message":format!("{error:#}")})
+        }
+    };
+    let debugger = ProcessCommand::new("where.exe")
+        .arg("kd.exe")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        })
+        .filter(|path| !path.is_empty());
+    let additions_candidates = [
+        env::var_os("VBOX_INSTALL_PATH")
+            .map(PathBuf::from)
+            .map(|path| path.join("VBoxGuestAdditions.iso")),
+        Some(PathBuf::from(
+            r"C:\Program Files\Oracle\VirtualBox\VBoxGuestAdditions.iso",
+        )),
+    ];
+    let additions_iso = additions_candidates
+        .into_iter()
+        .flatten()
+        .find(|path| path.is_file());
+    let status = if virtualbox.get("status").and_then(Value::as_str) == Some("PASS")
+        && state_path.is_file()
+    {
+        "READY"
+    } else {
+        "NEEDS_USER_ACTION"
+    };
+    json!({
+        "schema_version":1,
+        "kind":"winbranch_doctor",
+        "status":status,
+        "fix_applied":false,
+        "workspace":{"path":workspace,"exists":workspace.is_dir(),"writable_root":"user-selected workspace"},
+        "state":{"path":state_path,"exists":state_path.is_file(),"project_count":projects.len(),"current_project":store.current_project().ok().flatten()},
+        "privilege":{"username":host.username,"user_sid":host.user_sid,"integrity":host.integrity_level,"elevated":host.elevated},
+        "virtualbox":virtualbox,
+        "guest_additions_iso":{"status":if additions_iso.is_some(){"PASS"}else{"WARN"},"path":additions_iso},
+        "debugger":{"status":if debugger.is_some(){"PASS"}else{"WARN"},"path":debugger,"management":"EXTERNAL_USER_MANAGED","elevation_required_for_connection":true},
+        "capacity_policy":{"default_memory_reserve_mib":4096,"snapshot_growth_reserve_gib":8,"minimum_free_after_gib":20},
+        "operations":{"active_resource_locks":active_locks},
+        "next_actions":if status == "READY" { json!([]) } else { json!(["resolve FAIL checks; doctor never changes host or state resources"]) },
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn file_overwrite_plan(
+    orchestrator: &NativeOrchestrator,
+    direction: &str,
+    project: &str,
+    requested_branch: Option<&str>,
+    workspace: &Path,
+    host_path: &Path,
+    guest_path: &str,
+    create_directories: bool,
+) -> Result<Value> {
+    let branch_id = requested_branch
+        .map(str::to_owned)
+        .or_else(|| {
+            TARGET_SELECTION
+                .lock()
+                .expect("target selection lock")
+                .as_ref()
+                .and_then(|target| target.branch_id.clone())
+        })
+        .ok_or_else(|| anyhow::anyhow!("branch selection is required for file overwrite plan"))?;
+    let host_path = if host_path.is_absolute() {
+        host_path.to_path_buf()
+    } else {
+        workspace.join(host_path)
+    };
+    let host_evidence = filesystem_path_evidence(&host_path)?;
+    if host_evidence.get("symlink").and_then(Value::as_bool) == Some(true) {
+        bail!(
+            "overwrite evidence rejects symbolic links: {}",
+            host_path.display()
+        );
+    }
+    if direction == "put" && host_evidence.get("exists").and_then(Value::as_bool) != Some(true) {
+        bail!("file put source does not exist: {}", host_path.display());
+    }
+    let guest_paths = if direction == "put" {
+        guest_destination_evidence_paths(guest_path, &host_evidence)?
+    } else {
+        vec![guest_path.to_owned()]
+    };
+    let guest_evidence =
+        orchestrator.branch_file_guest_evidence(project, Some(&branch_id), &guest_paths)?;
+    let binding = json!({
+        "policy_version":"file-overwrite-v1",
+        "direction":direction,
+        "project":project,
+        "branch_id":branch_id,
+        "host_path":host_path,
+        "guest_path":guest_path,
+        "create_directories":create_directories,
+        "host_evidence":host_evidence,
+        "guest_evidence":guest_evidence,
+    });
+    let plan_hash = content_hash(&binding)?;
+    Ok(json!({
+        "schema_version":1,
+        "kind":"file_overwrite_plan",
+        "binding":binding,
+        "plan_hash":plan_hash,
+        "side_effects":["replace only existing regular files represented by the bound destination evidence", "preserve the bounded exchange root and reject reparse points"],
+        "warnings":["the plan is stale if any bound host or guest file content, path kind, VM state, or materialization changes"],
+        "next_actions":[format!("rerun the same file {direction} command with --overwrite --confirm-plan {plan_hash}")],
+    }))
+}
+
+fn filesystem_path_evidence(path: &Path) -> Result<Value> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            let modified = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos().to_string());
+            Ok(json!({
+                "exists":true,
+                "kind":if metadata.is_file(){"file"}else if metadata.is_dir(){"directory"}else{"other"},
+                "size_bytes":metadata.len(),
+                "modified_unix_nanos":modified,
+                "symlink":metadata.file_type().is_symlink(),
+                "sha256":if metadata.is_file(){Some(sha256_file(path)?)}else{None},
+                "files":if metadata.is_dir(){Some(filesystem_tree_evidence(path)?)}else{None},
+            }))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(json!({"exists":false})),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn filesystem_tree_evidence(root: &Path) -> Result<Vec<Value>> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut entries = Vec::new();
+    while let Some(directory) = pending.pop() {
+        let mut children = std::fs::read_dir(&directory)?.collect::<Result<Vec<_>, _>>()?;
+        children.sort_by_key(|entry| entry.file_name());
+        for child in children.into_iter().rev() {
+            let path = child.path();
+            let metadata = std::fs::symlink_metadata(&path)?;
+            if metadata.file_type().is_symlink() {
+                bail!(
+                    "overwrite evidence rejects symbolic links: {}",
+                    path.display()
+                );
+            }
+            let relative = path
+                .strip_prefix(root)
+                .context("host overwrite evidence escaped its selected root")?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if metadata.is_dir() {
+                entries.push(json!({"relative_path":relative,"kind":"directory"}));
+                pending.push(path);
+            } else if metadata.is_file() {
+                entries.push(json!({
+                    "relative_path":relative,
+                    "kind":"file",
+                    "size_bytes":metadata.len(),
+                    "sha256":sha256_file(&path)?,
+                }));
+            } else {
+                bail!(
+                    "overwrite evidence rejects non-file entries: {}",
+                    path.display()
+                );
+            }
+            if entries.len() > 10_000 {
+                bail!("overwrite evidence exceeds the 10000 entry safety limit");
+            }
+        }
+    }
+    entries.sort_by(|left, right| {
+        string_at(left.get("relative_path"), "").cmp(string_at(right.get("relative_path"), ""))
+    });
+    Ok(entries)
+}
+
+fn guest_destination_evidence_paths(
+    guest_root: &str,
+    host_evidence: &Value,
+) -> Result<Vec<String>> {
+    if host_evidence.get("kind").and_then(Value::as_str) != Some("directory") {
+        return Ok(vec![guest_root.to_owned()]);
+    }
+    let mut paths = host_evidence
+        .get("files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.get("kind").and_then(Value::as_str) == Some("file"))
+        .map(|entry| {
+            let relative = entry
+                .get("relative_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("host evidence file omitted relative_path"))?;
+            Ok(format!(
+                "{}/{}",
+                guest_root.trim_end_matches(['/', '\\']),
+                relative
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if paths.is_empty() {
+        paths.push(guest_root.to_owned());
+    }
+    Ok(paths)
+}
+
+fn verify_confirmation_plan(plan: &Value, supplied: Option<&str>, operation: &str) -> Result<()> {
+    let expected = plan
+        .get("plan_hash")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("generated overwrite plan omitted plan_hash"))?;
+    let supplied = supplied.ok_or_else(|| {
+        anyhow::anyhow!("USAGE_ERROR: {operation} requires --dry-run or --confirm-plan HASH")
+    })?;
+    if supplied != expected {
+        bail!("PLAN_STALE: expected --confirm-plan {expected}");
+    }
+    Ok(())
+}
+
+fn command_read_semantics(command: &Command) -> &'static str {
+    match command {
+        Command::Privilege { .. }
+        | Command::Project {
+            command: ProjectCommand::List | ProjectCommand::Current,
+        }
+        | Command::Credential {
+            command:
+                CredentialCommand::Status { .. }
+                | CredentialCommand::Reveal { .. }
+                | CredentialCommand::Show { .. },
+        }
+        | Command::Iso {
+            command: IsoCommand::List | IsoCommand::Inspect { .. },
+        }
+        | Command::Base {
+            command: BaseCommand::Status { .. },
+        }
+        | Command::Operation {
+            command:
+                OperationCommand::List { .. }
+                | OperationCommand::Show { .. }
+                | OperationCommand::Watch { .. },
+        }
+        | Command::Kb {
+            command: KbCommand::Candidates { .. } | KbCommand::Status { .. },
+        }
+        | Command::Current
+        | Command::Branch {
+            command: BranchCommand::History { .. },
+        }
+        | Command::Artifact {
+            command: ArtifactCommand::List { .. },
+        }
+        | Command::Snapshot {
+            command:
+                SnapshotCommand::List { live: false, .. }
+                | SnapshotCommand::Tree { live: false, .. }
+                | SnapshotCommand::Current { live: false, .. }
+                | SnapshotCommand::Show { live: false, .. }
+                | SnapshotCommand::Protections { .. },
+        }
+        | Command::Debug {
+            command:
+                DebugCommand::Prepare { .. }
+                | DebugCommand::Connection { .. }
+                | DebugCommand::Host {
+                    command:
+                        DebugHostCommand::Start { .. }
+                        | DebugHostCommand::Stop { .. }
+                        | DebugHostCommand::Status { .. },
+                }
+                | DebugCommand::Start { .. }
+                | DebugCommand::Stop { .. },
+        }
+        | Command::File {
+            command: FileCommand::Root { .. },
+        } => "pure-state-read",
+        Command::Doctor
+        | Command::Status { .. }
+        | Command::Branch {
+            command: BranchCommand::Identity { .. },
+        }
+        | Command::Snapshot {
+            command:
+                SnapshotCommand::List { live: true, .. }
+                | SnapshotCommand::Tree { live: true, .. }
+                | SnapshotCommand::Current { live: true, .. }
+                | SnapshotCommand::Show { live: true, .. },
+        }
+        | Command::Agent {
+            command:
+                AgentCommand::Tcp {
+                    command:
+                        AgentTcpCommand::Status { .. }
+                        | AgentTcpCommand::Active { .. }
+                        | AgentTcpCommand::Journal { .. },
+                }
+                | AgentCommand::Diagnostics { .. },
+        }
+        | Command::Debug {
+            command:
+                DebugCommand::Guest {
+                    command: DebugGuestCommand::Status { .. },
+                }
+                | DebugCommand::Status { .. },
+        }
+        | Command::Artifact {
+            command: ArtifactCommand::Verify { .. } | ArtifactCommand::Prune { dry_run: true, .. },
+        }
+        | Command::Base {
+            command: BaseCommand::Destroy { dry_run: true, .. },
+        }
+        | Command::Branch {
+            command: BranchCommand::Abandon { dry_run: true, .. },
+        }
+        | Command::Branch {
+            command: BranchCommand::Stop { dry_run: true, .. },
+        }
+        | Command::File {
+            command: FileCommand::Put { dry_run: true, .. } | FileCommand::Get { dry_run: true, .. },
+        }
+        | Command::Snapshot {
+            command:
+                SnapshotCommand::Checkout { dry_run: true, .. }
+                | SnapshotCommand::Delete { dry_run: true, .. }
+                | SnapshotCommand::Unprotect { dry_run: true, .. },
+        } => "live-probe-no-persist",
+        Command::Iso {
+            command: IsoCommand::Scan | IsoCommand::Register { .. },
+        }
+        | Command::Snapshot {
+            command: SnapshotCommand::Reconcile { .. },
+        } => "refresh-and-persist",
+        _ => "mutation",
+    }
+}
+
 fn command_requires_project(command: &Command) -> bool {
     !matches!(
         command,
-        Command::Privilege { .. }
+        Command::Doctor
+            | Command::Project { .. }
+            | Command::Privilege { .. }
             | Command::Credential { .. }
             | Command::Iso { .. }
             | Command::Base {
@@ -1383,6 +2592,15 @@ fn resolve_project(store: &StateStore, requested: Option<&str>, explicit: bool) 
         );
     }
 
+    if let Some(project) = store.current_project()?
+        && store
+            .project_ids()?
+            .iter()
+            .any(|candidate| candidate == &project)
+    {
+        return Ok(project);
+    }
+
     let projects = store.project_ids()?;
     match projects.as_slice() {
         [project] => Ok(project.clone()),
@@ -1393,6 +2611,237 @@ fn resolve_project(store: &StateStore, requested: Option<&str>, explicit: bool) 
             "multiple projects exist in this state database: {}. Select one with --project PROJECT_ID",
             projects.join(", ")
         ),
+    }
+}
+
+fn configure_target_selection(
+    cli: &Cli,
+    store: &StateStore,
+    selected_project: Option<&str>,
+) -> Result<()> {
+    let project_source = if !command_requires_project(&cli.command) {
+        "not-applicable"
+    } else if cli.project.is_some() {
+        "argument"
+    } else if selected_project.is_some() && store.current_project()?.as_deref() == selected_project
+    {
+        "workspace-project-cursor"
+    } else {
+        "unique-project-auto"
+    };
+    let branch_selection = command_branch_selection(&cli.command);
+    let mut target = TargetSelection {
+        project_id: selected_project.map(str::to_owned),
+        project_source,
+        branch_id: branch_selection
+            .as_ref()
+            .and_then(|selection| selection.requested)
+            .map(str::to_owned),
+        branch_source: branch_selection
+            .as_ref()
+            .and_then(|selection| selection.requested.map(|_| "argument")),
+    };
+    *TARGET_SELECTION.lock().expect("target selection lock") = Some(target.clone());
+
+    if let Some(selection) = branch_selection {
+        if cli.explicit && selection.required_in_explicit && selection.requested.is_none() {
+            bail!(
+                "USAGE_ERROR: --explicit requires --branch BRANCH_ID for this branch-scoped command; cursor selection is disabled for automation"
+            );
+        }
+        if selection.requested.is_none()
+            && let Some(project) = selected_project
+        {
+            target.branch_id = store.cursor(project)?;
+            target.branch_source = Some(if target.branch_id.is_some() {
+                "project-cursor"
+            } else {
+                "project-cursor-missing"
+            });
+        }
+    }
+    *TARGET_SELECTION.lock().expect("target selection lock") = Some(target);
+    Ok(())
+}
+
+fn configure_syntactic_target_selection(cli: &Cli) {
+    let branch = command_branch_selection(&cli.command);
+    *TARGET_SELECTION.lock().expect("target selection lock") = Some(TargetSelection {
+        project_id: cli.project.clone(),
+        project_source: if cli.project.is_some() {
+            "argument"
+        } else {
+            "unresolved"
+        },
+        branch_id: branch
+            .as_ref()
+            .and_then(|selection| selection.requested)
+            .map(str::to_owned),
+        branch_source: branch
+            .as_ref()
+            .and_then(|selection| selection.requested.map(|_| "argument")),
+    });
+}
+
+fn enforce_explicit_branch_argument(cli: &Cli) -> Result<()> {
+    if cli.explicit
+        && command_branch_selection(&cli.command).is_some_and(|selection| {
+            selection.required_in_explicit && selection.requested.is_none()
+        })
+    {
+        bail!(
+            "USAGE_ERROR: --explicit requires --branch BRANCH_ID for this branch-scoped command; cursor selection is disabled for automation"
+        );
+    }
+    Ok(())
+}
+
+fn enforce_explicit_project_argument(cli: &Cli) -> Result<()> {
+    if cli.explicit
+        && command_requires_project(&cli.command)
+        && cli
+            .project
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+    {
+        bail!(
+            "USAGE_ERROR: --explicit requires --project PROJECT_ID for this command; global options may be placed before or after the subcommand"
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BranchSelection<'a> {
+    requested: Option<&'a str>,
+    required_in_explicit: bool,
+}
+
+fn command_branch_selection(command: &Command) -> Option<BranchSelection<'_>> {
+    let required = |requested| {
+        Some(BranchSelection {
+            requested,
+            required_in_explicit: true,
+        })
+    };
+    match command {
+        Command::Use { branch_id }
+        | Command::Destroy {
+            branch_id,
+            confirm: _,
+            dry_run: _,
+            confirm_plan: _,
+        }
+        | Command::Branch {
+            command: BranchCommand::Resume { branch_id },
+        }
+        | Command::Branch {
+            command: BranchCommand::Abandon { branch_id, .. },
+        }
+        | Command::Branch {
+            command: BranchCommand::Destroy { branch_id, .. },
+        }
+        | Command::Branch {
+            command: BranchCommand::History { branch_id },
+        } => required(Some(branch_id)),
+        Command::Status { branch }
+        | Command::Kb {
+            command: KbCommand::Candidates { branch } | KbCommand::Status { branch },
+        }
+        | Command::Kb {
+            command: KbCommand::Select { branch, .. } | KbCommand::Reject { branch, .. },
+        }
+        | Command::Branch {
+            command:
+                BranchCommand::Stop { branch, .. }
+                | BranchCommand::Start { branch }
+                | BranchCommand::Identity { branch }
+                | BranchCommand::Screenshot { branch, .. }
+                | BranchCommand::Powershell { branch, .. },
+        }
+        | Command::Snapshot {
+            command:
+                SnapshotCommand::List { branch, .. }
+                | SnapshotCommand::Tree { branch, .. }
+                | SnapshotCommand::Current { branch, .. }
+                | SnapshotCommand::Show { branch, .. }
+                | SnapshotCommand::Create { branch, .. }
+                | SnapshotCommand::Checkout { branch, .. }
+                | SnapshotCommand::Verify { branch, .. }
+                | SnapshotCommand::Reconcile { branch }
+                | SnapshotCommand::Delete { branch, .. }
+                | SnapshotCommand::Protect { branch, .. }
+                | SnapshotCommand::Protections { branch, .. }
+                | SnapshotCommand::Unprotect { branch, .. }
+                | SnapshotCommand::Test { branch, .. },
+        }
+        | Command::Snapshot {
+            command:
+                SnapshotCommand::Backup {
+                    command: SnapshotBackupCommand::Create { branch, .. },
+                },
+        }
+        | Command::Agent {
+            command: AgentCommand::Diagnostics { branch },
+        }
+        | Command::Agent {
+            command:
+                AgentCommand::Tcp {
+                    command:
+                        AgentTcpCommand::Enable { branch, .. }
+                        | AgentTcpCommand::Status { branch }
+                        | AgentTcpCommand::Disable { branch }
+                        | AgentTcpCommand::Active { branch }
+                        | AgentTcpCommand::Cancel { branch, .. }
+                        | AgentTcpCommand::Journal { branch, .. },
+                },
+        }
+        | Command::Driver {
+            command: DriverCommand::Inventory { branch } | DriverCommand::Collect { branch, .. },
+        }
+        | Command::File {
+            command:
+                FileCommand::Root { branch }
+                | FileCommand::Put { branch, .. }
+                | FileCommand::Get { branch, .. },
+        }
+        | Command::Debug {
+            command:
+                DebugCommand::Prepare { branch }
+                | DebugCommand::Guest {
+                    command:
+                        DebugGuestCommand::Enable { branch }
+                        | DebugGuestCommand::Disable { branch }
+                        | DebugGuestCommand::Status { branch },
+                }
+                | DebugCommand::Host {
+                    command:
+                        DebugHostCommand::Start { branch }
+                        | DebugHostCommand::Stop { branch }
+                        | DebugHostCommand::Status { branch },
+                }
+                | DebugCommand::Enable { branch }
+                | DebugCommand::Disable { branch }
+                | DebugCommand::Status { branch }
+                | DebugCommand::Connection { branch, .. }
+                | DebugCommand::Start { branch }
+                | DebugCommand::Stop { branch },
+        }
+        | Command::Collect { branch }
+        | Command::Artifact {
+            command: ArtifactCommand::List { branch } | ArtifactCommand::Prune { branch, .. },
+        } => required(branch.as_deref()),
+        Command::Branch {
+            command: BranchCommand::Clone { source_branch, .. },
+        } => required(Some(source_branch)),
+        Command::Operation {
+            command: OperationCommand::List { branch },
+        } if branch.is_some() => Some(BranchSelection {
+            requested: branch.as_deref(),
+            required_in_explicit: false,
+        }),
+        _ => None,
     }
 }
 
@@ -1414,6 +2863,14 @@ fn tracked_operation_spec(
 ) -> Result<Option<TrackedOperationSpec>> {
     let store = orchestrator.store();
     let spec = match command {
+        Command::Project {
+            command: ProjectCommand::Use { project_id },
+        } => global_operation_spec(
+            "project.cursor.use",
+            json!({"project_id":project_id}),
+            "workspace/current-project".to_owned(),
+            false,
+        ),
         Command::Credential {
             command:
                 CredentialCommand::Set {
@@ -1466,15 +2923,26 @@ fn tracked_operation_spec(
             true,
         )?,
         Command::Base {
-            command: BaseCommand::Destroy { base_id, confirm },
-        } => tracked_base_operation_spec(
-            store,
-            project,
-            base_id,
-            "base.destroy",
-            json!({"base_id": base_id, "confirm": confirm}),
-            false,
-        )?,
+            command:
+                BaseCommand::Destroy {
+                    base_id,
+                    confirm,
+                    dry_run,
+                    confirm_plan,
+                },
+        } => {
+            if *dry_run {
+                return Ok(None);
+            }
+            tracked_base_operation_spec(
+                store,
+                project,
+                base_id,
+                "base.destroy",
+                json!({"base_id": base_id, "confirm": confirm, "confirm_plan":confirm_plan}),
+                false,
+            )?
+        }
         Command::Use { branch_id } => TrackedOperationSpec {
             project_id: project.to_owned(),
             branch_id: Some(branch_id.clone()),
@@ -1540,6 +3008,37 @@ fn tracked_operation_spec(
         }
         Command::Branch {
             command:
+                BranchCommand::Abandon {
+                    branch_id,
+                    policy,
+                    reason,
+                    dry_run,
+                    confirm_plan,
+                },
+        } => {
+            if *dry_run {
+                return Ok(None);
+            }
+            tracked_branch_operation_spec(
+                store,
+                project,
+                Some(branch_id),
+                if matches!(policy, BranchAbandonPolicyArg::Delete) {
+                    "branch.destroy"
+                } else {
+                    "branch.abandon"
+                },
+                json!({
+                    "branch_id":branch_id,
+                    "policy":policy,
+                    "reason":reason,
+                    "confirm_plan":confirm_plan,
+                }),
+                false,
+            )?
+        }
+        Command::Branch {
+            command:
                 BranchCommand::Clone {
                     source_branch,
                     source_snapshot,
@@ -1548,6 +3047,7 @@ fn tracked_operation_spec(
                     name,
                     mode,
                     stop,
+                    no_use,
                 },
         } => {
             let mut spec = tracked_branch_operation_spec(
@@ -1563,6 +3063,7 @@ fn tracked_operation_spec(
                     "target_branch":name,
                     "mode":mode,
                     "stop":stop,
+                    "no_use":no_use,
                 }),
                 true,
             )?;
@@ -1570,6 +3071,9 @@ fn tracked_operation_spec(
                 .push(format!("project/{project}/branch/{name}"));
             spec.resource_keys
                 .push(format!("project/{project}/branch-target-path/{name}"));
+            if !*no_use {
+                spec.resource_keys.push(format!("project/{project}/cursor"));
+            }
             spec
         }
         Command::Branch {
@@ -1583,15 +3087,26 @@ fn tracked_operation_spec(
             true,
         )?,
         Command::Branch {
-            command: BranchCommand::Stop { branch, force },
-        } => tracked_branch_operation_spec(
-            store,
-            project,
-            branch.as_deref(),
-            "branch.stop",
-            json!({"branch": branch, "force": force}),
-            true,
-        )?,
+            command:
+                BranchCommand::Stop {
+                    branch,
+                    force,
+                    dry_run,
+                    confirm_plan,
+                },
+        } => {
+            if *dry_run {
+                return Ok(None);
+            }
+            tracked_branch_operation_spec(
+                store,
+                project,
+                branch.as_deref(),
+                "branch.stop",
+                json!({"branch": branch, "force": force, "confirm_plan":confirm_plan}),
+                true,
+            )?
+        }
         Command::Branch {
             command: BranchCommand::Start { branch },
         } => tracked_branch_operation_spec(
@@ -1663,6 +3178,65 @@ fn tracked_operation_spec(
             json!({"branch": branch_id, "confirm": confirm, "confirm_plan": confirm_plan}),
             false,
         )?,
+        Command::Branch {
+            command: BranchCommand::History { .. },
+        }
+        | Command::Artifact {
+            command:
+                ArtifactCommand::List { .. }
+                | ArtifactCommand::Verify { .. }
+                | ArtifactCommand::Prune { dry_run: true, .. },
+        } => return Ok(None),
+        Command::Artifact {
+            command:
+                ArtifactCommand::Export {
+                    artifact_id,
+                    destination,
+                },
+        } => {
+            let artifact = store.artifact(artifact_id)?.ok_or_else(|| {
+                anyhow::anyhow!("ARTIFACT_NOT_FOUND: artifact {artifact_id:?} does not exist")
+            })?;
+            if artifact.project_id != project {
+                bail!(
+                    "ARTIFACT_PROJECT_MISMATCH: artifact {artifact_id} belongs to project {}",
+                    artifact.project_id
+                );
+            }
+            TrackedOperationSpec {
+                project_id: project.to_owned(),
+                branch_id: Some(artifact.branch_id.clone()),
+                operation: "artifact.export",
+                request: json!({"artifact_id":artifact_id,"destination":destination}),
+                previous_lifecycle: None,
+                resource_keys: vec![
+                    format!("artifact/{artifact_id}"),
+                    format!("artifact-export/{}", content_hash(&json!(destination))?),
+                ],
+                cancellable: true,
+            }
+        }
+        Command::Artifact {
+            command:
+                ArtifactCommand::Prune {
+                    branch,
+                    dry_run: false,
+                    confirm_plan,
+                },
+        } => {
+            let branch_id = branch.clone().or(store.cursor(project)?).ok_or_else(|| {
+                anyhow::anyhow!("project {project:?} has no current branch cursor")
+            })?;
+            TrackedOperationSpec {
+                project_id: project.to_owned(),
+                branch_id: Some(branch_id.clone()),
+                operation: "artifact.prune",
+                request: json!({"branch":branch_id,"confirm_plan":confirm_plan}),
+                previous_lifecycle: None,
+                resource_keys: vec![format!("project/{project}/artifact-history/{branch_id}")],
+                cancellable: false,
+            }
+        }
         Command::Snapshot { command } => match command {
             SnapshotCommand::List { .. }
             | SnapshotCommand::Tree { .. }
@@ -1970,15 +3544,22 @@ fn tracked_operation_spec(
                     branch,
                     create_dirs,
                     overwrite,
+                    dry_run,
+                    confirm_plan,
                 },
-        } => tracked_branch_operation_spec(
-            store,
-            project,
-            branch.as_deref(),
-            "file.put",
-            json!({"branch": branch, "source": source, "destination": destination, "create_dirs": create_dirs, "overwrite": overwrite}),
-            true,
-        )?,
+        } => {
+            if *dry_run {
+                return Ok(None);
+            }
+            tracked_branch_operation_spec(
+                store,
+                project,
+                branch.as_deref(),
+                "file.put",
+                json!({"branch": branch, "source": source, "destination": destination, "create_dirs": create_dirs, "overwrite": overwrite, "confirm_plan":confirm_plan}),
+                true,
+            )?
+        }
         Command::File {
             command:
                 FileCommand::Get {
@@ -1987,13 +3568,46 @@ fn tracked_operation_spec(
                     branch,
                     create_dirs,
                     overwrite,
+                    dry_run,
+                    confirm_plan,
+                },
+        } => {
+            if *dry_run {
+                return Ok(None);
+            }
+            tracked_branch_operation_spec(
+                store,
+                project,
+                branch.as_deref(),
+                "file.get",
+                json!({"branch": branch, "source": source, "destination": destination, "create_dirs": create_dirs, "overwrite": overwrite, "confirm_plan":confirm_plan}),
+                true,
+            )?
+        }
+        Command::Debug {
+            command:
+                DebugCommand::Guest {
+                    command: DebugGuestCommand::Enable { branch },
                 },
         } => tracked_branch_operation_spec(
             store,
             project,
             branch.as_deref(),
-            "file.get",
-            json!({"branch": branch, "source": source, "destination": destination, "create_dirs": create_dirs, "overwrite": overwrite}),
+            "debug.guest.enable",
+            json!({"branch": branch}),
+            true,
+        )?,
+        Command::Debug {
+            command:
+                DebugCommand::Guest {
+                    command: DebugGuestCommand::Disable { branch },
+                },
+        } => tracked_branch_operation_spec(
+            store,
+            project,
+            branch.as_deref(),
+            "debug.guest.disable",
+            json!({"branch": branch}),
             true,
         )?,
         Command::Debug {
@@ -2013,26 +3627,6 @@ fn tracked_operation_spec(
             project,
             branch.as_deref(),
             "debug.guest.disable",
-            json!({"branch": branch}),
-            true,
-        )?,
-        Command::Debug {
-            command: DebugCommand::Start { branch },
-        } => tracked_branch_operation_spec(
-            store,
-            project,
-            branch.as_deref(),
-            "debug.host.start",
-            json!({"branch": branch}),
-            true,
-        )?,
-        Command::Debug {
-            command: DebugCommand::Stop { branch },
-        } => tracked_branch_operation_spec(
-            store,
-            project,
-            branch.as_deref(),
-            "debug.host.stop",
             json!({"branch": branch}),
             true,
         )?,
@@ -2105,9 +3699,16 @@ fn tracked_operation_spec(
                 );
             }
         }
-        Command::Privilege { .. }
+        Command::Doctor
+        | Command::Project {
+            command: ProjectCommand::List | ProjectCommand::Current,
+        }
+        | Command::Privilege { .. }
         | Command::Credential {
-            command: CredentialCommand::Show { .. },
+            command:
+                CredentialCommand::Status { .. }
+                | CredentialCommand::Reveal { .. }
+                | CredentialCommand::Show { .. },
         }
         | Command::Iso {
             command: IsoCommand::List | IsoCommand::Inspect { .. },
@@ -2135,7 +3736,21 @@ fn tracked_operation_spec(
             command: FileCommand::Root { .. },
         }
         | Command::Debug {
-            command: DebugCommand::Status { .. } | DebugCommand::Connection { .. },
+            command:
+                DebugCommand::Prepare { .. }
+                | DebugCommand::Guest {
+                    command: DebugGuestCommand::Status { .. },
+                }
+                | DebugCommand::Host {
+                    command:
+                        DebugHostCommand::Start { .. }
+                        | DebugHostCommand::Stop { .. }
+                        | DebugHostCommand::Status { .. },
+                }
+                | DebugCommand::Status { .. }
+                | DebugCommand::Connection { .. }
+                | DebugCommand::Start { .. }
+                | DebugCommand::Stop { .. },
         } => return Ok(None),
     };
     Ok(Some(spec))
@@ -2229,16 +3844,273 @@ fn tracked_branch_operation_spec(
 }
 
 fn operation_error_code(message: &str) -> String {
-    let candidate = message.split(':').next().unwrap_or_default().trim();
-    if !candidate.is_empty()
-        && candidate
-            .chars()
-            .all(|value| value.is_ascii_uppercase() || value.is_ascii_digit() || value == '_')
-    {
-        candidate.to_owned()
-    } else {
-        "OPERATION_FAILED".to_owned()
+    machine_error_code(message).unwrap_or_else(|| "OPERATION_FAILED".to_owned())
+}
+
+fn machine_error_code(message: &str) -> Option<String> {
+    message
+        .split(|value: char| {
+            value.is_whitespace()
+                || matches!(value, ':' | ';' | ',' | '(' | ')' | '[' | ']' | '{' | '}')
+        })
+        .map(|value| {
+            value.trim_matches(|value: char| !value.is_ascii_alphanumeric() && value != '_')
+        })
+        .find(|candidate| {
+            candidate.contains('_')
+                && candidate.len() >= 5
+                && candidate.chars().all(|value| {
+                    value.is_ascii_uppercase() || value.is_ascii_digit() || value == '_'
+                })
+        })
+        .map(str::to_owned)
+}
+
+fn cli_error_envelope(message: &str) -> CliErrorEnvelope {
+    let code = machine_error_code(message).unwrap_or_else(|| "PRECONDITION_FAILED".to_owned());
+    let (category, retryable, safe_state) = error_catalog(&code);
+    let operation_id = ERROR_OPERATION_ID
+        .lock()
+        .expect("error operation lock")
+        .clone();
+    let target = TARGET_SELECTION
+        .lock()
+        .expect("target selection lock")
+        .clone();
+    let next_actions =
+        cli_error_next_actions(&code, message, operation_id.as_deref(), target.as_ref());
+    let locale = *OUTPUT_LOCALE.lock().expect("output locale lock");
+    CliErrorEnvelope {
+        schema_version: 1,
+        kind: "winbranch_error",
+        message_key: format!("error.{}", code.to_ascii_lowercase()),
+        message: localized_error_message(&code, message, locale),
+        technical_message: message.to_owned(),
+        code,
+        category,
+        locale,
+        retryable,
+        safe_state,
+        operation_id,
+        target,
+        details: cli_error_details(message),
+        next_actions,
     }
+}
+
+fn localized_error_message(code: &str, technical: &str, locale: &str) -> String {
+    if locale != "ko" {
+        return technical.to_owned();
+    }
+    match code {
+        "USAGE_ERROR" => "명령 인수가 올바르지 않습니다. technical_message와 help를 확인하세요.",
+        "PLAN_STALE" => "확인 계획이 현재 상태와 일치하지 않습니다. dry-run을 다시 수행하세요.",
+        "MATERIALIZATION_PENDING" => {
+            "현재 materialization은 검증 전이므로 guest 작업이 차단됐습니다."
+        }
+        "MATERIALIZATION_DRIFTED" | "MATERIALIZATION_HEAD_CHANGED" => {
+            "저장 상태와 실제 snapshot/materialization 상태가 일치하지 않습니다."
+        }
+        "RESOURCE_LOCKED" | "OPERATION_LOCKED" | "BUSY" => {
+            "다른 작업이 대상 리소스를 사용 중입니다. operation 정보를 확인하세요."
+        }
+        "SECRET_REDIRECT_BLOCKED" => "민감정보가 비대화형 출력으로 전달되는 것을 차단했습니다.",
+        "HOST_DEBUGGER_EXTERNAL" => {
+            "호스트 KD/WinDbg 프로세스는 사용자 책임입니다. debug connection으로 접속 명령을 확인하세요."
+        }
+        _ => "WinBranch 작업을 완료하지 못했습니다. technical_message와 next_actions를 확인하세요.",
+    }
+    .to_owned()
+}
+
+fn cli_error_details(message: &str) -> BTreeMap<String, String> {
+    const KEYS: &[&str] = &[
+        "run",
+        "disposable_branch",
+        "disposable_instance",
+        "disposable_status",
+        "result",
+        "result_root",
+        "recovery",
+        "receipt",
+        "operation",
+        "supported",
+        "alternatives",
+    ];
+    message
+        .split_whitespace()
+        .filter_map(|part| {
+            let (key, value) = part.split_once('=')?;
+            KEYS.contains(&key).then(|| {
+                (
+                    key.to_owned(),
+                    value
+                        .trim_matches(|character: char| matches!(character, ',' | ';'))
+                        .to_owned(),
+                )
+            })
+        })
+        .collect()
+}
+
+fn error_catalog(code: &str) -> (&'static str, bool, &'static str) {
+    if code == "USAGE_ERROR" {
+        return ("usage", false, "NO_SIDE_EFFECTS_STARTED");
+    }
+    if code == "BUSY"
+        || code.ends_with("_BUSY")
+        || matches!(code, "RESOURCE_LOCKED" | "OPERATION_LOCKED")
+    {
+        return ("busy", true, "CURRENT_OWNER_RETAINS_RESOURCE");
+    }
+    if operation_error_is_retryable(code) {
+        return ("transient", true, "CHECK_STATUS_BEFORE_RETRY");
+    }
+    if code.contains("INVARIANT")
+        || code.contains("IMMUTABLE")
+        || code == "MATERIALIZATION_HEAD_CHANGED"
+    {
+        return ("invariant", false, "PRESERVE_STATE_AND_EVIDENCE");
+    }
+    if matches!(
+        code,
+        "MATERIALIZATION_PENDING"
+            | "MATERIALIZATION_DRIFTED"
+            | "NEEDS_USER_ACTION"
+            | "RESULT_EXPORT_REQUIRED"
+            | "REVERT_REQUIRED"
+            | "CLEANUP_REQUIRED"
+            | "SNAPSHOT_TEST_FAILED"
+            | "SECRET_REDIRECT_BLOCKED"
+            | "HOST_DEBUGGER_EXTERNAL"
+            | "RECOVERY_REQUIRES_DESTROYED_TARGET"
+    ) {
+        return (
+            "user-action",
+            false,
+            "FOLLOW_NEXT_ACTION_WITH_PRESERVED_EVIDENCE",
+        );
+    }
+    ("precondition", false, "NO_UNCONFIRMED_SIDE_EFFECTS")
+}
+
+fn cli_error_exit_code(envelope: &CliErrorEnvelope) -> i32 {
+    match envelope.category {
+        "usage" => 2,
+        "precondition" => 3,
+        "busy" => 4,
+        "user-action" => 5,
+        "transient" => 6,
+        "invariant" => 70,
+        _ => 1,
+    }
+}
+
+fn cli_error_next_actions(
+    code: &str,
+    message: &str,
+    operation_id: Option<&str>,
+    target: Option<&TargetSelection>,
+) -> Vec<String> {
+    let mut actions = Vec::new();
+    let project = target.and_then(|value| value.project_id.as_deref());
+    let branch = target.and_then(|value| value.branch_id.as_deref());
+    let branch_args = match (branch, project) {
+        (Some(branch), Some(project)) => format!("--branch {branch} --project {project}"),
+        (None, Some(project)) => format!("--project {project}"),
+        _ => String::new(),
+    };
+    match code {
+        "MATERIALIZATION_PENDING" => {
+            actions.push(format!("winbranch snapshot current {branch_args}").trim().to_owned());
+            actions.push(format!("winbranch snapshot verify {branch_args}").trim().to_owned());
+        }
+        "MATERIALIZATION_DRIFTED" | "MATERIALIZATION_HEAD_CHANGED" => {
+            actions.push(format!("winbranch snapshot current --live {branch_args}").trim().to_owned());
+            actions.push(format!("winbranch snapshot reconcile {branch_args}").trim().to_owned());
+        }
+        "SNAPSHOT_DELETE_CURRENT"
+        | "SNAPSHOT_DELETE_HAS_CHILDREN"
+        | "SNAPSHOT_DELETE_CURRENT_ANCESTOR" => {
+            actions.push(format!("winbranch snapshot tree --live {branch_args}").trim().to_owned());
+        }
+        "SNAPSHOT_DELETE_PROTECTED" | "SNAPSHOT_DELETE_CLONE_DEPENDENCY" | "SNAPSHOT_PROTECTED" => {
+            actions.push(format!("winbranch snapshot protections <SNAPSHOT> {branch_args}").trim().to_owned());
+            actions.push(format!("winbranch snapshot unprotect <SNAPSHOT> --dry-run {branch_args}").trim().to_owned());
+        }
+        "SNAPSHOT_TREE_LIMIT_EXCEEDED" => {
+            actions.push(format!("winbranch snapshot current {branch_args}").trim().to_owned());
+            actions.push(format!("winbranch snapshot reconcile {branch_args}").trim().to_owned());
+        }
+        "PLAN_STALE" => actions.push("repeat the command's --dry-run and use only the new --confirm-plan hash".to_owned()),
+        "RESULT_EXPORT_REQUIRED" | "REVERT_REQUIRED" | "CLEANUP_REQUIRED" | "SNAPSHOT_TEST_FAILED" => {
+            if let Some(test_run_id) = key_value_from_message(message, "run") {
+                actions.push(format!(
+                    "winbranch snapshot test-recover {test_run_id}{}",
+                    project.map_or(String::new(), |project| format!(" --project {project}"))
+                ));
+            }
+        }
+        "RECOVERY_REQUIRES_DESTROYED_TARGET" => {
+            if let (Some(branch), Some(project)) = (branch, project) {
+                actions.push(format!("winbranch branch destroy {branch} --dry-run --project {project}"));
+            }
+        }
+        "OPERATION_RESUME_UNSUPPORTED" => {
+            actions.push("winbranch operation show <OPERATION_ID>".to_owned());
+            actions.push("snapshot test failures use `winbranch snapshot test-recover <TEST_RUN_ID>`; policy and artifact mutations must be replanned with their documented --dry-run command".to_owned());
+        }
+        "FILE_OVERWRITE_PLAN_REQUIRES_RUNNING" => {
+            if let (Some(branch), Some(project)) = (branch, project) {
+                actions.push(format!(
+                    "winbranch branch start --branch {branch} --project {project}"
+                ));
+                actions.push(format!(
+                    "repeat the file --overwrite --dry-run command for branch {branch} after it is Running"
+                ));
+            }
+        }
+        "HOST_DEBUGGER_EXTERNAL" => {
+            actions.push(
+                format!("winbranch debug connection {branch_args}")
+                    .trim()
+                    .to_owned(),
+            );
+            actions.push(
+                "run and control the printed KD/WinDbg command yourself from the required host context"
+                    .to_owned(),
+            );
+        }
+        "BRANCH_ARCHIVE_REQUIRES_COLD" => {
+            if let (Some(branch), Some(project)) = (branch, project) {
+                actions.push(format!(
+                    "winbranch branch stop --branch {branch} --project {project}"
+                ));
+            }
+        }
+        "SECRET_REDIRECT_BLOCKED" => actions.push(
+            "rerun in an interactive terminal, or pass --allow-redirect only for an explicitly protected destination"
+                .to_owned(),
+        ),
+        _ => {}
+    }
+    if let Some(operation_id) = operation_id {
+        actions.push(format!("winbranch operation show {operation_id}"));
+    }
+    if let Some(project) = project {
+        actions.push(format!("winbranch status --project {project} --json"));
+    }
+    actions.sort();
+    actions.dedup();
+    actions
+}
+
+fn key_value_from_message<'a>(message: &'a str, key: &str) -> Option<&'a str> {
+    let prefix = format!("{key}=");
+    message
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix(&prefix))
+        .map(|value| value.trim_matches(|character: char| matches!(character, ',' | ';')))
 }
 
 fn operation_error_is_retryable(error_code: &str) -> bool {
@@ -2255,20 +4127,30 @@ fn operation_error_is_retryable(error_code: &str) -> bool {
 fn operation_failure_safe_state(error_code: &str) -> &'static str {
     match error_code {
         "BRANCH_RESUME_REQUIRED" => "NO_VM_OR_GUEST_SIDE_EFFECT_STARTED",
+        "RESULT_EXPORT_REQUIRED" => "TEST_MANIFEST_PRESERVED_TARGET_QUARANTINED",
+        "REVERT_REQUIRED" => "TEST_RESULT_PRESERVED_TARGET_REVERT_REQUIRED",
+        "CLEANUP_REQUIRED" => "TEST_RESULT_PRESERVED_TARGET_CLEANUP_REQUIRED",
+        "SNAPSHOT_TEST_FAILED" => "TEST_RESULT_COMMITTED_TARGET_DESTROYED",
+        "PLAN_STALE" => "NO_UNCONFIRMED_SIDE_EFFECTS",
         _ => "CHECK_STATUS_BEFORE_RETRY",
     }
 }
 
 fn operation_failure_next_actions(
     error_code: &str,
+    message: &str,
     operation_id: &str,
     project: &str,
     branch_id: Option<&str>,
 ) -> Value {
-    let mut actions = vec![
-        format!("winbranch operation show {operation_id}"),
-        format!("winbranch status --project {project} --json"),
-    ];
+    let target = TargetSelection {
+        project_id: Some(project.to_owned()),
+        project_source: "operation-record",
+        branch_id: branch_id.map(str::to_owned),
+        branch_source: branch_id.map(|_| "operation-record"),
+    };
+    let mut actions =
+        cli_error_next_actions(error_code, message, Some(operation_id), Some(&target));
     if error_code == "BRANCH_RESUME_REQUIRED"
         && let Some(branch_id) = branch_id
     {
@@ -2276,6 +4158,8 @@ fn operation_failure_next_actions(
             "winbranch branch resume {branch_id} --project {project}"
         ));
     }
+    actions.sort();
+    actions.dedup();
     json!(actions)
 }
 
@@ -2297,6 +4181,7 @@ fn watch_operation(
         let timed_out = timeout.is_some_and(|limit| started.elapsed() >= limit);
         if terminal || timed_out {
             return Ok(json!({
+                "stage":operation_stage_value(&operation.checkpoint, &operation.status.to_string()),
                 "operation": operation,
                 "resource_locks": store.operation_resource_locks(operation_id)?,
                 "timed_out": timed_out,
@@ -2450,8 +4335,8 @@ fn resume_operation(
         orchestrator.resume_snapshot_operation(operation_id)?
     } else {
         bail!(
-            "operation type {:?} is not resumable; base/branch creation and snapshot create/checkout/verify/reconcile/delete/clone/backup are supported",
-            source.operation
+            "OPERATION_RESUME_UNSUPPORTED: operation={} supported=base.create|base.resume|branch.create|branch.resume|snapshot.create|snapshot.checkout|snapshot.verify|snapshot.reconcile|snapshot.delete|branch.clone.snapshot|snapshot.backup.create|snapshot.backup.verify alternatives=operation-show|snapshot-test-recover|repeat-dry-run",
+            source.operation,
         );
     };
     Ok(json!({
@@ -2498,6 +4383,195 @@ enum OwnerProcessProbe {
 struct CtrlCCancelRelay {
     stop: Sender<()>,
     worker: Option<JoinHandle<()>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ProgressOutputMode {
+    Human,
+    Jsonl,
+}
+
+struct OperationProgressRelay {
+    stop: Sender<()>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl OperationProgressRelay {
+    fn spawn(database_path: &Path, operation_id: String, mode: ProgressOutputMode) -> Result<Self> {
+        let store = StateStore::open(database_path)?;
+        let (stop, receiver) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut checkpoint = String::new();
+            let mut event_sequence = 0_u32;
+            let mut emit = |store: &StateStore| -> bool {
+                let Ok(Some(operation)) = store.operation(&operation_id) else {
+                    return false;
+                };
+                if operation.checkpoint != checkpoint {
+                    checkpoint = operation.checkpoint.clone();
+                    emit_progress(
+                        mode,
+                        &operation_id,
+                        "checkpoint",
+                        &checkpoint,
+                        &operation.status.to_string(),
+                        operation_stage_value(&checkpoint, &operation.status.to_string()),
+                        Value::Null,
+                    );
+                }
+                if let Ok(events) = store.operation_events(&operation_id) {
+                    let previous_sequence = event_sequence;
+                    for event in events
+                        .into_iter()
+                        .filter(|event| event.sequence > previous_sequence)
+                    {
+                        event_sequence = event.sequence;
+                        emit_progress(
+                            mode,
+                            &operation_id,
+                            "journal",
+                            &event.checkpoint,
+                            &operation.status.to_string(),
+                            operation_stage_value(&event.checkpoint, &operation.status.to_string()),
+                            event.payload,
+                        );
+                    }
+                }
+                matches!(
+                    operation.status,
+                    OperationStatus::Succeeded
+                        | OperationStatus::Failed
+                        | OperationStatus::Interrupted
+                )
+            };
+            loop {
+                if emit(&store) {
+                    return;
+                }
+                match receiver.recv_timeout(std::time::Duration::from_millis(200)) {
+                    Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                        let _ = emit(&store);
+                        return;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            }
+        });
+        Ok(Self {
+            stop,
+            worker: Some(worker),
+        })
+    }
+
+    fn stop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn emit_progress(
+    mode: ProgressOutputMode,
+    operation_id: &str,
+    source: &str,
+    checkpoint: &str,
+    status: &str,
+    stage: Value,
+    payload: Value,
+) {
+    let payload = redact_progress_value(payload);
+    match mode {
+        ProgressOutputMode::Human => eprintln!(
+            "Progress: {} — {}",
+            string_at(stage.get("name"), checkpoint),
+            string_at(stage.get("expected_next"), status)
+        ),
+        ProgressOutputMode::Jsonl => eprintln!(
+            "{}",
+            serde_json::to_string(&json!({
+                "schema_version":1,
+                "kind":"winbranch_progress",
+                "operation_id":operation_id,
+                "source":source,
+                "checkpoint":checkpoint,
+                "status":status,
+                "stage":stage,
+                "payload":payload,
+                "emitted_at":Utc::now(),
+            }))
+            .expect("progress event must serialize")
+        ),
+    }
+}
+
+fn redact_progress_value(value: Value) -> Value {
+    match value {
+        Value::Object(object) => Value::Object(
+            object
+                .into_iter()
+                .map(|(key, value)| {
+                    let normalized = key.to_ascii_lowercase();
+                    let sensitive = matches!(normalized.as_str(), "password" | "secret" | "token")
+                        || normalized.ends_with("_password")
+                        || normalized.ends_with("_secret");
+                    (
+                        key,
+                        if sensitive {
+                            Value::String("[REDACTED]".to_owned())
+                        } else {
+                            redact_progress_value(value)
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        Value::Array(values) => {
+            Value::Array(values.into_iter().map(redact_progress_value).collect())
+        }
+        scalar => scalar,
+    }
+}
+
+fn operation_stage_value(checkpoint: &str, status: &str) -> Value {
+    let normalized = checkpoint.to_ascii_lowercase();
+    let (name, expected_next) = if matches!(status, "SUCCEEDED" | "FAILED" | "INTERRUPTED") {
+        ("Terminal", "inspect receipt or next_actions")
+    } else if normalized == "accepted" {
+        ("Accepted", "preflight")
+    } else if normalized.contains("preflight") || normalized.contains("started") {
+        ("Preflight", "plan verification or first side effect")
+    } else if normalized.contains("plan") || normalized.contains("intent") {
+        ("Plan verified", "requested side effect")
+    } else if normalized.contains("guest")
+        || normalized.contains("agent")
+        || normalized.contains("verify")
+    {
+        ("Guest verification", "durable evidence commit")
+    } else if normalized.contains("vbox")
+        || normalized.contains("requested")
+        || normalized.contains("clone")
+        || normalized.contains("checkout")
+    {
+        (
+            "Applying owned resource change",
+            "observe and bind durable evidence",
+        )
+    } else if normalized.contains("commit") || normalized.contains("db_") {
+        ("Committing durable state", "receipt")
+    } else if normalized.contains("cleanup")
+        || normalized.contains("destroy")
+        || normalized.contains("delete")
+    {
+        ("Cleanup", "verify preserved evidence and receipt")
+    } else {
+        ("In progress", "next persisted checkpoint")
+    };
+    json!({
+        "name":name,
+        "checkpoint":checkpoint,
+        "expected_next":expected_next,
+    })
 }
 
 impl CtrlCCancelRelay {
@@ -2574,7 +4648,6 @@ fn set_console_ctrl_handler(_enabled: bool) -> Result<()> {
 struct PrivilegeStatusReport {
     current: HostProcessContext,
     virtualbox_control: &'static str,
-    host_debugger_process_control: &'static str,
     external_debugger_connection: &'static str,
 }
 
@@ -2583,8 +4656,7 @@ impl PrivilegeStatusReport {
         Self {
             current,
             virtualbox_control: "NON_ELEVATED_ONLY: ISO, VM, Guest Control, NAT NIC1, and serial UART commands",
-            host_debugger_process_control: "ELEVATED_ONLY: debug start and debug stop; these commands never initialize VBoxBackend or start a VM",
-            external_debugger_connection: "ELEVATED_MANUAL: use debug connection to print the command, then run the classic debugger yourself",
+            external_debugger_connection: "USER_MANAGED: use debug connection to print an elevated KD/WinDbg command; WinBranch never launches, inspects, or stops that process",
         }
     }
 }
@@ -2593,15 +4665,11 @@ impl PrivilegeStatusReport {
 enum PrivilegeRequirement {
     Any,
     NonElevatedVirtualBox,
-    ElevatedDebugger,
 }
 
 fn privilege_requirement(command: &Command) -> PrivilegeRequirement {
     match command {
         Command::Privilege { .. } => PrivilegeRequirement::Any,
-        Command::Debug {
-            command: DebugCommand::Start { .. } | DebugCommand::Stop { .. },
-        } => PrivilegeRequirement::ElevatedDebugger,
         command if command_uses_virtualbox(command) => PrivilegeRequirement::NonElevatedVirtualBox,
         _ => PrivilegeRequirement::Any,
     }
@@ -2616,7 +4684,19 @@ fn command_uses_virtualbox(command: &Command) -> bool {
             command:
                 BaseCommand::Create { .. } | BaseCommand::Resume { .. } | BaseCommand::Destroy { .. },
         }
-        | Command::Branch { .. }
+        | Command::Branch {
+            command:
+                BranchCommand::Create { .. }
+                | BranchCommand::Clone { .. }
+                | BranchCommand::Resume { .. }
+                | BranchCommand::Abandon { .. }
+                | BranchCommand::Stop { .. }
+                | BranchCommand::Start { .. }
+                | BranchCommand::Identity { .. }
+                | BranchCommand::Screenshot { .. }
+                | BranchCommand::Powershell { .. }
+                | BranchCommand::Destroy { .. },
+        }
         | Command::Snapshot {
             command:
                 SnapshotCommand::Create { .. }
@@ -2630,7 +4710,9 @@ fn command_uses_virtualbox(command: &Command) -> bool {
         | Command::Agent { .. }
         | Command::Status { .. }
         | Command::Driver { .. }
-        | Command::File { .. }
+        | Command::File {
+            command: FileCommand::Put { .. } | FileCommand::Get { .. },
+        }
         | Command::Collect { .. }
         | Command::Destroy { .. }
         | Command::Operation {
@@ -2638,11 +4720,14 @@ fn command_uses_virtualbox(command: &Command) -> bool {
         } => true,
         Command::Debug { command } => matches!(
             command,
-            DebugCommand::Enable { .. }
+            DebugCommand::Guest { .. }
+                | DebugCommand::Enable { .. }
                 | DebugCommand::Disable { .. }
                 | DebugCommand::Status { .. }
         ),
-        Command::Privilege { .. }
+        Command::Doctor
+        | Command::Project { .. }
+        | Command::Privilege { .. }
         | Command::Credential { .. }
         | Command::Iso {
             command: IsoCommand::List | IsoCommand::Inspect { .. },
@@ -2659,6 +4744,13 @@ fn command_uses_virtualbox(command: &Command) -> bool {
                 | OperationCommand::Recover { .. },
         }
         | Command::Kb { .. }
+        | Command::Artifact { .. }
+        | Command::File {
+            command: FileCommand::Root { .. },
+        }
+        | Command::Branch {
+            command: BranchCommand::History { .. },
+        }
         | Command::Snapshot {
             command:
                 SnapshotCommand::List { live: false, .. }
@@ -2691,14 +4783,6 @@ fn enforce_privilege_boundary(command: &Command, context: &HostProcessContext) -
                     "PRIVILEGE_MISMATCH: this VirtualBox/Guest Control command must run from a normal non-administrator PowerShell (expected medium integrity, current {} integrity for {}). Administrator terminals may create a separate VBoxSVC session and are intentionally rejected",
                     context.integrity_level,
                     context.username
-                );
-            }
-            Ok(())
-        }
-        PrivilegeRequirement::ElevatedDebugger => {
-            if !context.elevated {
-                bail!(
-                    "PRIVILEGE_REQUIRED: debug start/stop controls the host classic debugger and must run from an Administrator PowerShell. This elevated path never initializes VirtualBox or starts a VM"
                 );
             }
             Ok(())
@@ -2835,12 +4919,28 @@ fn absolute(path: &Path) -> Result<PathBuf> {
     }
 }
 
+fn ensure_secret_output_allowed(allow_redirect: bool) -> Result<()> {
+    if !std::io::stdout().is_terminal() && !allow_redirect {
+        bail!(
+            "SECRET_REDIRECT_BLOCKED: stdout is not an interactive terminal; rerun interactively or pass --allow-redirect only after protecting the destination"
+        );
+    }
+    Ok(())
+}
+
 fn print<T: Serialize>(value: &T) -> Result<()> {
-    let value = serde_json::to_value(value)?;
-    if !JSON_OUTPUT.load(Ordering::Relaxed)
-        && let Some(summary) = human_summary(&value)
-    {
-        println!("{summary}");
+    let value = value_with_target_selection(serde_json::to_value(value)?);
+    if !JSON_OUTPUT.load(Ordering::Relaxed) {
+        let summary = human_summary(&value).unwrap_or_else(|| generic_human_summary(&value));
+        let summary = human_with_target_selection(summary);
+        if VERBOSE_OUTPUT.load(Ordering::Relaxed) {
+            println!(
+                "{summary}\n\nStructured details:\n{}",
+                serde_json::to_string_pretty(&value)?
+            );
+        } else {
+            println!("{summary}");
+        }
     } else {
         println!("{}", serde_json::to_string_pretty(&value)?);
     }
@@ -2855,22 +4955,176 @@ enum SnapshotViewKind {
 }
 
 fn print_snapshot_view<T: Serialize>(value: &T, kind: SnapshotViewKind) -> Result<()> {
-    let value = serde_json::to_value(value)?;
+    let value = value_with_target_selection(serde_json::to_value(value)?);
     if JSON_OUTPUT.load(Ordering::Relaxed) {
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
-        println!("{}", snapshot_view_summary(&value, kind)?);
+        let summary = human_with_target_selection(snapshot_view_summary(&value, kind)?);
+        if VERBOSE_OUTPUT.load(Ordering::Relaxed) {
+            println!(
+                "{summary}\n\nStructured details:\n{}",
+                serde_json::to_string_pretty(&value)?
+            );
+        } else {
+            println!("{summary}");
+        }
     }
     Ok(())
 }
 
 fn print_snapshot_show(value: &Value) -> Result<()> {
+    let value = value_with_target_selection(value.clone());
     if JSON_OUTPUT.load(Ordering::Relaxed) {
-        println!("{}", serde_json::to_string_pretty(value)?);
+        println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
-        println!("{}", snapshot_show_summary(value)?);
+        let summary = human_with_target_selection(snapshot_show_summary(&value)?);
+        if VERBOSE_OUTPUT.load(Ordering::Relaxed) {
+            println!(
+                "{summary}\n\nStructured details:\n{}",
+                serde_json::to_string_pretty(&value)?
+            );
+        } else {
+            println!("{summary}");
+        }
     }
     Ok(())
+}
+
+fn value_with_target_selection(mut value: Value) -> Value {
+    let mut target = TARGET_SELECTION
+        .lock()
+        .expect("target selection lock")
+        .clone();
+    if let (Some(object), Some(target)) = (value.as_object_mut(), target.as_mut()) {
+        if target.branch_id.is_none() {
+            target.branch_id = object
+                .get("branch_id")
+                .or_else(|| object.get("target_branch_id"))
+                .or_else(|| object.get("source_branch_id"))
+                .or_else(|| {
+                    object
+                        .get("artifact")
+                        .and_then(|value| value.get("branch_id"))
+                })
+                .or_else(|| object.get("plan").and_then(|value| value.get("branch_id")))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if target.branch_id.is_some() {
+                target.branch_source = Some("resolved-resource");
+            }
+        }
+        object.insert(
+            "target_selection".to_owned(),
+            serde_json::to_value(&target).expect("target selection must serialize"),
+        );
+        object.insert(
+            "output_context".to_owned(),
+            json!({
+                "schema_version":1,
+                "read_semantics":*READ_SEMANTICS.lock().expect("read semantics lock"),
+                "locale":*OUTPUT_LOCALE.lock().expect("output locale lock"),
+                "human_mode":if VERBOSE_OUTPUT.load(Ordering::Relaxed){"verbose"}else{"concise"},
+            }),
+        );
+    }
+    if let Some(target) = target {
+        *TARGET_SELECTION.lock().expect("target selection lock") = Some(target);
+    }
+    value
+}
+
+fn human_with_target_selection(summary: String) -> String {
+    let semantics = *READ_SEMANTICS.lock().expect("read semantics lock");
+    let prefix = TARGET_SELECTION
+        .lock()
+        .expect("target selection lock")
+        .as_ref()
+        .map(|target| format!("Target selection: {}\n", target_selection_summary(target)))
+        .unwrap_or_default();
+    format!("{prefix}Read semantics: {semantics}\n{summary}")
+}
+
+fn target_selection_summary(target: &TargetSelection) -> String {
+    let project = target.project_id.as_deref().unwrap_or("-");
+    let branch = target.branch_id.as_deref().unwrap_or("-");
+    let branch_source = target.branch_source.unwrap_or("not-applicable");
+    format!(
+        "project={project} ({}) branch={branch} ({branch_source})",
+        target.project_source
+    )
+}
+
+fn generic_human_summary(value: &Value) -> String {
+    match value {
+        Value::Object(object) => {
+            let title = object
+                .get("kind")
+                .or_else(|| object.get("resource_kind"))
+                .or_else(|| object.get("operation"))
+                .and_then(Value::as_str)
+                .unwrap_or("WinBranch result");
+            let mut lines = vec![format!("Result: {title}")];
+            const PREFERRED: &[&str] = &[
+                "status",
+                "outcome",
+                "project",
+                "project_id",
+                "branch_id",
+                "base_id",
+                "resource_id",
+                "vm_uuid",
+                "operation_id",
+                "current_project",
+                "current_branch",
+                "branch_cursor",
+                "cleanup_complete",
+                "plan_hash",
+                "next_step",
+            ];
+            for key in PREFERRED {
+                if let Some(value) = object.get(*key)
+                    && !value.is_null()
+                    && !value.is_object()
+                    && !value.is_array()
+                {
+                    lines.push(format!(
+                        "{}: {}",
+                        key.replace('_', " "),
+                        compact_value(value)
+                    ));
+                }
+            }
+            for (key, value) in object {
+                if value.is_array() && !PREFERRED.contains(&key.as_str()) {
+                    lines.push(format!(
+                        "{}: {} item(s)",
+                        key.replace('_', " "),
+                        value.as_array().map_or(0, Vec::len)
+                    ));
+                }
+            }
+            if let Some(actions) = object.get("next_actions").and_then(Value::as_array) {
+                for action in actions.iter().filter_map(Value::as_str) {
+                    lines.push(format!("Next: {action}"));
+                }
+            }
+            lines.push("Use --verbose for structured details or --json for the complete automation payload.".to_owned());
+            lines.join("\n")
+        }
+        Value::Array(values) => format!(
+            "Result: {} item(s)\nUse --verbose or --json for complete details.",
+            values.len()
+        ),
+        scalar => format!("Result: {}", compact_value(scalar)),
+    }
+}
+
+fn compact_value(value: &Value) -> String {
+    match value {
+        Value::String(value) => value.clone(),
+        Value::Null => "-".to_owned(),
+        other => other.to_string(),
+    }
 }
 
 fn snapshot_view_summary(value: &Value, kind: SnapshotViewKind) -> Result<String> {
@@ -3581,6 +5835,22 @@ fn snapshot_operation_summary(object: &serde_json::Map<String, Value>) -> Option
             string_at(object.get("target_branch_id"), "?"),
             string_at(object.get("mode"), "?")
         ));
+        lines.push(format!(
+            "Target cursor: {} -> {}  changed={}",
+            string_at(object.get("cursor_before"), "-"),
+            string_at(object.get("cursor_after"), "-"),
+            object
+                .get("cursor_changed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        ));
+        lines.push(format!(
+            "Mandatory verification: {}",
+            string_at(
+                object.get("mandatory_verification"),
+                "winbranch snapshot verify --branch <TARGET> --start-and-return"
+            )
+        ));
     }
     if let Some(materialization) = object.get("materialization").and_then(Value::as_object) {
         lines.push(format!(
@@ -3703,8 +5973,293 @@ fn append_receipt_messages(lines: &mut Vec<String>, label: &str, value: Option<&
     }
 }
 
+fn artifact_human_summary(object: &serde_json::Map<String, Value>) -> Option<String> {
+    if object.contains_key("manifest_schema_version")
+        && object.contains_key("artifacts")
+        && object.contains_key("instances")
+    {
+        let artifacts = object.get("artifacts")?.as_array()?;
+        let instances = object.get("instances")?.as_array()?;
+        let mut lines = vec![
+            "Artifact catalog".to_owned(),
+            format!(
+                "Project / branch: {} / {}",
+                string_at(object.get("project"), "-"),
+                string_at(object.get("branch_id"), "-")
+            ),
+            format!(
+                "Instances: {}  artifacts: {}  legacy-unscoped: {}",
+                instances.len(),
+                artifacts.len(),
+                object
+                    .get("legacy_unscoped_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            ),
+        ];
+        for entry in artifacts {
+            let record = entry.get("record").and_then(Value::as_object)?;
+            lines.push(format!(
+                "  {}  instance={}  path={}  present={}  legacy={}",
+                string_at(record.get("artifact_id"), "?"),
+                short_id(string_at(record.get("branch_instance_id"), "legacy")),
+                string_at(record.get("relative_path"), "?"),
+                entry
+                    .get("file_present")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                record
+                    .get("legacy_unscoped")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            ));
+        }
+        lines.push(
+            "Use artifact verify/export with an artifact ID; --json includes complete provenance."
+                .to_owned(),
+        );
+        return Some(lines.join("\n"));
+    }
+
+    if object.contains_key("artifact")
+        && object.contains_key("verified")
+        && object.contains_key("hash_matches")
+    {
+        let artifact = object.get("artifact")?.as_object()?;
+        return Some(
+            [
+                "Artifact verification".to_owned(),
+                format!("Artifact: {}", string_at(artifact.get("artifact_id"), "?")),
+                format!("Path: {}", string_at(object.get("path"), "?")),
+                format!(
+                    "Present / size / hash: {} / {} / {}",
+                    bool_at(object.get("present")),
+                    bool_at(object.get("size_matches")),
+                    bool_at(object.get("hash_matches")),
+                ),
+                format!("Verified: {}", bool_at(object.get("verified"))),
+            ]
+            .join("\n"),
+        );
+    }
+
+    if object.contains_key("artifact")
+        && object.contains_key("export_root")
+        && object.contains_key("manifest_path")
+    {
+        let artifact = object.get("artifact")?.as_object()?;
+        return Some(
+            [
+                "Artifact export result".to_owned(),
+                format!("Artifact: {}", string_at(artifact.get("artifact_id"), "?")),
+                format!("Exported: {}", string_at(object.get("exported_path"), "?")),
+                format!("Manifest: {}", string_at(object.get("manifest_path"), "?")),
+                "Source artifact and immutable catalog row were preserved.".to_owned(),
+            ]
+            .join("\n"),
+        );
+    }
+
+    if object.contains_key("candidates")
+        && object.contains_key("indexed_artifacts_preserved")
+        && object.contains_key("plan_hash")
+    {
+        let candidates = object.get("candidates")?.as_array()?;
+        return Some(
+            [
+                "Artifact prune plan".to_owned(),
+                format!(
+                    "Project / branch: {} / {}",
+                    string_at(object.get("project"), "-"),
+                    string_at(object.get("branch_id"), "-")
+                ),
+                format!(
+                    "Stale unindexed partials: {}  indexed artifacts preserved: {}",
+                    candidates.len(),
+                    object
+                        .get("indexed_artifacts_preserved")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                ),
+                format!("Plan hash: {}", string_at(object.get("plan_hash"), "?")),
+                format!(
+                    "Next: winbranch artifact prune --branch {} --confirm-plan {} --project {}",
+                    string_at(object.get("branch_id"), "<BRANCH>"),
+                    string_at(object.get("plan_hash"), "<HASH>"),
+                    string_at(object.get("project"), "<PROJECT>")
+                ),
+            ]
+            .join("\n"),
+        );
+    }
+
+    if let Some(plan) = object.get("plan").and_then(Value::as_object)
+        && object.contains_key("removed_files")
+        && object.contains_key("reclaimed_bytes")
+    {
+        return Some(
+            [
+                "Artifact prune result".to_owned(),
+                format!(
+                    "Project / branch: {} / {}",
+                    string_at(plan.get("project"), "-"),
+                    string_at(plan.get("branch_id"), "-")
+                ),
+                format!(
+                    "Removed partials: {}  reclaimed bytes: {}",
+                    object
+                        .get("removed_files")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len),
+                    object
+                        .get("reclaimed_bytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                ),
+                "Indexed artifacts and immutable catalog rows preserved: yes".to_owned(),
+            ]
+            .join("\n"),
+        );
+    }
+
+    if object.contains_key("instances")
+        && object
+            .get("instances")
+            .and_then(Value::as_array)
+            .is_some_and(|instances| {
+                instances
+                    .first()
+                    .is_none_or(|instance| instance.get("audit").is_some())
+            })
+        && object.contains_key("branch_id")
+    {
+        let instances = object.get("instances")?.as_array()?;
+        let mut lines = vec![
+            "Branch instance history".to_owned(),
+            format!(
+                "Project / branch display ID: {} / {}",
+                string_at(object.get("project"), "-"),
+                string_at(object.get("branch_id"), "-")
+            ),
+        ];
+        for history in instances {
+            let instance = history.get("instance").and_then(Value::as_object)?;
+            let audit = history.get("audit").and_then(Value::as_object)?;
+            lines.push(format!(
+                "  {}  status={}  VM={}  snapshots={} materializations={} artifacts={} created={} destroyed={}",
+                string_at(instance.get("branch_instance_id"), "?"),
+                string_at(instance.get("status"), "?"),
+                string_at(instance.get("vm_uuid"), "-"),
+                audit.get("snapshot_record_count").and_then(Value::as_u64).unwrap_or(0),
+                audit.get("materialization_count").and_then(Value::as_u64).unwrap_or(0),
+                audit.get("artifact_count").and_then(Value::as_u64).unwrap_or(0),
+                string_at(instance.get("created_at"), "?"),
+                string_at(instance.get("destroyed_at"), "-"),
+            ));
+        }
+        lines.push(
+            "Use --json for snapshots, materializations, recipe hashes and artifact provenance."
+                .to_owned(),
+        );
+        return Some(lines.join("\n"));
+    }
+    None
+}
+
+fn bool_at(value: Option<&Value>) -> &'static str {
+    value
+        .and_then(Value::as_bool)
+        .map_or("unknown", |value| if value { "yes" } else { "NO" })
+}
+
 fn human_summary(value: &serde_json::Value) -> Option<String> {
     let object = value.as_object()?;
+    if object.contains_key("manual_host_command")
+        && object.contains_key("host_debugger_management")
+        && object.contains_key("named_pipe")
+    {
+        let mut lines = vec![
+            "External kernel-debugger connection (WinBranch does not launch it)".to_owned(),
+            format!("Project: {}", string_at(object.get("project"), "-")),
+            format!("Branch: {}", string_at(object.get("branch_id"), "-")),
+            format!(
+                "Named pipe: {}",
+                string_at(object.get("named_pipe"), "not configured")
+            ),
+            format!(
+                "Ready to connect: {} (stored configuration; verify the live connection in KD/WinDbg)",
+                bool_at(object.get("ready_to_connect"))
+            ),
+        ];
+        if let Some(command) = object.get("manual_host_command").and_then(Value::as_str) {
+            lines.push(format!("WinDbg: {command}"));
+        }
+        if let Some(command) = object.get("manual_kd_command").and_then(Value::as_str) {
+            lines.push(format!("KD: {command}"));
+        }
+        if let Some(actions) = object.get("next_actions").and_then(Value::as_array) {
+            for action in actions.iter().filter_map(Value::as_str) {
+                lines.push(format!("Next: {action}"));
+            }
+        }
+        if let Some(password) = object.get("guest_password").and_then(Value::as_str) {
+            lines.push(format!(
+                "Guest administrator password (sensitive): {password}"
+            ));
+        }
+        lines.push(format!(
+            "Responsibility: {}",
+            string_at(
+                object.get("host_debugger_management"),
+                "EXTERNAL_USER_MANAGED"
+            )
+        ));
+        lines.push(format!(
+            "Warning: {}",
+            string_at(object.get("warning"), "verify the connection in KD/WinDbg")
+        ));
+        return Some(lines.join("\n"));
+    }
+    if object.contains_key("credential_id")
+        && object.contains_key("secret_revealed")
+        && object.contains_key("scope")
+    {
+        return Some(
+            [
+                "Credential status".to_owned(),
+                format!(
+                    "Credential: {}",
+                    string_at(object.get("credential_id"), "?")
+                ),
+                format!("Present: {}", bool_at(object.get("present"))),
+                format!("Username: {}", string_at(object.get("username"), "-")),
+                format!("Scope: {}", string_at(object.get("scope"), "global")),
+                "Secret revealed: NO".to_owned(),
+            ]
+            .join("\n"),
+        );
+    }
+    if object.contains_key("credential_id")
+        && object.contains_key("password")
+        && object.contains_key("warning")
+    {
+        return Some(
+            [
+                "Credential reveal (sensitive output)".to_owned(),
+                format!(
+                    "Credential: {}",
+                    string_at(object.get("credential_id"), "?")
+                ),
+                format!("Username: {}", string_at(object.get("username"), "-")),
+                format!("Password: {}", string_at(object.get("password"), "?")),
+                format!(
+                    "Warning: {}",
+                    string_at(object.get("warning"), "protect this output")
+                ),
+            ]
+            .join("\n"),
+        );
+    }
     if let Some(windows) = object.get("windows").and_then(serde_json::Value::as_object)
         && object.contains_key("branch_id")
         && object.contains_key("identity")
@@ -3758,6 +6313,10 @@ fn human_summary(value: &serde_json::Value) -> Option<String> {
         }
         lines.push("Use --json for the complete raw identity and VM UUID.".to_owned());
         return Some(lines.join("\n"));
+    }
+
+    if let Some(summary) = artifact_human_summary(object) {
+        return Some(summary);
     }
 
     if let Some(summary) = snapshot_operation_summary(object) {
@@ -4660,8 +7219,28 @@ mod tests {
                 command: BranchCommand::Clone {
                     mode: BranchCloneModeArg::Full,
                     stop: true,
+                    no_use: false,
                     ..
                 }
+            }
+        ));
+        let clone_no_use = Cli::try_parse_from([
+            "winbranch",
+            "branch",
+            "clone",
+            "--source-branch",
+            "source",
+            "--source-snapshot",
+            "baseline",
+            "--name",
+            "target",
+            "--no-use",
+        ])
+        .unwrap();
+        assert!(matches!(
+            clone_no_use.command,
+            Command::Branch {
+                command: BranchCommand::Clone { no_use: true, .. }
             }
         ));
         assert!(
@@ -4984,6 +7563,40 @@ mod tests {
         assert!(verify.contains("assurance=GUEST_START_AND_RETURN"));
         assert!(verify.contains("Verification: mode=start-and-return  final-power=PoweredOff"));
 
+        let clone = snapshot_operation_summary(
+            serde_json::json!({
+                "schema_version":1,
+                "project":"lab",
+                "source_branch_id":"source",
+                "source_snapshot":{"name":"PreTest","snapshot_uuid":"snapshot-1"},
+                "target_branch_id":"target",
+                "mode":"LINKED",
+                "cursor_before":"source",
+                "cursor_after":"target",
+                "cursor_changed":true,
+                "mandatory_verification":"winbranch snapshot verify --branch target --start-and-return --project lab",
+                "materialization":{
+                    "materialization_id":"materialization-clone",
+                    "origin":"CLONE",
+                    "verification_state":"PENDING"
+                },
+                "receipt":{
+                    "outcome":"SUCCEEDED",
+                    "subject_status":"PENDING_VERIFICATION",
+                    "operation_id":"op-clone",
+                    "receipt_id":"receipt-clone",
+                    "warnings":[],
+                    "next_actions":["winbranch snapshot verify --branch target --start-and-return --project lab"]
+                }
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(clone.contains("Target cursor: source -> target  changed=true"));
+        assert!(clone.contains("Mandatory verification:"));
+        assert!(clone.contains("--start-and-return"));
+
         let backup = snapshot_operation_summary(
             serde_json::json!({
                 "schema_version":1,
@@ -5090,14 +7703,15 @@ mod tests {
         assert_eq!(
             operation_failure_next_actions(
                 "BRANCH_RESUME_REQUIRED",
+                "BRANCH_RESUME_REQUIRED: resume the existing branch",
                 "op-123",
                 "lab",
                 Some("kb5073455"),
             ),
             serde_json::json!([
+                "winbranch branch resume kb5073455 --project lab",
                 "winbranch operation show op-123",
                 "winbranch status --project lab --json",
-                "winbranch branch resume kb5073455 --project lab",
             ])
         );
     }
@@ -5254,7 +7868,7 @@ mod tests {
     }
 
     #[test]
-    fn privilege_boundaries_separate_vbox_and_debugger_process_control() {
+    fn privilege_boundaries_keep_vbox_control_separate_from_external_debugger_guidance() {
         let branch_start = Cli::try_parse_from(["winbranch", "branch", "start"]).unwrap();
         assert!(command_uses_virtualbox(&branch_start.command));
         assert_eq!(
@@ -5301,8 +7915,13 @@ mod tests {
         assert!(!command_uses_virtualbox(&debugger_start.command));
         assert_eq!(
             privilege_requirement(&debugger_start.command),
-            PrivilegeRequirement::ElevatedDebugger
+            PrivilegeRequirement::Any
         );
+        let rejection = reject_host_debugger_process_control("lab", Some("branch-1"))
+            .unwrap_err()
+            .to_string();
+        assert!(rejection.contains("HOST_DEBUGGER_EXTERNAL"));
+        assert!(rejection.contains("debug connection --branch branch-1 --project lab"));
 
         let connection = Cli::try_parse_from(["winbranch", "debug", "connection"]).unwrap();
         assert_eq!(
@@ -5343,7 +7962,7 @@ mod tests {
     }
 
     #[test]
-    fn privilege_enforcement_rejects_cross_integrity_vbox_control() {
+    fn privilege_enforcement_rejects_cross_integrity_vbox_control_only() {
         let normal = HostProcessContext {
             username: "DESKTOP\\operator".to_owned(),
             user_sid: "S-1-5-21-1000".to_owned(),
@@ -5362,8 +7981,14 @@ mod tests {
         assert!(enforce_privilege_boundary(&branch_start.command, &normal).is_ok());
         assert!(enforce_privilege_boundary(&branch_start.command, &elevated).is_err());
         let debugger_start = Cli::try_parse_from(["winbranch", "debug", "start"]).unwrap();
-        assert!(enforce_privilege_boundary(&debugger_start.command, &normal).is_err());
+        assert!(enforce_privilege_boundary(&debugger_start.command, &normal).is_ok());
         assert!(enforce_privilege_boundary(&debugger_start.command, &elevated).is_ok());
+        assert!(
+            reject_host_debugger_process_control("lab", Some("branch"))
+                .unwrap_err()
+                .to_string()
+                .contains("HOST_DEBUGGER_EXTERNAL")
+        );
         assert!(Cli::try_parse_from(["winbranch", "host-network", "cleanup"]).is_err());
     }
 
@@ -5661,5 +8286,787 @@ mod tests {
             )
             .unwrap();
         CTRL_C_COUNT.store(0, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn explicit_mode_disables_branch_cursor_fallback() {
+        let store = StateStore::open_memory().unwrap();
+        let missing = Cli::try_parse_from([
+            "winbranch",
+            "snapshot",
+            "current",
+            "--explicit",
+            "--project",
+            "lab",
+        ])
+        .unwrap();
+        let error = configure_target_selection(&missing, &store, Some("lab")).unwrap_err();
+        assert!(format!("{error:#}").contains("--explicit requires --branch BRANCH_ID"));
+
+        let explicit = Cli::try_parse_from([
+            "winbranch",
+            "snapshot",
+            "current",
+            "--branch",
+            "branch-a",
+            "--explicit",
+            "--project",
+            "lab",
+        ])
+        .unwrap();
+        configure_target_selection(&explicit, &store, Some("lab")).unwrap();
+        let target = TARGET_SELECTION.lock().unwrap().clone().unwrap();
+        assert_eq!(target.branch_id.as_deref(), Some("branch-a"));
+        assert_eq!(target.branch_source, Some("argument"));
+    }
+
+    #[test]
+    fn runtime_error_catalog_has_stable_codes_actions_and_exit_classes() {
+        assert_eq!(
+            machine_error_code(
+                "restore failed: MATERIALIZATION_PENDING: verify the current materialization"
+            )
+            .as_deref(),
+            Some("MATERIALIZATION_PENDING")
+        );
+        let target = TargetSelection {
+            project_id: Some("lab".to_owned()),
+            project_source: "argument",
+            branch_id: Some("branch-a".to_owned()),
+            branch_source: Some("argument"),
+        };
+        let actions = cli_error_next_actions(
+            "MATERIALIZATION_PENDING",
+            "MATERIALIZATION_PENDING",
+            Some("op-1"),
+            Some(&target),
+        );
+        assert!(
+            actions
+                .contains(&"winbranch snapshot verify --branch branch-a --project lab".to_owned())
+        );
+        let test_actions = cli_error_next_actions(
+            "CLEANUP_REQUIRED",
+            "CLEANUP_REQUIRED: run=run-1 disposable_branch=test-1 result=C:\\results\\run-1.json recovery=destroy-then-test-recover",
+            Some("op-test"),
+            Some(&target),
+        );
+        assert!(
+            test_actions
+                .contains(&"winbranch snapshot test-recover run-1 --project lab".to_owned())
+        );
+        let overwrite_actions = cli_error_next_actions(
+            "FILE_OVERWRITE_PLAN_REQUIRES_RUNNING",
+            "FILE_OVERWRITE_PLAN_REQUIRES_RUNNING",
+            None,
+            Some(&target),
+        );
+        assert!(
+            overwrite_actions
+                .contains(&"winbranch branch start --branch branch-a --project lab".to_owned())
+        );
+        let external_debugger_actions = cli_error_next_actions(
+            "HOST_DEBUGGER_EXTERNAL",
+            "HOST_DEBUGGER_EXTERNAL",
+            None,
+            Some(&target),
+        );
+        assert!(
+            external_debugger_actions
+                .contains(&"winbranch debug connection --branch branch-a --project lab".to_owned())
+        );
+        let details = cli_error_details(
+            "CLEANUP_REQUIRED: run=run-1 disposable_branch=test-1 disposable_status=DESTROYED result=C:\\results\\run-1.json recovery=none",
+        );
+        assert_eq!(details.get("run").map(String::as_str), Some("run-1"));
+        assert_eq!(details.get("recovery").map(String::as_str), Some("none"));
+        assert_eq!(error_catalog("BUSY").0, "busy");
+        assert_eq!(error_catalog("RESULT_EXPORT_REQUIRED").0, "user-action");
+        assert_eq!(error_catalog("SECRET_REDIRECT_BLOCKED").0, "user-action");
+        assert_eq!(error_catalog("HOST_DEBUGGER_EXTERNAL").0, "user-action");
+        let envelope = CliErrorEnvelope {
+            schema_version: 1,
+            kind: "winbranch_error",
+            code: "USAGE_ERROR".to_owned(),
+            category: "usage",
+            locale: "en",
+            message_key: "error.usage_error".to_owned(),
+            message: "bad argument".to_owned(),
+            technical_message: "bad argument".to_owned(),
+            retryable: false,
+            safe_state: "NO_SIDE_EFFECTS_STARTED",
+            operation_id: None,
+            target: None,
+            details: BTreeMap::new(),
+            next_actions: Vec::new(),
+        };
+        assert_eq!(cli_error_exit_code(&envelope), 2);
+    }
+
+    #[test]
+    fn artifact_history_and_sensitive_credential_commands_parse() {
+        let list =
+            Cli::try_parse_from(["winbranch", "artifact", "list", "--branch", "branch-a"]).unwrap();
+        assert!(matches!(
+            list.command,
+            Command::Artifact {
+                command: ArtifactCommand::List { .. }
+            }
+        ));
+        let prune = Cli::try_parse_from([
+            "winbranch",
+            "artifact",
+            "prune",
+            "--branch",
+            "branch-a",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            prune.command,
+            Command::Artifact {
+                command: ArtifactCommand::Prune { dry_run: true, .. }
+            }
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "winbranch",
+                "artifact",
+                "prune",
+                "--dry-run",
+                "--confirm-plan",
+                "hash",
+            ])
+            .is_err()
+        );
+        let history = Cli::try_parse_from(["winbranch", "branch", "history", "branch-a"]).unwrap();
+        assert!(matches!(
+            history.command,
+            Command::Branch {
+                command: BranchCommand::History { .. }
+            }
+        ));
+        let reveal = Cli::try_parse_from([
+            "winbranch",
+            "credential",
+            "reveal",
+            "guest",
+            "--allow-redirect",
+        ])
+        .unwrap();
+        assert!(matches!(
+            reveal.command,
+            Command::Credential {
+                command: CredentialCommand::Reveal {
+                    allow_redirect: true,
+                    ..
+                }
+            }
+        ));
+        assert!(ensure_secret_output_allowed(true).is_ok());
+    }
+
+    #[test]
+    fn non_snapshot_help_exposes_effects_recovery_and_sensitive_output_boundaries() {
+        use clap::CommandFactory;
+
+        let mut root = Cli::command();
+        let root_help = root.render_long_help().to_string();
+        assert!(root_help.contains("Explore, verify, export, and safely prune"));
+        assert!(root_help.contains("global guest-administrator credential"));
+        assert!(root_help.contains("immutable instance"));
+
+        let artifact_command = Cli::command().find_subcommand("artifact").unwrap().clone();
+        let artifact = artifact_command.clone().render_long_help().to_string();
+        assert!(artifact.contains("unindexed `.partial` files older than one hour"));
+        let prune = artifact_command
+            .find_subcommand("prune")
+            .unwrap()
+            .clone()
+            .render_long_help()
+            .to_string();
+        assert!(prune.contains("fingerprint-bound plan hash"));
+
+        let credential = Cli::command()
+            .find_subcommand("credential")
+            .unwrap()
+            .clone()
+            .render_long_help()
+            .to_string();
+        assert!(credential.contains("reveal"));
+        assert!(credential.contains("without revealing the password"));
+        assert!(!credential.contains("show"));
+    }
+
+    #[test]
+    fn artifact_and_history_human_renderers_keep_provenance_visible() {
+        let catalog = json!({
+            "schema_version":1,
+            "manifest_schema_version":1,
+            "project":"lab",
+            "branch_id":"branch-a",
+            "instances":[{"branch_instance_id":"instance-1"}],
+            "legacy_unscoped_count":1,
+            "artifacts":[{
+                "record":{
+                    "artifact_id":"artifact-1",
+                    "branch_instance_id":"instance-1",
+                    "relative_path":"system/inventory.json",
+                    "legacy_unscoped":false
+                },
+                "file_present":true
+            }]
+        });
+        let summary = artifact_human_summary(catalog.as_object().unwrap()).unwrap();
+        assert!(summary.contains("Artifact catalog"));
+        assert!(summary.contains("artifact-1"));
+        assert!(summary.contains("instance=instance-1"));
+
+        let history = json!({
+            "schema_version":1,
+            "project":"lab",
+            "branch_id":"branch-a",
+            "instances":[{
+                "instance":{
+                    "branch_instance_id":"instance-old",
+                    "status":"DESTROYED",
+                    "vm_uuid":"vm-old",
+                    "created_at":"2026-01-01T00:00:00Z",
+                    "destroyed_at":"2026-02-01T00:00:00Z"
+                },
+                "audit":{
+                    "snapshot_record_count":2,
+                    "materialization_count":3,
+                    "artifact_count":4
+                }
+            }]
+        });
+        let summary = artifact_human_summary(history.as_object().unwrap()).unwrap();
+        assert!(summary.contains("Branch instance history"));
+        assert!(summary.contains("DESTROYED"));
+        assert!(summary.contains("snapshots=2 materializations=3 artifacts=4"));
+    }
+
+    #[test]
+    fn long_term_ux_command_surface_and_global_output_modes_parse() {
+        for arguments in [
+            vec!["winbranch", "doctor"],
+            vec!["winbranch", "project", "list"],
+            vec!["winbranch", "project", "current"],
+            vec!["winbranch", "project", "use", "lab"],
+            vec!["winbranch", "debug", "prepare", "--branch", "branch"],
+            vec![
+                "winbranch",
+                "debug",
+                "guest",
+                "enable",
+                "--branch",
+                "branch",
+            ],
+            vec![
+                "winbranch",
+                "debug",
+                "guest",
+                "status",
+                "--branch",
+                "branch",
+            ],
+            vec!["winbranch", "debug", "connection", "--branch", "branch"],
+            vec![
+                "winbranch",
+                "branch",
+                "abandon",
+                "branch",
+                "--policy",
+                "archive",
+                "--reason",
+                "operator-request",
+                "--dry-run",
+            ],
+            vec!["winbranch", "base", "destroy", "base", "--dry-run"],
+            vec![
+                "winbranch",
+                "branch",
+                "stop",
+                "--branch",
+                "branch",
+                "--force",
+                "--dry-run",
+            ],
+            vec![
+                "winbranch",
+                "file",
+                "put",
+                "source.txt",
+                "destination.txt",
+                "--overwrite",
+                "--dry-run",
+            ],
+            vec![
+                "winbranch",
+                "project",
+                "list",
+                "--verbose",
+                "--events",
+                "jsonl",
+                "--locale",
+                "ko",
+            ],
+        ] {
+            Cli::try_parse_from(arguments).unwrap();
+        }
+        assert!(
+            Cli::try_parse_from(["winbranch", "project", "list", "--json", "--verbose"]).is_err()
+        );
+    }
+
+    #[test]
+    fn external_debugger_guidance_is_copyable_and_legacy_process_commands_are_rejected() {
+        let response = json!({
+            "project":"lab",
+            "branch_id":"branch-1",
+            "named_pipe":r"\\.\pipe\branch-1-kd",
+            "manual_host_command":r#"windbg.exe -k "com:pipe,port=\\.\pipe\branch-1-kd,baud=115200,resets=0,reconnect""#,
+            "manual_kd_command":r#"kd.exe -k "com:pipe,port=\\.\pipe\branch-1-kd,baud=115200,resets=0,reconnect""#,
+            "host_debugger_management":"EXTERNAL_USER_MANAGED",
+            "ready_to_connect":false,
+            "next_actions":["winbranch debug guest enable --branch branch-1 --project lab"],
+            "warning":"WinBranch never launches, inspects, or stops the host debugger."
+        });
+        let summary = human_summary(&response).expect("connection human summary");
+        assert!(summary.contains("WinBranch does not launch it"));
+        assert!(summary.contains("WinDbg: windbg.exe -k"));
+        assert!(summary.contains("KD: kd.exe -k"));
+        assert!(summary.contains("EXTERNAL_USER_MANAGED"));
+        assert!(summary.contains("Ready to connect: NO"));
+        assert!(summary.contains("debug guest enable --branch branch-1 --project lab"));
+
+        for arguments in [
+            ["winbranch", "debug", "start"].as_slice(),
+            ["winbranch", "debug", "stop"].as_slice(),
+            ["winbranch", "debug", "host", "start"].as_slice(),
+            ["winbranch", "debug", "host", "stop"].as_slice(),
+            ["winbranch", "debug", "host", "status"].as_slice(),
+        ] {
+            let parsed = Cli::try_parse_from(arguments).expect("legacy command remains parseable");
+            assert_eq!(
+                privilege_requirement(&parsed.command),
+                PrivilegeRequirement::Any
+            );
+            assert!(!command_uses_virtualbox(&parsed.command));
+        }
+        let error = reject_host_debugger_process_control("lab", Some("branch-1"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("HOST_DEBUGGER_EXTERNAL"));
+        assert!(error.contains("debug connection --branch branch-1 --project lab"));
+    }
+
+    #[test]
+    fn every_visible_leaf_help_is_renderable_and_descriptive() {
+        use clap::CommandFactory;
+
+        fn visit(
+            command: &clap::Command,
+            path: &str,
+            leaves: &mut Vec<String>,
+            missing_purpose: &mut Vec<String>,
+            missing_argument_help: &mut Vec<String>,
+        ) {
+            let visible = command
+                .get_subcommands()
+                .filter(|subcommand| !subcommand.is_hide_set())
+                .collect::<Vec<_>>();
+            if visible.is_empty() {
+                let mut rendered = command.clone();
+                let help = rendered.render_long_help().to_string();
+                assert!(help.contains("Usage:"), "leaf help omitted Usage: {path}");
+                if command.get_about().is_none() {
+                    missing_purpose.push(path.to_owned());
+                }
+                for argument in command
+                    .get_arguments()
+                    .filter(|argument| !argument.is_hide_set())
+                {
+                    if argument.get_help().is_none() {
+                        missing_argument_help.push(format!("{path}:{}", argument.get_id()));
+                    }
+                }
+                leaves.push(path.to_owned());
+                return;
+            }
+            for child in visible {
+                visit(
+                    child,
+                    &format!("{path} {}", child.get_name()),
+                    leaves,
+                    missing_purpose,
+                    missing_argument_help,
+                );
+            }
+        }
+
+        let root = Cli::command();
+        let mut leaves = Vec::new();
+        let mut missing_purpose = Vec::new();
+        let mut missing_argument_help = Vec::new();
+        visit(
+            &root,
+            "winbranch",
+            &mut leaves,
+            &mut missing_purpose,
+            &mut missing_argument_help,
+        );
+        assert!(
+            missing_purpose.is_empty(),
+            "leaf help omitted purpose: {}",
+            missing_purpose.join(", ")
+        );
+        assert!(
+            missing_argument_help.is_empty(),
+            "leaf arguments omitted help: {}",
+            missing_argument_help.join(", ")
+        );
+        assert!(
+            leaves.len() >= 70,
+            "unexpectedly small leaf surface: {}",
+            leaves.len()
+        );
+        for required in [
+            "winbranch doctor",
+            "winbranch project use",
+            "winbranch branch abandon",
+            "winbranch debug prepare",
+            "winbranch debug guest enable",
+            "winbranch debug connection",
+            "winbranch artifact prune",
+            "winbranch snapshot backup verify",
+        ] {
+            assert!(
+                leaves.iter().any(|leaf| leaf == required),
+                "missing help leaf {required}"
+            );
+        }
+    }
+
+    #[test]
+    fn public_markdown_winbranch_examples_match_the_parser() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let mut parsed = 0_usize;
+        for relative in [
+            "README.md",
+            "docs/UX_GUIDELINES.md",
+            "docs/UX_REFACTORING_PLAN.md",
+        ] {
+            let text = std::fs::read_to_string(workspace.join(relative)).unwrap();
+            for command in markdown_winbranch_commands(&text) {
+                let normalized = normalize_documented_command(&command);
+                let arguments = split_documented_command(&normalized);
+                Cli::try_parse_from(arguments)
+                    .unwrap_or_else(|error| panic!("{relative}: {command}\n{error}"));
+                parsed += 1;
+            }
+        }
+        assert!(
+            parsed >= 40,
+            "too few documented commands were validated: {parsed}"
+        );
+    }
+
+    #[test]
+    fn documented_user_journey_matrix_remains_in_the_release_gate() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let plan = std::fs::read_to_string(workspace.join("docs/UX_REFACTORING_PLAN.md")).unwrap();
+        for journey in [
+            "첫 실행",
+            "branch 선택",
+            "base/branch 생성",
+            "KB 조치",
+            "snapshot 조회",
+            "snapshot create",
+            "checkout",
+            "verify",
+            "branch clone",
+            "snapshot delete",
+            "snapshot protect",
+            "snapshot test",
+            "backup",
+            "external mutation",
+            "debug",
+            "artifact",
+            "자동화",
+        ] {
+            assert!(
+                plan.lines()
+                    .any(|line| line.starts_with(&format!("| {journey} |"))),
+                "UX release journey matrix omitted {journey}"
+            );
+        }
+        assert!(plan.contains("cargo test --workspace --all-targets"));
+        assert!(plan.contains("SNAPSHOT_TEST_GUIDE.md"));
+    }
+
+    #[test]
+    fn read_semantics_distinguish_state_probe_refresh_and_mutation() {
+        let cases = [
+            (vec!["winbranch", "project", "list"], "pure-state-read"),
+            (
+                vec!["winbranch", "debug", "connection", "--branch", "branch"],
+                "pure-state-read",
+            ),
+            (
+                vec!["winbranch", "artifact", "verify", "artifact-1"],
+                "live-probe-no-persist",
+            ),
+            (
+                vec!["winbranch", "snapshot", "reconcile", "--branch", "branch"],
+                "refresh-and-persist",
+            ),
+            (vec!["winbranch", "operation", "cancel", "op-1"], "mutation"),
+            (vec!["winbranch", "operation", "resume", "op-1"], "mutation"),
+            (
+                vec![
+                    "winbranch",
+                    "file",
+                    "put",
+                    "source.bin",
+                    "destination.bin",
+                    "--overwrite",
+                    "--dry-run",
+                    "--branch",
+                    "branch",
+                ],
+                "live-probe-no-persist",
+            ),
+        ];
+        for (arguments, expected) in cases {
+            let cli = Cli::try_parse_from(arguments).unwrap();
+            assert_eq!(command_read_semantics(&cli.command), expected);
+        }
+    }
+
+    #[test]
+    fn host_overwrite_evidence_binds_file_and_directory_content() {
+        let temporary = tempfile::tempdir().unwrap();
+        let file = temporary.path().join("sample.bin");
+        std::fs::write(&file, b"before").unwrap();
+        let before = filesystem_path_evidence(&file).unwrap();
+        assert_eq!(before["sha256"].as_str().unwrap().len(), 64);
+        std::fs::write(&file, b"after").unwrap();
+        let after = filesystem_path_evidence(&file).unwrap();
+        assert_ne!(before["sha256"], after["sha256"]);
+
+        let directory = temporary.path().join("tree");
+        std::fs::create_dir_all(directory.join("nested")).unwrap();
+        std::fs::write(directory.join("nested").join("one.txt"), b"one").unwrap();
+        let tree = filesystem_path_evidence(&directory).unwrap();
+        assert_eq!(tree["kind"], "directory");
+        assert!(
+            tree["files"]
+                .as_array()
+                .is_some_and(|files| files.iter().any(|entry| entry["relative_path"]
+                    == "nested/one.txt"
+                    && entry["sha256"]
+                        .as_str()
+                        .is_some_and(|hash| hash.len() == 64)))
+        );
+        assert_eq!(
+            guest_destination_evidence_paths("reports", &tree).unwrap(),
+            vec!["reports/nested/one.txt"]
+        );
+    }
+
+    #[test]
+    fn operation_stage_names_are_stable_and_actionable() {
+        assert_eq!(
+            operation_stage_value("accepted", "RUNNING")["name"],
+            "Accepted"
+        );
+        assert_eq!(
+            operation_stage_value("snapshot_checkout_requested", "RUNNING")["name"],
+            "Applying owned resource change"
+        );
+        assert_eq!(
+            operation_stage_value("receipt_committed", "SUCCEEDED")["name"],
+            "Terminal"
+        );
+        for checkpoint in ["accepted", "plan_verified", "guest_identity_verified"] {
+            assert!(
+                !operation_stage_value(checkpoint, "RUNNING")["expected_next"]
+                    .as_str()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn jsonl_progress_redacts_secret_values_but_preserves_safe_hashes_and_ids() {
+        let redacted = redact_progress_value(json!({
+            "password":"canary-password",
+            "nested":{"guest_secret":"canary-secret","credential_id":"guest-admin"},
+            "token":"canary-token",
+            "token_sha256":"abc123",
+        }));
+        let serialized = serde_json::to_string(&redacted).unwrap();
+        assert!(!serialized.contains("canary-password"));
+        assert!(!serialized.contains("canary-secret"));
+        assert!(!serialized.contains("canary-token"));
+        assert_eq!(redacted["password"], "[REDACTED]");
+        assert_eq!(redacted["nested"]["credential_id"], "guest-admin");
+        assert_eq!(redacted["token_sha256"], "abc123");
+    }
+
+    #[test]
+    fn public_help_manifest_matches_the_reviewed_golden() {
+        use clap::CommandFactory;
+
+        fn visit(command: &clap::Command, path: &str, manifest: &mut Vec<Value>) {
+            if command.is_hide_set() {
+                return;
+            }
+            manifest.push(json!({
+                "path":path,
+                "about":command.get_about().map(ToString::to_string),
+                "arguments":command
+                    .get_arguments()
+                    .filter(|argument| !argument.is_hide_set())
+                    .map(|argument| json!({
+                        "id":argument.get_id().to_string(),
+                        "help":argument.get_help().map(ToString::to_string),
+                        "default_values":argument
+                            .get_default_values()
+                            .iter()
+                            .map(|value| value.to_string_lossy().to_string())
+                            .collect::<Vec<_>>(),
+                    }))
+                    .collect::<Vec<_>>(),
+            }));
+            for child in command
+                .get_subcommands()
+                .filter(|child| !child.is_hide_set())
+            {
+                visit(child, &format!("{path} {}", child.get_name()), manifest);
+            }
+        }
+
+        let mut manifest = Vec::new();
+        visit(&Cli::command(), "winbranch", &mut manifest);
+        assert_eq!(
+            content_hash(&manifest).unwrap(),
+            "1934a2ed109412ceaab6474c88524607196e8d9bf5be856316f175fd5f8e874c",
+            "review public command/argument/help drift and update this golden only with the docs"
+        );
+    }
+
+    fn markdown_winbranch_commands(text: &str) -> Vec<String> {
+        let mut fenced = false;
+        let mut eligible = false;
+        let mut pending = String::new();
+        let mut commands = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(language) = trimmed.strip_prefix("```") {
+                if fenced {
+                    fenced = false;
+                    eligible = false;
+                    pending.clear();
+                } else {
+                    fenced = true;
+                    eligible =
+                        matches!(language.trim(), "powershell" | "text" | "shell" | "console");
+                }
+                continue;
+            }
+            if !fenced || !eligible || trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if pending.is_empty() {
+                let documented_command = trimmed.starts_with("winbranch ")
+                    && trimmed
+                        .split_whitespace()
+                        .nth(1)
+                        .is_some_and(|name| name == name.to_ascii_lowercase());
+                if !documented_command {
+                    continue;
+                }
+            }
+            let continued = trimmed.ends_with('`');
+            let segment = trimmed.trim_end_matches('`').trim();
+            if !pending.is_empty() {
+                pending.push(' ');
+            }
+            pending.push_str(segment);
+            if !continued {
+                if !pending.contains('|') && !pending.contains("...") {
+                    commands.push(std::mem::take(&mut pending));
+                } else {
+                    pending.clear();
+                }
+            }
+        }
+        commands
+    }
+
+    fn normalize_documented_command(command: &str) -> String {
+        let mut normalized = command.to_owned();
+        while let Some(start) = normalized.find('<') {
+            let Some(relative_end) = normalized[start..].find('>') else {
+                break;
+            };
+            let end = start + relative_end;
+            let label = normalized[start + 1..end].to_ascii_lowercase();
+            let replacement = if label.contains("guid") {
+                "7dfdd366-8a81-486b-9775-b2a119f40cd9"
+            } else if label.contains("hash") {
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            } else if label.contains("project") {
+                "lab"
+            } else if label.contains("branch") || label == "source" || label == "target" {
+                "branch"
+            } else if label.contains("operation") {
+                "op-1"
+            } else if label.contains("run") {
+                "run-1"
+            } else if label.contains("backup") {
+                "backup-1"
+            } else if label.contains("artifact") {
+                "artifact-1"
+            } else {
+                "example"
+            };
+            normalized.replace_range(start..=end, replacement);
+        }
+        normalized
+    }
+
+    fn split_documented_command(command: &str) -> Vec<String> {
+        let mut values = Vec::new();
+        let mut current = String::new();
+        let mut quote = None;
+        for character in command.chars() {
+            match (quote, character) {
+                (Some(active), value) if value == active => quote = None,
+                (None, '\'' | '"') => quote = Some(character),
+                (None, value) if value.is_whitespace() => {
+                    if !current.is_empty() {
+                        values.push(std::mem::take(&mut current));
+                    }
+                }
+                _ => current.push(character),
+            }
+        }
+        if !current.is_empty() {
+            values.push(current);
+        }
+        values
     }
 }

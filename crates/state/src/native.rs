@@ -285,6 +285,16 @@ ALTER TABLE tasks ADD COLUMN owner_user_sid TEXT;
 PRAGMA user_version = 13;
 "#;
 
+pub(crate) const MIGRATION_16: &str = r#"
+CREATE TABLE IF NOT EXISTS workspace_settings (
+    setting_key TEXT PRIMARY KEY,
+    setting_value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+PRAGMA user_version = 16;
+"#;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum OperationStatus {
@@ -475,9 +485,13 @@ pub struct NativeBranchRecord {
     pub differencing_medium_uuid: Option<String>,
     pub mac_address: Option<String>,
     pub guest_debug_enabled: bool,
-    pub host_debugger_state: String,
+    /// Inert compatibility value written by releases that managed a host debugger process.
+    #[serde(skip_serializing)]
+    pub legacy_host_debugger_state: String,
     pub debug_pipe: Option<String>,
-    pub windbg_pid: Option<u32>,
+    /// Inert compatibility PID; current code never trusts, probes, or mutates it.
+    #[serde(skip_serializing)]
+    pub legacy_windbg_pid: Option<u32>,
     pub agent_identity: Option<Value>,
     pub kb_state: Option<Value>,
     pub last_verified_step: Option<String>,
@@ -593,6 +607,11 @@ impl StateStore {
 
     pub(crate) fn migrate_native_v13(&self) -> Result<(), StateError> {
         self.connection.execute_batch(MIGRATION_13)?;
+        Ok(())
+    }
+
+    pub(crate) fn migrate_native_v16(&self) -> Result<(), StateError> {
+        self.connection.execute_batch(MIGRATION_16)?;
         Ok(())
     }
 
@@ -1243,20 +1262,6 @@ impl StateStore {
         Ok(())
     }
 
-    pub fn set_native_branch_host_debugger(
-        &self,
-        project: &str,
-        branch_id: &str,
-        state: &str,
-        pid: Option<u32>,
-    ) -> Result<(), StateError> {
-        self.connection.execute(
-            "UPDATE branch_resources_v2 SET host_debugger_state=?3,windbg_pid=?4,updated_at=?5 WHERE project_id=?1 AND branch_id=?2",
-            params![project,branch_id,state,pid,Utc::now().to_rfc3339()],
-        )?;
-        Ok(())
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn set_branch_agent_transport(
         &self,
@@ -1371,6 +1376,41 @@ impl StateStore {
             )
             .optional()
             .map_err(StateError::from)
+    }
+
+    pub fn set_current_project(&self, project: &str) -> Result<(), StateError> {
+        let exists = self
+            .project_ids()?
+            .iter()
+            .any(|candidate| candidate == project);
+        if !exists {
+            return Err(StateError::Invariant(format!(
+                "project {project:?} does not exist"
+            )));
+        }
+        self.connection.execute(
+            "INSERT INTO workspace_settings(setting_key,setting_value,updated_at) VALUES('current_project',?1,?2) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at=excluded.updated_at",
+            params![project,Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn current_project(&self) -> Result<Option<String>, StateError> {
+        self.connection
+            .query_row(
+                "SELECT setting_value FROM workspace_settings WHERE setting_key='current_project'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StateError::from)
+    }
+
+    pub fn clear_cursor_if(&self, project: &str, branch: &str) -> Result<bool, StateError> {
+        Ok(self.connection.execute(
+            "DELETE FROM project_cursors WHERE project_id=?1 AND branch_id=?2",
+            params![project, branch],
+        )? > 0)
     }
 
     pub fn begin_operation(
@@ -2025,9 +2065,9 @@ fn map_native_branch(row: &rusqlite::Row<'_>) -> Result<NativeBranchRecord, rusq
         differencing_medium_uuid: row.get(11)?,
         mac_address: row.get(12)?,
         guest_debug_enabled: row.get::<_, i64>(13)? != 0,
-        host_debugger_state: row.get(14)?,
+        legacy_host_debugger_state: row.get(14)?,
         debug_pipe: row.get(15)?,
-        windbg_pid: row.get::<_, Option<i64>>(16)?.map(|value| value as u32),
+        legacy_windbg_pid: row.get::<_, Option<i64>>(16)?.map(|value| value as u32),
         agent_identity: identity
             .map(|value| serde_json::from_str(&value).map_err(super::json_sql_error))
             .transpose()?,
@@ -2112,7 +2152,7 @@ mod tests {
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
         let context = store
             .claim_host_execution_context(
                 "virtualbox-control",
@@ -2249,6 +2289,25 @@ mod tests {
                 .unwrap();
             assert_eq!(count, 0, "removed transport table must not remain");
         }
+    }
+
+    #[test]
+    fn workspace_project_cursor_is_explicit_persistent_and_validated() {
+        let store = StateStore::open_memory().unwrap();
+        assert_eq!(store.current_project().unwrap(), None);
+        assert!(store.set_current_project("missing").is_err());
+        store
+            .save_project("alpha", "recipe-a", &serde_json::json!({}))
+            .unwrap();
+        store
+            .save_project("beta", "recipe-b", &serde_json::json!({}))
+            .unwrap();
+        store.set_current_project("beta").unwrap();
+        assert_eq!(store.current_project().unwrap().as_deref(), Some("beta"));
+        store.set_cursor("beta", "branch-b").unwrap();
+        assert!(!store.clear_cursor_if("beta", "other").unwrap());
+        assert!(store.clear_cursor_if("beta", "branch-b").unwrap());
+        assert_eq!(store.cursor("beta").unwrap(), None);
     }
 
     #[test]
