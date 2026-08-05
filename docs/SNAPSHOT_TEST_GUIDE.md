@@ -173,6 +173,8 @@ PreTest
 | DB commit 후, verify 전 | resource 재생성 없이 verify부터 재개 |
 | delete/clone 완료 후, receipt 전 | before/after 증거로 terminal receipt 생성 |
 
+자동 fault 회귀는 test build 또는 `cargo build -p winbranch-cli --features fault-injection`으로 만든 opt-in debug build에서만 `WINBRANCH_TEST_ABORT_AFTER_OPERATION_EVENT=<checkpoint>`를 사용한다. 지정 event와 heartbeat/lock transaction이 commit된 직후 process를 비정상 종료해 재개 증거를 검사하며, 일반 debug/release 제품 build에서는 이 변수를 무시한다. 실제 VirtualBox mutation fault는 canonical 원본이 아닌 승인된 disposable fixture와 state DB 소유 SID에서만 실행한다.
+
 공통 판정:
 
 - event sequence는 append-only이며 단조 증가한다.
@@ -247,6 +249,15 @@ canonical base와 branch는 일반 테스트에서 회수하지 않는다. delet
 - project-owned VM/media만 제거한다.
 - branch instance, snapshot/materialization, artifact provenance와 receipt는 보존한다.
 - canonical base와 branch가 영향받지 않았음을 다시 확인한다.
+
+### 사용자 지정 경로 backup/restore drill
+
+- `--destination`으로 사용자가 선택한 저장 경로를 논리 failure domain으로 기록한다.
+- source/destination volume ID와 `physical_volume_separation`을 함께 확인한다. 값이 `false`이면 장치 장애 격리를 PASS 근거로 사용하지 않는다.
+- full clone 후 frozen config와 VDI의 크기/SHA-256을 독립 재계산한다.
+- restore drill은 backup 아래 disposable full clone만 부팅하고 UART/NAT 부재, identity, 정상 종료를 확인한다.
+- drill VM과 반환 snapshot이 모두 사라지고 backup topology와 canonical source fingerprint가 원복됐는지 확인한다.
+- hash와 drill 증거가 모두 있는 backup만 `BACKUP_REQUIRED:<backup-id>` 보호에 연결한다.
 
 자원 회수는 다음 경우에만 허용한다.
 

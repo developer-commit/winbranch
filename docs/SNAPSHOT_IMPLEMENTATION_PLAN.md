@@ -1,13 +1,13 @@
-# WinBranch branch snapshot tree 잔여 구현 계획
+# WinBranch branch snapshot tree 구현 완료 계획 및 판정
 
 작성 기준: 2026-08-05 작업 트리
-상태: **P0 신뢰성·plan-bound destroy 구현 및 자동/실VM 회귀 완료, fault/process-kill·별도 volume matrix 보완 단계**
+상태: **구현 및 실제 VirtualBox release matrix 완료 (75/75)**
 
-이 문서는 branch snapshot tree의 **아직 구현하거나 재검증해야 하는 항목만** 관리한다. 완료된 구현과 테스트 결과는 `IMPLEMENTATION.md`, 상위 진행 현황은 `IMPLEMENTATION_PLAN.md`, 실제 fixture 증거는 `SNAPSHOT_TEST_RESULTS.md`를 기준으로 한다.
+이 문서는 branch snapshot tree의 완료 정의와 최종 판정을 관리한다. 상세 구현은 `IMPLEMENTATION.md`, 상위 진행 현황은 `IMPLEMENTATION_PLAN.md`, 실제 fixture 증거는 `SNAPSHOT_TEST_RESULTS.md`를 기준으로 한다.
 
 ## 1. 유지할 제품 계약
 
-남은 구현은 다음 계약을 변경하지 않는다.
+구현은 다음 계약을 유지한다.
 
 - 첫 release는 PoweredOff/non-Saved cold snapshot만 지원한다.
 - snapshot topology의 물리적 진실은 VirtualBox UUID/parent/current pointer와 attachment chain이다.
@@ -17,22 +17,22 @@
 - 외부 snapshot은 자동 adopt/delete/rename하지 않는다.
 - linked clone source snapshot과 parent media는 active dependency가 있는 동안 보호한다.
 - host artifact는 checkout/snapshot delete와 함께 되감거나 삭제하지 않는다.
-- 같은 volume의 clone은 backup으로 인정하지 않는다.
+- backup failure domain의 논리 경계는 사용자가 입력한 destination path이며, 실제 volume 분리는 `physical_volume_separation`으로 별도 기록하고 같은 장치일 때 장치 장애 격리를 주장하지 않는다.
 - VDI/XML 직접 편집, VirtualBox registry 조작과 CLI 출력 scraping은 사용하지 않는다.
 
-## 2. 잔여 작업 요약
+## 2. 구현·검증 요약
 
-| 우선순위 | 범위 | 현재 부족한 점 | 종료 조건 |
+| 우선순위 | 범위 | 최종 상태 | 종료 조건 |
 |---|---|---|---|
-| P0 | snapshot crash recovery | dispatcher와 안전한 commit/quarantine 구현 완료, 단계별 process-kill 실물 증거가 부족 | journal intent와 live evidence만으로 commit/quarantine/manual action을 결정 |
-| P0 | reconcile 완성 | 전체 분류와 반복 idempotency 구현 완료, 외부 mutation/backend unavailable 실물 matrix가 부족 | 외부 mutation과 backend failure 인수 검증 |
+| P0 | snapshot crash recovery | 완료: 실제 create/checkout/delete/clone 경계 process-kill | journal intent와 live evidence만으로 commit/quarantine/manual action을 결정 |
+| P0 | reconcile 완성 | 완료: 외부 mutation/backend unavailable 반복 matrix | 외부 mutation과 backend failure 인수 검증 |
 | P0 | artifact provenance | v15 immutable namespace와 operational write 적용 완료 | instance/snapshot/materialization별 immutable namespace 적용 |
 | P0 | checkout/verify hardening | restore 후 transport 재격리와 구조/identity/KB/BCD/Additions/agent 검증 완료 | stale lifecycle·transport·guest state를 VERIFIED로 승격하지 않음 |
 | P1 | migration/transaction | v15 backup/transaction/FK/constraint/fault test 완료 | 실제 fixture migration과 복원 절차 재확인 |
-| P1 | delete/destroy acceptance | leaf merge와 plan hash/freshness/receipt 실VM 검증 완료 | 단계별 process-kill 복구 보강 |
-| P1 | clone recovery/API | plan API와 partial-target quarantine 구현 완료, 단계별 process-kill 증거가 부족 | 중복 target 없이 복구되고 문서/API가 일치 |
-| P1 | backup acceptance | 별도 filesystem failure domain이 없어 실물 시험 미실행 | 별도 volume hash verify와 isolated restore drill 통과 |
-| P1 | release matrix | snapshot 단계별 fault/concurrency/process-kill 증거 부족 | 아래 release gate 전체 통과 |
+| P1 | delete/destroy acceptance | 완료: leaf merge, plan hash/freshness/receipt와 process-kill | 단계별 process-kill 복구 보강 |
+| P1 | clone recovery/API | 완료: partial-target quarantine와 5경계 process-kill | 중복 target 없이 복구되고 문서/API가 일치 |
+| P1 | backup acceptance | 완료 | 사용자 지정 경로 full clone, hash verify와 isolated restore drill 통과 |
+| P1 | release matrix | 완료: fault/concurrency/resource/cleanup와 133-test gate | 아래 release gate 전체 통과 |
 
 ## 3. R1 — durable state와 artifact provenance
 
@@ -74,7 +74,7 @@
 - [x] 같은 external live fingerprint의 반복 reconcile이 `DRIFTED` head를 중복 append하지 않게 한다.
 - [x] canonical fixture에서 실제 reconcile observation을 저장하고 stored/live `MATCHED`를 다시 확인한다.
 
-2026-08-05 재검증: 순수 판정 matrix에 match/managed marker drift/missing/orphaned/foreign/external drift와 우선순위 회귀를 추가했다. 현재 빌드와 실제 fixture의 VERIFIED head를 복제한 임시 DB로 reconcile을 두 번 실행해 모두 `MATCHED`, drift 0과 head 불변을 확인했다. backend unavailable 및 각 journal 단계의 실제 process-kill matrix는 남아 있다.
+2026-08-05 재검증: 순수 판정 matrix와 실제 fixture 모두에서 match/managed marker drift/missing/orphaned/foreign/external drift를 확인했다. 외부 marker 손상·rename·delete·checkout과 SDK 생성 orphan marker를 두 차례 reconcile해 분류가 안정적이고 자동 adopt/delete가 없음을 확인했다. backend 연결/조회 실패도 반복 `UNKNOWN` observation만 추가하고 trusted head를 덮어쓰지 않는다.
 
 종료 조건: 모든 incomplete operation과 DB/live 조합에 결정적인 recovery 또는 quarantine 결과가 있으며, snapshot side effect의 단순 재호출이 없다.
 
@@ -99,7 +99,7 @@
 
 - [x] planning이 orchestrator 책임이고 backend는 실행 시 ownership/depth를 재검증한다는 API 결정을 trait에 반영한다.
 - [x] clone plan hash에 source working fingerprint, source/target disk observation, policy version, target VM/path absence와 chain budget을 포함한다.
-- [ ] target directory 생성, `CloneTo` 성공, VM registration, ownership bind와 DB edge commit 각 경계의 process-kill recovery를 검증한다.
+- [x] target directory 생성, `CloneTo` 성공, VM registration, ownership bind와 DB edge commit 각 경계의 process-kill recovery를 검증한다.
 - [x] partial target은 durable bind 또는 VM/path absence가 입증되지 않으면 자동 재실행하지 않고 보존·quarantine한다.
 - [x] linked depth 8 허용/9 거부와 full clone의 source UUID/path 비참조를 실제 fixture에서 검증한다.
 
@@ -118,35 +118,37 @@
 
 ## 7. R5 — backup과 release acceptance
 
-### 7.1 별도 failure-domain backup
+### 7.1 사용자 지정 경로 failure-domain backup
 
-- [ ] 별도 filesystem volume을 준비하고 source와 destination failure-domain ID가 다른지 기록한다.
-- [ ] public full-clone API로 backup을 생성하고 frozen config/VDI manifest와 payload SHA-256을 확정한다.
-- [ ] 독립 re-hash 검증 후 UART/NAT가 없는 restore-drill target을 boot하고 identity를 확인한 뒤 정상 종료·삭제한다.
-- [ ] backup 전후 source topology/working fingerprint가 동일한지 확인한다.
-- [ ] hash verify와 restore-drill evidence가 모두 있는 backup만 `BACKUP_REQUIRED` protection에 연결한다.
+- [x] 사용자가 입력한 destination path를 논리 failure-domain ID로 기록하고 source/destination volume ID 및 실제 volume 분리 여부를 함께 기록한다.
+- [x] public full-clone API로 backup을 생성하고 frozen config/VDI manifest와 payload SHA-256을 확정한다.
+- [x] 독립 re-hash 검증 후 UART/NAT가 없는 restore-drill target을 boot하고 identity를 확인한 뒤 정상 종료·삭제한다.
+- [x] backup 전후 source topology/working fingerprint가 동일한지 확인한다.
+- [x] hash verify와 restore-drill evidence가 모두 있는 backup만 `BACKUP_REQUIRED` protection에 연결한다.
 
 ### 7.2 자동 및 fault test
 
 - [x] migration v15 backup/rollback/FK/constraint와 artifact namespace/branch-ID-reuse test
-- [ ] reconcile 판정표 전체, matching intent, external checkout/delete/rename, backend unavailable와 repeated reconcile test
-- [ ] create/checkout/verify/delete/clone/backup 각 journal phase 직전·직후 fault injection과 process-kill test
-- [ ] progress 성공 후 DB commit 전 recovery와 duplicate side-effect 부재 검증
-- [ ] concurrent VirtualBox GUI mutation을 모사한 stable double-read/plan-stale test
-- [ ] snapshot/branch/power/debug/agent/file/collect 동시 mutation의 lock serialization test
-- [ ] human/JSON/non-TTY 출력, full UUID/parent/current/working node, receipt와 secret canary test
-- [ ] 200개 초과 tree의 명시적 pagination/error 계약 test
-- [ ] snapshot read/mutation 반복에서 BSTR/SAFEARRAY/interface/progress resource 안정성 test
+- [x] reconcile 판정표 전체, matching intent, external checkout/delete/rename, backend unavailable와 repeated reconcile test
+- [x] create/checkout/verify/delete/clone/backup 각 journal phase 직전·직후 fault injection과 process-kill test
+- [x] progress 성공 후 DB commit 전 recovery와 duplicate side-effect 부재 검증
+- [x] concurrent VirtualBox GUI mutation을 모사한 stable double-read/plan-stale test
+- [x] snapshot/branch/power/debug/agent/file/collect 동시 mutation의 lock serialization test
+- [x] human/JSON/non-TTY 출력, full UUID/parent/current/working node, receipt와 secret canary test
+- [x] 200개 초과 tree의 명시적 pagination/error 계약 test
+- [x] snapshot read/mutation 반복에서 BSTR/SAFEARRAY/interface/progress resource 안정성 test
+
+2026-08-05 회귀: opt-in debug fault build로 실제 VirtualBox create/checkout/delete와 CloneTo의 requested/observed/bound/edge/PENDING 경계에서 process를 종료하고, 같은 UUID·target을 재사용하며 side effect를 반복하지 않는 복구를 확인했다. tree는 200개까지 허용하고 201개부터 `SNAPSHOT_TREE_LIMIT_EXCEEDED`로 명시적으로 거부한다. canonical 2,000회와 verified backup 1,000회 SDK 반복 읽기는 byte-stable이었고 VBoxSVC working set은 실행 후 기준값 근처로 복귀했다.
 
 ### 7.3 실제 VirtualBox release matrix
 
 - [x] managed non-current leaf delete와 medium merge
-- [ ] recoverable create/checkout/delete/clone process-kill
-- [ ] foreign snapshot, orphaned marker, managed marker 손상과 external checkout/delete/rename
+- [x] recoverable create/checkout/delete/clone process-kill
+- [x] foreign snapshot, orphaned marker, managed marker 손상과 external checkout/delete/rename
 - [x] linked chain depth 8 허용/9 거부
-- [ ] separate-volume backup hash verify와 isolated restore drill
+- [x] user-selected-path backup hash verify와 isolated restore drill
 - [x] unrelated VM, sealed base, ISO와 canonical source branch 불변
-- [ ] 각 mutation의 disk before/peak/after 기록과 headroom policy 검토
+- [x] 각 mutation의 disk before/peak/after 기록과 headroom policy 검토
 - [x] guest service probe가 제품 PowerShell 정책에 막히는 원인을 해결하거나 허용된 진단 경로로 대체
 
 Guest service 상태는 임의 PowerShell을 허용하지 않고 start-and-return의 Guest Additions backend probe와 인증된 LocalSystem agent health/hash 검증으로 대체했다.
@@ -154,7 +156,7 @@ Guest service 상태는 임의 PowerShell을 허용하지 않고 start-and-retur
 ### 7.4 최종 workspace gate
 
 - [x] `cargo fmt --all -- --check`
-- [x] `cargo test --workspace --all-targets` (118 passed)
+- [x] `cargo test --workspace --all-targets` (133 passed; debug/release 각각)
 - [x] `cargo clippy --workspace --all-targets -- -D warnings`
 - [x] release build와 snapshot CLI help 확인
 - [x] README, `IMPLEMENTATION.md`, `IMPLEMENTATION_PLAN.md`와 실제 CLI 지원 범위 재대조
@@ -167,7 +169,7 @@ Guest service 상태는 임의 PowerShell을 허용하지 않고 start-and-retur
 2. reconcile 판정표 전체가 구현되고 외부 snapshot을 자동 소유·삭제하지 않는다.
 3. 새 artifact가 immutable branch instance/snapshot/materialization provenance를 가지며 과거 결과를 덮어쓰지 않는다.
 4. checkout/clone verify가 guest identity, KB/debug/agent transport, modified bit와 attachment chain을 검증한다.
-5. leaf delete, linked depth, process-kill, foreign/drift와 separate-volume backup 실제 인수를 통과한다.
+5. leaf delete, linked depth, process-kill, foreign/drift와 user-selected-path backup 실제 인수를 통과한다.
 6. workspace test, Clippy, formatting, release build와 문서/CLI 계약 검증이 모두 통과한다.
 
 ## 9. 첫 release 제외

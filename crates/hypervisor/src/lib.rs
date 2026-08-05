@@ -338,6 +338,7 @@ pub struct SnapshotRestoreResult {
 pub struct DeleteBranchSnapshotSpec {
     pub machine_id: String,
     pub snapshot_id: String,
+    pub expected_current_leaf_description: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

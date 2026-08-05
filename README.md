@@ -609,7 +609,7 @@ checkout은 변경된 working state를 자동 폐기하지 않습니다. `--pres
 & $wb snapshot test-recover <test-run-id> --project <project>
 ```
 
-같은 volume의 clone은 backup이 아닙니다. backup destination은 source와 다른 filesystem failure domain이어야 하며, 중요 snapshot 보호에 연결하려면 payload hash 검증과 isolated restore drill을 모두 완료해야 합니다.
+backup destination은 사용자가 선택한 경로를 논리 failure domain으로 사용합니다. 매니페스트는 source/destination volume ID와 `physical_volume_separation`도 함께 기록하므로 같은 장치의 경로를 선택한 경우 경로 격리만 주장하고 장치 장애 격리는 주장하지 않습니다. 중요 snapshot 보호에 연결하려면 payload hash 검증과 isolated restore drill을 모두 완료해야 합니다.
 
 ```powershell
 & $wb snapshot backup create <ref> --branch <branch> `

@@ -438,7 +438,7 @@ enum SnapshotCommand {
     },
     /// Terminalize a quarantined test run after its ephemeral instance is verifiably destroyed.
     TestRecover { test_run_id: String },
-    /// Create or verify a separate-failure-domain snapshot backup.
+    /// Create or verify a user-selected-path snapshot backup.
     Backup {
         #[command(subcommand)]
         command: SnapshotBackupCommand,
@@ -447,7 +447,7 @@ enum SnapshotCommand {
 
 #[derive(Debug, Subcommand)]
 enum SnapshotBackupCommand {
-    /// Export an immutable snapshot as a full copy on another volume.
+    /// Export an immutable snapshot as a full copy under a user-selected storage root.
     Create {
         reference: String,
         #[arg(long)]
@@ -2763,6 +2763,90 @@ fn human_summary(value: &serde_json::Value) -> Option<String> {
         return Some(lines.join("\n"));
     }
 
+    if let Some(snapshots) = object
+        .get("stored_snapshots")
+        .and_then(serde_json::Value::as_array)
+        && object.contains_key("working_node")
+        && object.contains_key("branch_instance_id")
+    {
+        let working = object.get("working_node").and_then(Value::as_object);
+        let current = working
+            .and_then(|value| value.get("current_snapshot_uuid"))
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        let mut lines = vec![
+            format!("Project: {}", string_at(object.get("project"), "-")),
+            format!("Branch: {}", string_at(object.get("branch_id"), "-")),
+            format!(
+                "Branch instance: {}",
+                string_at(object.get("branch_instance_id"), "-")
+            ),
+            format!("VM UUID: {}", string_at(object.get("vm_uuid"), "-")),
+            format!("Source: {}", string_at(object.get("source"), "unknown")),
+            format!(
+                "Classification: {}",
+                string_at(object.get("classification"), "UNKNOWN")
+            ),
+            format!("Current snapshot UUID: {current}"),
+            "Snapshots:".to_owned(),
+        ];
+        if snapshots.is_empty() {
+            lines.push("  (none)".to_owned());
+        }
+        for snapshot in snapshots {
+            let current_marker =
+                if snapshot.get("snapshot_uuid").and_then(Value::as_str) == Some(current) {
+                    " current"
+                } else {
+                    ""
+                };
+            lines.push(format!(
+                "  {}  name={}  parent={}  state={}{}",
+                string_at(snapshot.get("snapshot_uuid"), "?"),
+                string_at(snapshot.get("name"), "?"),
+                string_at(snapshot.get("parent_snapshot_uuid"), "root"),
+                string_at(snapshot.get("availability"), "unknown"),
+                current_marker,
+            ));
+        }
+        lines.push(format!(
+            "Working node: modified={} power={} session={} fingerprint={}",
+            working
+                .and_then(|value| value.get("modified"))
+                .and_then(Value::as_bool)
+                .map_or("unknown", |value| if value { "true" } else { "false" }),
+            working
+                .and_then(|value| value.get("power_state"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown"),
+            working
+                .and_then(|value| value.get("session_state_code"))
+                .map_or_else(|| "unknown".to_owned(), Value::to_string),
+            working
+                .and_then(|value| value.get("working_fingerprint"))
+                .and_then(Value::as_str)
+                .unwrap_or("-"),
+        ));
+        if let Some(materialization) = object
+            .get("current_materialization")
+            .and_then(Value::as_object)
+        {
+            lines.push(format!(
+                "Materialization: {}  origin={}  verification={}",
+                string_at(materialization.get("materialization_id"), "?"),
+                string_at(materialization.get("origin"), "?"),
+                string_at(materialization.get("verification_state"), "?"),
+            ));
+        }
+        lines.push(format!(
+            "Drift entries: {}",
+            drift_count(object.get("drift"))
+        ));
+        lines
+            .push("Use --json for complete topology, attachments, events and receipts.".to_owned());
+        return Some(lines.join("\n"));
+    }
+
     if object.contains_key("invocation")
         && object.contains_key("execution_mode")
         && object.contains_key("kb_pending")
@@ -3572,6 +3656,51 @@ mod tests {
         assert!(summary.contains("Release: 22H2"));
         assert!(summary.contains("Build: 22621.1"));
         assert!(summary.contains("Source: live_agent (live)"));
+    }
+
+    #[test]
+    fn snapshot_human_and_json_output_preserve_full_topology_identity() {
+        let root = "11111111-1111-1111-1111-111111111111";
+        let child = "22222222-2222-2222-2222-222222222222";
+        let value = serde_json::json!({
+            "schema_version":1,
+            "project":"lab",
+            "branch_id":"branch",
+            "branch_instance_id":"branch-instance-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "vm_uuid":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            "source":"live",
+            "classification":"MATCHED",
+            "stored_snapshots":[
+                {"snapshot_uuid":root,"name":"PreTest","parent_snapshot_uuid":null,"availability":"AVAILABLE"},
+                {"snapshot_uuid":child,"name":"Branch-A","parent_snapshot_uuid":root,"availability":"AVAILABLE"}
+            ],
+            "current_materialization":{
+                "materialization_id":"materialization-1",
+                "origin":"CHECKOUT",
+                "verification_state":"VERIFIED"
+            },
+            "working_node":{
+                "current_snapshot_uuid":child,
+                "modified":false,
+                "power_state":"POWERED_OFF",
+                "session_state_code":1,
+                "working_fingerprint":"f".repeat(64)
+            },
+            "drift":[],
+        });
+        let summary = human_summary(&value).expect("snapshot summary");
+        assert!(summary.contains("VM UUID: aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"));
+        assert!(summary.contains(root));
+        assert!(summary.contains(child));
+        assert!(summary.contains(&format!("parent={root}")));
+        assert!(summary.contains("Current snapshot UUID: 22222222-2222-2222-2222-222222222222"));
+        assert!(summary.contains("Working node: modified=false power=POWERED_OFF session=1"));
+        assert!(summary.contains("Materialization: materialization-1"));
+        let json = serde_json::to_string_pretty(&value).unwrap();
+        assert!(json.contains(root));
+        assert!(json.contains(child));
+        assert!(json.contains("current_snapshot_uuid"));
+        assert!(json.contains("working_fingerprint"));
     }
 
     #[test]

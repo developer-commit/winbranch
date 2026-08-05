@@ -8,14 +8,15 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::Path,
+    thread,
     time::Duration,
 };
 use winbranch_domain::{NativeBranchState, content_hash, sha256_file};
 use winbranch_hypervisor::{
     BranchCloneMode, BranchCloneResult, BranchSnapshotNode, CloneBranchSnapshotSpec,
-    DeleteBranchSnapshotSpec, GuestAdditionsInfo, HypervisorBackend, RestoreBranchSnapshotSpec,
-    SnapshotDeleteResult, SnapshotRestoreResult, SnapshotTreeReport, StorageAttachment,
-    TakeBranchSnapshotSpec,
+    DeleteBranchSnapshotSpec, GuestAdditionsInfo, HypervisorBackend, OwnedMachineDeleteSpec,
+    ProgressReport, RestoreBranchSnapshotSpec, SnapshotDeleteResult, SnapshotRestoreResult,
+    SnapshotTreeReport, StorageAttachment, TakeBranchSnapshotSpec,
 };
 use winbranch_state::{
     BranchCloneEdgeRecord, BranchInstanceRecord, BranchInstanceStatus, ManagedSnapshotRecord,
@@ -30,6 +31,7 @@ const SNAPSHOT_CONTRACT: &str = "winbranch-branch-snapshot-v1";
 const SNAPSHOT_POLICY_VERSION: &str = "snapshot-v1-chain8-disk15";
 const EXPECTED_GROWTH_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MINIMUM_FREE_AFTER_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+const MAX_SNAPSHOT_TREE_NODES: usize = 200;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SnapshotFingerprints {
@@ -276,6 +278,7 @@ impl NativeOrchestrator {
         let stored_snapshots = self
             .store()
             .managed_snapshots(&context.instance.branch_instance_id)?;
+        ensure_snapshot_tree_limit(stored_snapshots.len(), "stored")?;
         let materialization = self
             .store()
             .current_materialization(&context.instance.branch_instance_id)?;
@@ -320,6 +323,7 @@ impl NativeOrchestrator {
 
         let backend = self.connect_backend()?;
         let live_tree = backend.branch_snapshot_tree(&context.vm_uuid)?;
+        ensure_snapshot_tree_limit(live_tree.nodes.len(), "live")?;
         let fingerprints = snapshot_fingerprints(&live_tree)?;
         let (classification, drift) = compare_stored_live(
             &context.instance,
@@ -582,6 +586,14 @@ impl NativeOrchestrator {
                 Some(&initial_fingerprints.working),
                 Some("branch-clone-anchor-intent"),
             )?;
+            self.store().append_operation_event(
+                &operation_id,
+                "SIDE_EFFECT_REQUESTED",
+                "branch_clone_anchor_requested",
+                &json!({"name":name,"source_vm_uuid":source.vm_uuid}),
+                Some(&initial_fingerprints.working),
+                Some("branch-clone-anchor-requested"),
+            )?;
             let anchor = backend.take_branch_snapshot(&TakeBranchSnapshotSpec {
                 machine_id: source.vm_uuid.clone(),
                 name: name.to_owned(),
@@ -593,6 +605,19 @@ impl NativeOrchestrator {
                 .iter()
                 .find(|node| node.snapshot_id == anchor.snapshot_id)
                 .ok_or_else(|| anyhow!("clone anchor disappeared before DB commit"))?;
+            let anchor_fingerprints = snapshot_fingerprints(&anchor.after)?;
+            self.store().append_operation_event(
+                &operation_id,
+                "SIDE_EFFECT_OBSERVED",
+                "branch_clone_anchor_observed",
+                &json!({
+                    "snapshot_uuid":anchor.snapshot_id,
+                    "node":created,
+                    "after_fingerprints":anchor_fingerprints,
+                }),
+                Some(&anchor_fingerprints.working),
+                Some("branch-clone-anchor-observed"),
+            )?;
             let record = self.store().insert_managed_snapshot(NewManagedSnapshot {
                 snapshot_uuid: &anchor.snapshot_id,
                 branch_instance_id: &source.instance.branch_instance_id,
@@ -608,7 +633,6 @@ impl NativeOrchestrator {
             })?;
             self.store()
                 .protect_snapshot(&record.snapshot_uuid, "ROLE", Some("CLONE_ANCHOR"))?;
-            let anchor_fingerprints = snapshot_fingerprints(&anchor.after)?;
             self.store().append_materialization(NewMaterialization {
                 branch_instance_id: &source.instance.branch_instance_id,
                 snapshot_uuid: Some(&record.snapshot_uuid),
@@ -751,7 +775,7 @@ impl NativeOrchestrator {
                 source.branch.recipe_hash
             ),
             target_name: target_branch.to_owned(),
-            target_settings_file: target_settings_file.to_string_lossy().into_owned(),
+            target_settings_file: virtualbox_path(&target_settings_file),
             target_group: "/WinBranch/Branches".to_owned(),
             target_ownership_key: "WinBranch/Ownership".to_owned(),
             target_ownership_value: target_ownership,
@@ -767,6 +791,30 @@ impl NativeOrchestrator {
             .ok_or_else(|| anyhow!("UNSUPPORTED_STORAGE_LAYOUT: clone target disk is missing"))?;
         let target_root = &target_disk_chain.last().expect("verified target chain").id;
         let target_leaf = &target_disk_chain[0].id;
+        let target_fingerprints = snapshot_fingerprints(&clone.target_after)?;
+        self.store().append_operation_event(
+            &operation_id,
+            "SIDE_EFFECT_OBSERVED",
+            "branch_clone_vbox_observed",
+            &json!({
+                "source_branch_instance_id":source.instance.branch_instance_id,
+                "source_snapshot_uuid":source_snapshot.snapshot_uuid,
+                "source_working_fingerprint":source_fingerprints.working,
+                "target_branch":target_branch,
+                "target_vm_uuid":clone.machine.id,
+                "target_root_medium_uuid":target_root,
+                "target_leaf_medium_uuid":target_leaf,
+                "target_mac_address":clone.target_mac_address,
+                "mode":mode,
+                "source_attachments":clone.source_attachments,
+                "target_attachments":clone.target_attachments,
+                "target_after":clone.target_after,
+                "target_fingerprints":target_fingerprints,
+                "plan_hash":plan_hash,
+            }),
+            Some(&target_fingerprints.working),
+            Some("branch-clone-vbox-observed"),
+        )?;
         self.store().set_native_branch_resources(
             project,
             target_branch,
@@ -776,6 +824,18 @@ impl NativeOrchestrator {
             target_root,
             target_leaf,
             &clone.target_mac_address,
+        )?;
+        self.store().append_operation_event(
+            &operation_id,
+            "DB_COMMITTED",
+            "branch_clone_resources_bound",
+            &json!({
+                "target_branch":target_branch,
+                "target_vm_uuid":clone.machine.id,
+                "source_snapshot_uuid":source_snapshot.snapshot_uuid,
+            }),
+            Some(&target_fingerprints.working),
+            Some("branch-clone-resources-bound"),
         )?;
         if let Some(identity) = source.branch.agent_identity.as_ref() {
             self.store()
@@ -804,7 +864,14 @@ impl NativeOrchestrator {
             SNAPSHOT_POLICY_VERSION,
             &operation_id,
         )?;
-        let target_fingerprints = snapshot_fingerprints(&clone.target_after)?;
+        self.store().append_operation_event(
+            &operation_id,
+            "DB_COMMITTED",
+            "branch_clone_edge_committed",
+            &json!({"clone_edge":clone_edge}),
+            Some(&target_fingerprints.working),
+            Some("branch-clone-edge-committed"),
+        )?;
         let captured_lifecycle = source_snapshot
             .state_bundle
             .get("state")
@@ -995,6 +1062,20 @@ impl NativeOrchestrator {
                 .iter()
                 .find(|node| node.snapshot_id == preserve.snapshot_id)
                 .ok_or_else(|| anyhow!("preserve snapshot disappeared"))?;
+            let preserve_fingerprints = snapshot_fingerprints(&preserve.after)?;
+            self.store().append_operation_event(
+                &operation_id,
+                "SIDE_EFFECT_OBSERVED",
+                "snapshot_checkout_preserve_observed",
+                &json!({
+                    "snapshot_uuid":preserve.snapshot_id,
+                    "name":name,
+                    "node":live,
+                    "after_fingerprints":preserve_fingerprints,
+                }),
+                Some(&preserve_fingerprints.working),
+                Some("snapshot-checkout-preserve-observed"),
+            )?;
             let stored = self.store().insert_managed_snapshot(NewManagedSnapshot {
                 snapshot_uuid: &preserve.snapshot_id,
                 branch_instance_id: &context.instance.branch_instance_id,
@@ -1008,17 +1089,28 @@ impl NativeOrchestrator {
                 attachment_chains: &serde_json::to_value(&live.attachments)?,
                 created_operation_id: &operation_id,
             })?;
-            let preserve_fingerprint = snapshot_fingerprints(&preserve.after)?.working;
-            self.store().append_materialization(NewMaterialization {
-                branch_instance_id: &context.instance.branch_instance_id,
-                snapshot_uuid: Some(&stored.snapshot_uuid),
-                source_snapshot_uuid: None,
-                origin: MaterializationOrigin::Capture,
-                verification_state: VerificationState::Verified,
-                captured_lifecycle: Some(&context.branch.state.to_string()),
-                restored_by_operation_id: Some(&operation_id),
-                working_fingerprint: &preserve_fingerprint,
-            })?;
+            let preserve_materialization =
+                self.store().append_materialization(NewMaterialization {
+                    branch_instance_id: &context.instance.branch_instance_id,
+                    snapshot_uuid: Some(&stored.snapshot_uuid),
+                    source_snapshot_uuid: None,
+                    origin: MaterializationOrigin::Capture,
+                    verification_state: VerificationState::Verified,
+                    captured_lifecycle: Some(&context.branch.state.to_string()),
+                    restored_by_operation_id: Some(&operation_id),
+                    working_fingerprint: &preserve_fingerprints.working,
+                })?;
+            self.store().append_operation_event(
+                &operation_id,
+                "DB_COMMITTED",
+                "snapshot_checkout_preserve_committed",
+                &json!({
+                    "snapshot":stored,
+                    "materialization":preserve_materialization,
+                }),
+                Some(&preserve_fingerprints.working),
+                Some("snapshot-checkout-preserve-committed"),
+            )?;
             before = preserve.after;
             preserved_snapshot = Some(stored);
         }
@@ -1351,7 +1443,12 @@ impl NativeOrchestrator {
             agent_health = Some(health);
             guest_runtime = Some(runtime);
         }
-        let final_live = match stable_live_tree(backend.as_ref(), &context.vm_uuid) {
+        let final_live_result = if start_and_return {
+            stable_unlocked_live_tree(backend.as_ref(), &context.vm_uuid, Duration::from_secs(30))
+        } else {
+            stable_live_tree(backend.as_ref(), &context.vm_uuid)
+        };
+        let final_live = match final_live_result {
             Ok(live) => live,
             Err(error) => {
                 self.record_materialization_retry(
@@ -1526,39 +1623,26 @@ impl NativeOrchestrator {
         let previous = self
             .store()
             .last_snapshot_observation(&context.instance.branch_instance_id)?;
-        let backend = self.connect_backend()?;
+        let backend = match self.connect_backend() {
+            Ok(backend) => backend,
+            Err(error) => {
+                return self.unknown_snapshot_reconcile(
+                    project,
+                    context,
+                    current_materialization,
+                    &error,
+                );
+            }
+        };
         let live = match backend.branch_snapshot_tree(&context.vm_uuid) {
             Ok(live) => live,
             Err(error) => {
-                let observation =
-                    self.store()
-                        .append_snapshot_observation(NewSnapshotObservation {
-                            branch_instance_id: &context.instance.branch_instance_id,
-                            topology_fingerprint: None,
-                            metadata_fingerprint: None,
-                            working_fingerprint: None,
-                            current_snapshot_uuid: None,
-                            current_state_modified: None,
-                            power_state: None,
-                            session_state: None,
-                            attachment_chains: None,
-                            live_tree: None,
-                            backend_version: Some("virtualbox"),
-                            classification: ReconcileClassification::Unknown,
-                            error: Some(&json!({"message":format!("{error:#}")})),
-                        })?;
-                return Ok(SnapshotReconcileReport {
-                    schema_version: 1,
-                    project: project.to_owned(),
-                    branch_id: context.branch_id,
-                    branch_instance_id: context.instance.branch_instance_id,
-                    vm_uuid: context.vm_uuid,
-                    observation,
-                    classification: ReconcileClassification::Unknown,
-                    drift: Vec::new(),
-                    materialization: current_materialization,
-                    recovery: None,
-                });
+                return self.unknown_snapshot_reconcile(
+                    project,
+                    context,
+                    current_materialization,
+                    &error,
+                );
             }
         };
         let fingerprints = snapshot_fingerprints(&live)?;
@@ -1705,6 +1789,44 @@ impl NativeOrchestrator {
         })
     }
 
+    fn unknown_snapshot_reconcile(
+        &self,
+        project: &str,
+        context: SnapshotContext,
+        current_materialization: Option<MaterializationRecord>,
+        error: &anyhow::Error,
+    ) -> Result<SnapshotReconcileReport> {
+        let observation = self
+            .store()
+            .append_snapshot_observation(NewSnapshotObservation {
+                branch_instance_id: &context.instance.branch_instance_id,
+                topology_fingerprint: None,
+                metadata_fingerprint: None,
+                working_fingerprint: None,
+                current_snapshot_uuid: None,
+                current_state_modified: None,
+                power_state: None,
+                session_state: None,
+                attachment_chains: None,
+                live_tree: None,
+                backend_version: Some("virtualbox"),
+                classification: ReconcileClassification::Unknown,
+                error: Some(&json!({"message":format!("{error:#}")})),
+            })?;
+        Ok(SnapshotReconcileReport {
+            schema_version: 1,
+            project: project.to_owned(),
+            branch_id: context.branch_id,
+            branch_instance_id: context.instance.branch_instance_id,
+            vm_uuid: context.vm_uuid,
+            observation,
+            classification: ReconcileClassification::Unknown,
+            drift: Vec::new(),
+            materialization: current_materialization,
+            recovery: None,
+        })
+    }
+
     pub fn snapshot_delete_plan(
         &self,
         project: &str,
@@ -1814,6 +1936,7 @@ impl NativeOrchestrator {
         let delete = backend.delete_branch_snapshot(&DeleteBranchSnapshotSpec {
             machine_id: plan.vm_uuid.clone(),
             snapshot_id: plan.target.snapshot_uuid.clone(),
+            expected_current_leaf_description: None,
         })?;
         let after_fingerprints = snapshot_fingerprints(&delete.after)?;
         self.store().append_operation_event(
@@ -1980,13 +2103,12 @@ impl NativeOrchestrator {
             .find(|node| node.snapshot_id == snapshot.snapshot_uuid)
             .ok_or_else(|| anyhow!("SNAPSHOT_MISSING: backup source is absent from VirtualBox"))?;
         let source_disk = observe_and_require_disk_headroom(&source_node.attachments)?;
-        let source_failure_domain = failure_domain(Path::new(&source_disk.volume_path))?;
-        let destination_failure_domain = failure_domain(&destination)?;
-        if source_failure_domain.eq_ignore_ascii_case(&destination_failure_domain) {
-            bail!(
-                "BACKUP_FAILURE_DOMAIN_REQUIRED: source and destination are both on {source_failure_domain}"
-            );
-        }
+        let source_volume_failure_domain =
+            volume_failure_domain(Path::new(&source_disk.volume_path))?;
+        let destination_volume_failure_domain = volume_failure_domain(&destination)?;
+        let physical_volume_separation =
+            !source_volume_failure_domain.eq_ignore_ascii_case(&destination_volume_failure_domain);
+        let destination_failure_domain = user_path_failure_domain(&destination)?;
         let disk = observe_path_and_require_disk_headroom(&destination)?;
         let suffix = operation_id
             .strip_prefix("op-")
@@ -2008,9 +2130,13 @@ impl NativeOrchestrator {
             "source_branch_instance_id":context.instance.branch_instance_id,
             "source_snapshot_uuid":snapshot.snapshot_uuid,
             "source_fingerprint":before_fingerprints.working,
-            "source_failure_domain":source_failure_domain,
+            "failure_domain_contract":"user-selected-path-v1",
+            "source_volume_failure_domain":source_volume_failure_domain,
+            "destination_user_root":destination,
             "destination_root":destination_root,
             "destination_failure_domain":destination_failure_domain,
+            "destination_volume_failure_domain":destination_volume_failure_domain,
+            "physical_volume_separation":physical_volume_separation,
             "disk":disk,
             "mode":"full",
             "policy_version":SNAPSHOT_POLICY_VERSION,
@@ -2041,26 +2167,49 @@ impl NativeOrchestrator {
                 context.branch_id, context.branch.recipe_hash
             ),
             target_name,
-            target_settings_file: settings_file.to_string_lossy().into_owned(),
+            target_settings_file: virtualbox_path(&settings_file),
             target_group: "/WinBranch/Backups".to_owned(),
             target_ownership_key: "WinBranch/Ownership".to_owned(),
             target_ownership_value: format!("winbranch-backup/{project}/{operation_id}"),
             mode: BranchCloneMode::Full,
             max_chain_depth: 8,
         })?;
+        let cloned_fingerprints = snapshot_fingerprints(&clone.target_after)?;
+        self.store().append_operation_event(
+            &operation_id,
+            "SIDE_EFFECT_OBSERVED",
+            "snapshot_backup_full_clone_observed",
+            &json!({
+                "backup_machine_id":clone.machine.id,
+                "backup_machine_name":clone.machine.name,
+                "target_settings_file":settings_file,
+                "target_attachments":clone.target_attachments,
+                "target_fingerprints":cloned_fingerprints,
+                "plan_hash":plan_hash,
+            }),
+            Some(&cloned_fingerprints.working),
+            Some("snapshot-backup-clone-observed"),
+        )?;
         let after = stable_live_tree(backend.as_ref(), &context.vm_uuid)?;
         let after_fingerprints = snapshot_fingerprints(&after)?;
         if before_fingerprints.working != after_fingerprints.working {
             bail!("BACKUP_SOURCE_CHANGED: source working fingerprint changed during export");
         }
+        let backup_live = stable_unlocked_live_tree(
+            backend.as_ref(),
+            &clone.machine.id,
+            Duration::from_secs(30),
+        )?;
+        if snapshot_fingerprints(&backup_live)?.working != cloned_fingerprints.working {
+            bail!("BACKUP_TARGET_CHANGED: backup clone changed before manifest freeze");
+        }
         let payload_directory = destination_root.join("manifest");
         fs::create_dir_all(&payload_directory)?;
         let config_copy = payload_directory.join("backup-config.vbox");
-        fs::copy(&settings_file, &config_copy).with_context(|| {
-            format!("failed to freeze backup config {}", settings_file.display())
-        })?;
+        copy_file_with_retry(&settings_file, &config_copy, Duration::from_secs(30))?;
         fs::OpenOptions::new()
             .read(true)
+            .write(true)
             .open(&config_copy)?
             .sync_all()?;
         let mut payload_files = vec![backup_file_evidence(&destination_root, &config_copy)?];
@@ -2094,8 +2243,13 @@ impl NativeOrchestrator {
             "source_vm_uuid":context.vm_uuid,
             "source_snapshot_uuid":snapshot.snapshot_uuid,
             "source_fingerprint":before_fingerprints.working,
+            "failure_domain_contract":"user-selected-path-v1",
+            "source_volume_failure_domain":source_volume_failure_domain,
+            "destination_user_root":destination,
             "destination_root":destination_root,
             "destination_failure_domain":destination_failure_domain,
+            "destination_volume_failure_domain":destination_volume_failure_domain,
+            "physical_volume_separation":physical_volume_separation,
             "backup_machine_id":clone.machine.id,
             "backup_machine_name":clone.machine.name,
             "backup_settings_file":settings_file,
@@ -2110,6 +2264,14 @@ impl NativeOrchestrator {
             &manifest,
             &operation_id,
         )?;
+        let mut warning_messages =
+            vec!["run `snapshot backup verify` before relying on this backup"];
+        if !physical_volume_separation {
+            warning_messages.push(
+                "the user-selected backup root is on the same physical volume as the source; path isolation is recorded, but device-level failure isolation is not claimed",
+            );
+        }
+        let warnings = json!(warning_messages);
         let receipt = self.store().create_operation_receipt(NewOperationReceipt {
             operation_id: &operation_id,
             outcome: "SUCCEEDED",
@@ -2124,7 +2286,7 @@ impl NativeOrchestrator {
             before: &serde_json::to_value(&before)?,
             after: &serde_json::to_value(&backup)?,
             changes: &json!({"backup_id":backup.backup_id,"backup_machine_id":clone.machine.id}),
-            warnings: &json!(["run `snapshot backup verify` before relying on this backup"]),
+            warnings: &warnings,
             next_actions: &json!([format!(
                 "winbranch snapshot backup verify {} --restore-drill --project {project}",
                 backup.backup_id
@@ -2270,7 +2432,7 @@ impl NativeOrchestrator {
                 source.branch_id, source.branch.recipe_hash
             ),
             target_name: target_branch.clone(),
-            target_settings_file: settings_file.to_string_lossy().into_owned(),
+            target_settings_file: virtualbox_path(&settings_file),
             target_group: "/WinBranch/Tests".to_owned(),
             target_ownership_key: "WinBranch/Ownership".to_owned(),
             target_ownership_value: format!(
@@ -2766,9 +2928,31 @@ impl NativeOrchestrator {
             );
         }
         let destination_root = manifest_path(&stored.manifest, "destination_root")?;
-        let destination_failure_domain = failure_domain(&destination_root)?;
-        if destination_failure_domain != stored.destination_failure_domain {
-            bail!("BACKUP_FAILURE_DOMAIN_DRIFT: destination volume identity changed");
+        let failure_domain_contract = stored
+            .manifest
+            .get("failure_domain_contract")
+            .and_then(Value::as_str);
+        let destination_failure_domain = if failure_domain_contract == Some("user-selected-path-v1")
+        {
+            let destination_user_root = manifest_path(&stored.manifest, "destination_user_root")?;
+            if !destination_root.starts_with(&destination_user_root) {
+                bail!("BACKUP_FAILURE_DOMAIN_DRIFT: payload escaped the selected backup root");
+            }
+            let current_volume = volume_failure_domain(&destination_user_root)?;
+            if stored
+                .manifest
+                .get("destination_volume_failure_domain")
+                .and_then(Value::as_str)
+                .is_some_and(|expected| !expected.eq_ignore_ascii_case(&current_volume))
+            {
+                bail!("BACKUP_FAILURE_DOMAIN_DRIFT: destination volume identity changed");
+            }
+            user_path_failure_domain(&destination_user_root)?
+        } else {
+            volume_failure_domain(&destination_root)?
+        };
+        if !destination_failure_domain.eq_ignore_ascii_case(&stored.destination_failure_domain) {
+            bail!("BACKUP_FAILURE_DOMAIN_DRIFT: destination failure-domain identity changed");
         }
         let payload_files = stored
             .manifest
@@ -2813,6 +2997,209 @@ impl NativeOrchestrator {
             if let Some(existing) = stored.restore_drill.clone() {
                 Some(existing)
             } else {
+                let suffix = operation_id
+                    .strip_prefix("op-")
+                    .unwrap_or(&operation_id)
+                    .chars()
+                    .take(12)
+                    .collect::<String>();
+                let drill_name = format!("winbranch-backup-drill-{suffix}");
+                let drill_directory = destination_root.join("restore-drills").join(&operation_id);
+                if drill_directory.exists() {
+                    bail!(
+                        "BACKUP_RESTORE_DRILL_TARGET_EXISTS: {}",
+                        drill_directory.display()
+                    );
+                }
+                let drill_settings_file = drill_directory.join(format!("{drill_name}.vbox"));
+                let drill_ownership = format!("winbranch-backup-drill/{project}/{operation_id}");
+                let registered_machines = backend.list_machines()?;
+                for abandoned_operation in self
+                    .store()
+                    .operations(project, None)?
+                    .into_iter()
+                    .filter(|candidate| {
+                        candidate.operation == "snapshot.backup.verify"
+                            && matches!(
+                                candidate.status,
+                                OperationStatus::Failed | OperationStatus::Interrupted
+                            )
+                            && candidate.request.get("backup_id").and_then(Value::as_str)
+                                == Some(backup_id)
+                            && candidate
+                                .request
+                                .get("restore_drill")
+                                .and_then(Value::as_bool)
+                                == Some(true)
+                    })
+                {
+                    let abandoned_suffix = abandoned_operation
+                        .operation_id
+                        .strip_prefix("op-")
+                        .unwrap_or(&abandoned_operation.operation_id)
+                        .chars()
+                        .take(12)
+                        .collect::<String>();
+                    let abandoned_drill_name = format!("winbranch-backup-drill-{abandoned_suffix}");
+                    let machine = registered_machines
+                        .iter()
+                        .find(|machine| machine.name == abandoned_drill_name);
+                    let (cleaned_machine_id, cleanup) = if let Some(machine) = machine {
+                        let cleanup = delete_owned_machine_after_shutdown(
+                            backend.as_ref(),
+                            &OwnedMachineDeleteSpec {
+                                machine_id: machine.id.clone(),
+                                expected_name: abandoned_drill_name,
+                                allowed_groups: vec!["/WinBranch/BackupDrills".to_owned()],
+                                ownership_key: "WinBranch/Ownership".to_owned(),
+                                expected_ownership_value: format!(
+                                    "winbranch-backup-drill/{project}/{}",
+                                    abandoned_operation.operation_id
+                                ),
+                            },
+                        )?;
+                        (Some(machine.id.clone()), Some(cleanup))
+                    } else {
+                        (None, None)
+                    };
+                    let abandoned_directory = destination_root
+                        .join("restore-drills")
+                        .join(&abandoned_operation.operation_id);
+                    let directory_removed = if abandoned_directory.exists() {
+                        fs::remove_dir(&abandoned_directory).with_context(|| {
+                            format!(
+                                "abandoned backup restore-drill directory is not empty after owned-resource cleanup: {}",
+                                abandoned_directory.display()
+                            )
+                        })?;
+                        true
+                    } else {
+                        false
+                    };
+                    if cleanup.is_some() || directory_removed {
+                        self.store().append_operation_event(
+                            &operation_id,
+                            "RECOVERY_COMMITTED",
+                            "snapshot_backup_abandoned_restore_drill_resources_cleaned",
+                            &json!({
+                                "backup_id":backup_id,
+                                "abandoned_operation_id":abandoned_operation.operation_id,
+                                "machine_id":cleaned_machine_id,
+                                "machine_cleanup":cleanup,
+                                "directory_removed":directory_removed,
+                            }),
+                            Some(&stored.source_fingerprint),
+                            None,
+                        )?;
+                    }
+                }
+                let preflight_tree = stable_live_tree(backend.as_ref(), machine_id)?;
+                let abandoned_return_snapshot = preflight_tree
+                    .current_snapshot_id
+                    .as_deref()
+                    .and_then(|current| {
+                        preflight_tree
+                            .nodes
+                            .iter()
+                            .find(|node| node.snapshot_id == current)
+                    })
+                    .and_then(|node| {
+                        let marker = serde_json::from_str::<Value>(&node.description).ok()?;
+                        (marker.get("contract").and_then(Value::as_str)
+                            == Some("winbranch-backup-restore-drill-v1")
+                            && marker.get("backup_id").and_then(Value::as_str) == Some(backup_id))
+                        .then(|| {
+                            (
+                                node.snapshot_id.clone(),
+                                node.description.clone(),
+                                marker
+                                    .get("operation_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned),
+                            )
+                        })
+                    });
+                if let Some((snapshot_id, description, abandoned_operation_id)) =
+                    abandoned_return_snapshot
+                {
+                    let abandoned_operation_id = abandoned_operation_id.ok_or_else(|| {
+                        anyhow!(
+                            "BACKUP_RESTORE_DRILL_CLEANUP_BLOCKED: return-snapshot marker has no operation_id"
+                        )
+                    })?;
+                    let abandoned_operation = self
+                        .store()
+                        .operation(&abandoned_operation_id)?
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "BACKUP_RESTORE_DRILL_CLEANUP_BLOCKED: marker operation {abandoned_operation_id:?} is absent"
+                            )
+                        })?;
+                    if !matches!(
+                        abandoned_operation.status,
+                        OperationStatus::Failed | OperationStatus::Interrupted
+                    ) {
+                        bail!(
+                            "BACKUP_RESTORE_DRILL_CLEANUP_BLOCKED: marker operation {abandoned_operation_id:?} has status {}",
+                            abandoned_operation.status
+                        );
+                    }
+                    let abandoned_suffix = abandoned_operation_id
+                        .strip_prefix("op-")
+                        .unwrap_or(&abandoned_operation_id)
+                        .chars()
+                        .take(12)
+                        .collect::<String>();
+                    let abandoned_drill_name = format!("winbranch-backup-drill-{abandoned_suffix}");
+                    if let Some(machine) = backend
+                        .list_machines()?
+                        .into_iter()
+                        .find(|machine| machine.name == abandoned_drill_name)
+                    {
+                        delete_owned_machine_after_shutdown(
+                            backend.as_ref(),
+                            &OwnedMachineDeleteSpec {
+                                machine_id: machine.id,
+                                expected_name: abandoned_drill_name,
+                                allowed_groups: vec!["/WinBranch/BackupDrills".to_owned()],
+                                ownership_key: "WinBranch/Ownership".to_owned(),
+                                expected_ownership_value: format!(
+                                    "winbranch-backup-drill/{project}/{abandoned_operation_id}"
+                                ),
+                            },
+                        )?;
+                    }
+                    let abandoned_snapshot_cleanup =
+                        backend.delete_branch_snapshot(&DeleteBranchSnapshotSpec {
+                            machine_id: machine_id.to_owned(),
+                            snapshot_id,
+                            expected_current_leaf_description: Some(description),
+                        })?;
+                    let abandoned_directory = destination_root
+                        .join("restore-drills")
+                        .join(&abandoned_operation_id);
+                    if abandoned_directory.exists() {
+                        fs::remove_dir(&abandoned_directory).with_context(|| {
+                            format!(
+                                "abandoned backup restore-drill directory is not empty after owned-resource cleanup: {}",
+                                abandoned_directory.display()
+                            )
+                        })?;
+                    }
+                    self.store().append_operation_event(
+                        &operation_id,
+                        "RECOVERY_COMMITTED",
+                        "snapshot_backup_abandoned_restore_drill_cleaned",
+                        &json!({
+                            "backup_id":backup_id,
+                            "abandoned_operation_id":abandoned_operation_id,
+                            "snapshot_cleanup":abandoned_snapshot_cleanup,
+                        }),
+                        Some(&stored.source_fingerprint),
+                        Some("snapshot-backup-abandoned-restore-drill-cleaned"),
+                    )?;
+                }
+                let backup_before_drill = stable_live_tree(backend.as_ref(), machine_id)?;
                 let source_before = self
                     .store()
                     .active_branch_instance(&instance.project_id, &instance.branch_id)?
@@ -2820,24 +3207,125 @@ impl NativeOrchestrator {
                     .and_then(|active| active.vm_uuid)
                     .map(|source_vm| stable_live_tree(backend.as_ref(), &source_vm))
                     .transpose()?;
+                self.store().append_operation_event(
+                    &operation_id,
+                    "SIDE_EFFECT_REQUESTED",
+                    "snapshot_backup_restore_drill_requested",
+                    &json!({
+                        "backup_id":backup_id,
+                        "backup_machine_id":machine_id,
+                        "drill_name":drill_name,
+                        "drill_settings_file":drill_settings_file,
+                        "source_before":source_before,
+                    }),
+                    Some(&stored.source_fingerprint),
+                    Some("snapshot-backup-restore-drill-requested"),
+                )?;
+                fs::create_dir_all(destination_root.join("Snapshots"))?;
+                let return_snapshot_description = serde_json::to_string(&json!({
+                    "contract":"winbranch-backup-restore-drill-v1",
+                    "backup_id":backup_id,
+                    "operation_id":operation_id,
+                }))?;
                 let snapshot = backend.take_branch_snapshot(&TakeBranchSnapshotSpec {
                     machine_id: machine_id.to_owned(),
                     name: format!(
                         "restore-drill-{}",
                         &operation_id[operation_id.len().saturating_sub(12)..]
                     ),
-                    description_marker: serde_json::to_string(&json!({
-                        "contract":"winbranch-backup-restore-drill-v1",
-                        "backup_id":backup_id,
-                        "operation_id":operation_id,
-                    }))?,
+                    description_marker: return_snapshot_description.clone(),
                 })?;
-                let guest = self.verify_detached_backup_guest(
+                fs::create_dir_all(&drill_directory)?;
+                let drill_clone = backend.clone_branch_from_snapshot(&CloneBranchSnapshotSpec {
+                    source_machine_id: machine_id.to_owned(),
+                    snapshot_id: snapshot.snapshot_id.clone(),
+                    expected_source_ownership_key: "WinBranch/Ownership".to_owned(),
+                    expected_source_ownership_value: format!(
+                        "winbranch-backup/{project}/{}",
+                        stored.created_operation_id
+                    ),
+                    target_name: drill_name.clone(),
+                    target_settings_file: virtualbox_path(&drill_settings_file),
+                    target_group: "/WinBranch/BackupDrills".to_owned(),
+                    target_ownership_key: "WinBranch/Ownership".to_owned(),
+                    target_ownership_value: drill_ownership.clone(),
+                    mode: BranchCloneMode::Full,
+                    max_chain_depth: 8,
+                })?;
+                let guest_result = self
+                    .verify_detached_backup_guest(
+                        backend.as_ref(),
+                        &instance.project_id,
+                        &instance.base_id,
+                        &drill_clone.machine.id,
+                    )
+                    .map_err(|error| {
+                        if let Some(diagnostics) = restore_drill_log_diagnostics(&drill_directory) {
+                            anyhow!(
+                                "backup restore-drill guest verification failed: {error:#}; selected VBox.log diagnostics: {diagnostics}"
+                            )
+                        } else {
+                            error
+                        }
+                    });
+                let cleanup_result = delete_owned_machine_after_shutdown(
                     backend.as_ref(),
-                    &instance.project_id,
-                    &instance.base_id,
-                    machine_id,
-                )?;
+                    &OwnedMachineDeleteSpec {
+                        machine_id: drill_clone.machine.id.clone(),
+                        expected_name: drill_name.clone(),
+                        allowed_groups: vec!["/WinBranch/BackupDrills".to_owned()],
+                        ownership_key: "WinBranch/Ownership".to_owned(),
+                        expected_ownership_value: drill_ownership,
+                    },
+                );
+                let snapshot_cleanup_result =
+                    backend.delete_branch_snapshot(&DeleteBranchSnapshotSpec {
+                        machine_id: machine_id.to_owned(),
+                        snapshot_id: snapshot.snapshot_id.clone(),
+                        expected_current_leaf_description: Some(return_snapshot_description),
+                    });
+                let (cleanup, snapshot_cleanup) = match (cleanup_result, snapshot_cleanup_result) {
+                    (Ok(cleanup), Ok(snapshot_cleanup)) => (cleanup, snapshot_cleanup),
+                    (Err(cleanup_error), Ok(_)) => {
+                        return Err(cleanup_error.context(
+                            "backup restore-drill target cleanup failed after guest verification",
+                        ));
+                    }
+                    (Ok(_), Err(snapshot_cleanup_error)) => {
+                        return Err(snapshot_cleanup_error.context(
+                            "backup restore-drill return-snapshot cleanup failed after guest verification",
+                        ));
+                    }
+                    (Err(cleanup_error), Err(snapshot_cleanup_error)) => {
+                        return Err(anyhow!(
+                            "backup restore-drill target cleanup failed: {cleanup_error:#}; return-snapshot cleanup also failed: {snapshot_cleanup_error:#}"
+                        ));
+                    }
+                };
+                let guest = guest_result?;
+                let drill_target_absent = !backend
+                    .list_machines()?
+                    .iter()
+                    .any(|machine| machine.id == drill_clone.machine.id);
+                if !drill_target_absent {
+                    bail!("BACKUP_RESTORE_DRILL_CLEANUP_FAILED: drill VM remains registered");
+                }
+                let backup_after_drill = stable_live_tree(backend.as_ref(), machine_id)?;
+                let backup_topology_restored = snapshot_fingerprints(&backup_before_drill)?.working
+                    == snapshot_fingerprints(&backup_after_drill)?.working;
+                if !backup_topology_restored {
+                    bail!(
+                        "BACKUP_RESTORE_DRILL_CLEANUP_FAILED: backup fingerprint changed after return-snapshot cleanup"
+                    );
+                }
+                if drill_directory.exists() {
+                    fs::remove_dir(&drill_directory).with_context(|| {
+                        format!(
+                            "backup restore-drill target directory was not empty after VM deletion: {}",
+                            drill_directory.display()
+                        )
+                    })?;
+                }
                 let source_after = self
                     .store()
                     .active_branch_instance(&instance.project_id, &instance.branch_id)?
@@ -2856,14 +3344,29 @@ impl NativeOrchestrator {
                 if !source_unchanged {
                     bail!("BACKUP_RESTORE_DRILL_SOURCE_CHANGED: source fingerprint changed");
                 }
-                Some(json!({
+                let evidence = json!({
                     "schema_version":1,
-                    "isolation":"separate-volume full clone with frozen pre-boot snapshot",
+                    "isolation":"disposable full clone under the user-selected backup root with frozen pre-boot snapshot",
                     "return_snapshot_uuid":snapshot.snapshot_id,
+                    "drill_machine_id":drill_clone.machine.id,
+                    "drill_clone":drill_clone,
                     "guest":guest,
+                    "cleanup":cleanup,
+                    "return_snapshot_cleanup":snapshot_cleanup,
+                    "drill_target_absent":drill_target_absent,
+                    "backup_topology_restored":backup_topology_restored,
                     "source_unchanged":source_unchanged,
                     "completed_at":Utc::now(),
-                }))
+                });
+                self.store().append_operation_event(
+                    &operation_id,
+                    "SIDE_EFFECT_OBSERVED",
+                    "snapshot_backup_restore_drill_observed",
+                    &json!({"backup_id":backup_id,"restore_drill":evidence}),
+                    Some(&stored.source_fingerprint),
+                    Some("snapshot-backup-restore-drill-observed"),
+                )?;
+                Some(evidence)
             }
         } else {
             None
@@ -2871,6 +3374,18 @@ impl NativeOrchestrator {
         let backup =
             self.store()
                 .verify_snapshot_backup(backup_id, &stored.manifest, drill.as_ref())?;
+        self.store().append_operation_event(
+            &operation_id,
+            "DB_COMMITTED",
+            "snapshot_backup_verification_committed",
+            &json!({
+                "backup_id":backup_id,
+                "manifest_sha256":backup.manifest_sha256,
+                "restore_drill":backup.restore_drill,
+            }),
+            Some(&stored.source_fingerprint),
+            Some("snapshot-backup-verification-committed"),
+        )?;
         let receipt = self.store().create_operation_receipt(NewOperationReceipt {
             operation_id: &operation_id,
             outcome: "SUCCEEDED",
@@ -2930,18 +3445,9 @@ impl NativeOrchestrator {
             );
         }
         let events = self.store().operation_events(source_operation_id)?;
-        let committed_checkpoint = events.iter().find(|event| {
-            matches!(
-                event.checkpoint.as_str(),
-                "snapshot_create_db_committed"
-                    | "snapshot_checkout_pending_committed"
-                    | "snapshot_materialization_verified"
-                    | "snapshot_delete_tombstoned"
-                    | "branch_clone_pending_committed"
-                    | "snapshot_backup_manifest_committed"
-                    | "snapshot_backup_hashes_verified"
-            )
-        });
+        let committed_checkpoint = events
+            .iter()
+            .find(|event| snapshot_recovery_commit_checkpoint(&event.checkpoint));
         let delete_tombstone = if source.operation == "snapshot.delete" {
             if let (Some(branch_id), Some(reference)) = (
                 source.branch_id.as_deref(),
@@ -3031,7 +3537,15 @@ impl NativeOrchestrator {
                 .list_machines()?
                 .iter()
                 .any(|machine| machine.name.eq_ignore_ascii_case(target_branch));
-            if target_vm_absent && !target_directory.exists() {
+            let anchor_side_effect = events.iter().any(|event| {
+                matches!(
+                    event.checkpoint.as_str(),
+                    "branch_clone_anchor_requested"
+                        | "branch_clone_anchor_observed"
+                        | "branch_clone_anchor_committed"
+                )
+            });
+            if target_vm_absent && !target_directory.exists() && !anchor_side_effect {
                 side_effect_requested = false;
                 self.store().append_operation_event(
                     &recovery_operation_id,
@@ -3046,6 +3560,651 @@ impl NativeOrchestrator {
                     None,
                     Some("branch-clone-no-side-effect-observed"),
                 )?;
+            }
+        }
+        if source.operation == "branch.clone.snapshot" && side_effect_requested {
+            let source_branch = required_request_string(&source.request, "source_branch")?;
+            let target_branch = required_request_string(&source.request, "target_branch")?;
+            let committed_anchor = events
+                .iter()
+                .find(|event| event.checkpoint == "branch_clone_anchor_committed")
+                .and_then(|event| event.payload.get("snapshot_uuid"))
+                .and_then(Value::as_str)
+                .and_then(|snapshot_uuid| {
+                    managed_snapshots
+                        .iter()
+                        .find(|snapshot| snapshot.snapshot_uuid == snapshot_uuid)
+                });
+            let target_directory = self
+                .workspace()
+                .join("state")
+                .join("vms")
+                .join(&source.project_id)
+                .join("branches")
+                .join(target_branch);
+            let backend = self.connect_backend()?;
+            let target_vm_absent = !backend
+                .list_machines()?
+                .iter()
+                .any(|machine| machine.name.eq_ignore_ascii_case(target_branch));
+            if let Some(anchor) = committed_anchor
+                && anchor.role == SnapshotRole::CloneAnchor
+                && anchor.availability == SnapshotAvailability::Available
+                && source
+                    .request
+                    .get("source_working")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                && target_vm_absent
+                && !target_directory.exists()
+            {
+                if let Some(incomplete) = self
+                    .store()
+                    .native_branch(&source.project_id, target_branch)?
+                {
+                    if incomplete.vm_uuid.is_some()
+                        || !matches!(
+                            incomplete.state,
+                            NativeBranchState::Planned | NativeBranchState::Cloning
+                        )
+                    {
+                        bail!(
+                            "RECOVERY_EVIDENCE_CONFLICT: committed clone anchor has a non-empty target binding"
+                        );
+                    }
+                    self.store().destroy_native_branch_record(
+                        &source.project_id,
+                        target_branch,
+                        &recovery_operation_id,
+                    )?;
+                }
+                if source
+                    .request
+                    .get("stop")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    self.stop_branch(&source.project_id, Some(source_branch), false)?;
+                }
+                let result =
+                    self.branch_clone_from_snapshot(
+                        &source.project_id,
+                        source_branch,
+                        Some(&anchor.snapshot_uuid),
+                        false,
+                        None,
+                        target_branch,
+                        serde_json::from_value(source.request.get("mode").cloned().ok_or_else(
+                            || anyhow!("source clone operation has no persisted mode"),
+                        )?)?,
+                    )?;
+                return Ok(json!({
+                    "schema_version":1,
+                    "source_operation_id":source_operation_id,
+                    "disposition":"RESTARTED_FROM_COMMITTED_CLONE_ANCHOR",
+                    "anchor_snapshot_uuid":anchor.snapshot_uuid,
+                    "anchor_side_effect_repeated":false,
+                    "target_clone_restarted":true,
+                    "result":result,
+                }));
+            }
+        }
+        if source.operation == "branch.clone.snapshot" && side_effect_requested {
+            let source_branch = required_request_string(&source.request, "source_branch")?;
+            let target_branch = required_request_string(&source.request, "target_branch")?;
+            let observed = events
+                .iter()
+                .find(|event| event.checkpoint == "branch_clone_vbox_observed");
+            let mut target = self
+                .store()
+                .native_branch(&source.project_id, target_branch)?;
+            if let (Some(observed), Some(incomplete)) = (observed, target.as_ref())
+                && incomplete.vm_uuid.is_none()
+                && matches!(
+                    incomplete.state,
+                    NativeBranchState::Planned | NativeBranchState::Cloning
+                )
+            {
+                let observed_vm_uuid = required_value_string(
+                    &observed.payload,
+                    "target_vm_uuid",
+                    "clone observation",
+                )?;
+                let source_snapshot_uuid = required_value_string(
+                    &observed.payload,
+                    "source_snapshot_uuid",
+                    "clone observation",
+                )?;
+                let target_root_medium_uuid = required_value_string(
+                    &observed.payload,
+                    "target_root_medium_uuid",
+                    "clone observation",
+                )?;
+                let target_leaf_medium_uuid = required_value_string(
+                    &observed.payload,
+                    "target_leaf_medium_uuid",
+                    "clone observation",
+                )?;
+                let target_mac_address = required_value_string(
+                    &observed.payload,
+                    "target_mac_address",
+                    "clone observation",
+                )?;
+                let expected_target_attachments: Vec<StorageAttachment> =
+                    serde_json::from_value(
+                        observed
+                            .payload
+                            .get("target_attachments")
+                            .cloned()
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "RECOVERY_EVIDENCE_CONFLICT: clone observation omitted target attachments"
+                                )
+                            })?,
+                    )?;
+                let expected_target_fingerprint = observed
+                    .payload
+                    .get("target_fingerprints")
+                    .and_then(|value| value.get("working"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "RECOVERY_EVIDENCE_CONFLICT: clone observation omitted target fingerprint"
+                        )
+                    })?;
+                let expected_source_fingerprint = observed
+                    .payload
+                    .get("source_working_fingerprint")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "RECOVERY_EVIDENCE_CONFLICT: clone observation omitted source fingerprint"
+                        )
+                    })?;
+                let backend = self.connect_backend()?;
+                let registered = backend.list_machines()?.iter().any(|machine| {
+                    machine.id == observed_vm_uuid
+                        && machine.name.eq_ignore_ascii_case(target_branch)
+                });
+                let target_live = registered
+                    .then(|| stable_live_tree(backend.as_ref(), observed_vm_uuid))
+                    .transpose()?;
+                let source_context =
+                    self.snapshot_context(&source.project_id, Some(source_branch))?;
+                let source_live = stable_live_tree(backend.as_ref(), &source_context.vm_uuid)?;
+                let source_matches =
+                    snapshot_fingerprints(&source_live)?.working == expected_source_fingerprint;
+                let target_matches = target_live.as_ref().is_some_and(|live| {
+                    live.machine_state.powered_off
+                        && !live.machine_state.saved
+                        && live.session_state_code == 1
+                        && live.nodes.is_empty()
+                        && live.current_snapshot_id.is_none()
+                        && snapshot_fingerprints(live).is_ok_and(|fingerprints| {
+                            fingerprints.working == expected_target_fingerprint
+                        })
+                        && verify_attachment_chains(
+                            &expected_target_attachments,
+                            &live.working_attachments,
+                        )
+                        .is_ok()
+                });
+                if registered && source_matches && target_matches {
+                    self.store().set_native_branch_resources(
+                        &source.project_id,
+                        target_branch,
+                        observed_vm_uuid,
+                        &source_context.vm_uuid,
+                        source_snapshot_uuid,
+                        target_root_medium_uuid,
+                        target_leaf_medium_uuid,
+                        target_mac_address,
+                    )?;
+                    self.store().append_operation_event(
+                        &recovery_operation_id,
+                        "RECOVERY_COMMITTED",
+                        "branch_clone_observed_resources_rebound",
+                        &json!({
+                            "source_operation_id":source_operation_id,
+                            "target_branch":target_branch,
+                            "target_vm_uuid":observed_vm_uuid,
+                            "source_snapshot_uuid":source_snapshot_uuid,
+                            "side_effect_repeated":false,
+                        }),
+                        Some(expected_target_fingerprint),
+                        Some("branch-clone-observed-resources-rebound"),
+                    )?;
+                    target = self
+                        .store()
+                        .native_branch(&source.project_id, target_branch)?;
+                }
+            }
+            let target_vm_uuid = target
+                .as_ref()
+                .and_then(|value| value.vm_uuid.as_deref())
+                .map(str::to_owned);
+            if let (Some(observed), Some(target), Some(target_vm_uuid)) =
+                (observed, target, target_vm_uuid.as_deref())
+            {
+                let observed_vm_uuid = observed
+                    .payload
+                    .get("target_vm_uuid")
+                    .and_then(Value::as_str);
+                let source_snapshot_uuid = observed
+                    .payload
+                    .get("source_snapshot_uuid")
+                    .and_then(Value::as_str);
+                let source_instance_id = observed
+                    .payload
+                    .get("source_branch_instance_id")
+                    .and_then(Value::as_str);
+                let source_working_fingerprint = observed
+                    .payload
+                    .get("source_working_fingerprint")
+                    .and_then(Value::as_str);
+                let target_working_fingerprint = observed
+                    .payload
+                    .get("target_fingerprints")
+                    .and_then(|value| value.get("working"))
+                    .and_then(Value::as_str);
+                let mode = observed.payload.get("mode").and_then(Value::as_str);
+                let target_attachments = observed
+                    .payload
+                    .get("target_attachments")
+                    .cloned()
+                    .map(serde_json::from_value::<Vec<StorageAttachment>>)
+                    .transpose()?;
+                let source_attachments = observed
+                    .payload
+                    .get("source_attachments")
+                    .cloned()
+                    .map(serde_json::from_value::<Vec<StorageAttachment>>)
+                    .transpose()?;
+                let target_instance = self
+                    .store()
+                    .active_branch_instance(&source.project_id, target_branch)?;
+                let source_context =
+                    self.snapshot_context(&source.project_id, Some(source_branch))?;
+                let backend = self.connect_backend()?;
+                let target_registered = backend.list_machines()?.iter().any(|machine| {
+                    machine.id == target_vm_uuid && machine.name.eq_ignore_ascii_case(target_branch)
+                });
+                let target_live = target_registered
+                    .then(|| stable_live_tree(backend.as_ref(), target_vm_uuid))
+                    .transpose()?;
+                let source_live = stable_live_tree(backend.as_ref(), &source_context.vm_uuid)?;
+                let source_live_fingerprints = snapshot_fingerprints(&source_live)?;
+                let structural_match = match (
+                    target_instance.as_ref(),
+                    target_live.as_ref(),
+                    target_attachments.as_ref(),
+                    source_attachments.as_ref(),
+                ) {
+                    (Some(instance), Some(live), Some(expected_target), Some(_)) => {
+                        observed_vm_uuid == Some(target_vm_uuid)
+                            && source_instance_id
+                                == Some(source_context.instance.branch_instance_id.as_str())
+                            && source_snapshot_uuid == instance.source_base_snapshot_uuid.as_deref()
+                            && source_snapshot_uuid == target.snapshot_uuid.as_deref()
+                            && instance.vm_uuid.as_deref() == Some(target_vm_uuid)
+                            && source_working_fingerprint
+                                == Some(source_live_fingerprints.working.as_str())
+                            && target_working_fingerprint
+                                == Some(snapshot_fingerprints(live)?.working.as_str())
+                            && live.machine.id == target_vm_uuid
+                            && live.machine.name.eq_ignore_ascii_case(target_branch)
+                            && live.machine_state.powered_off
+                            && !live.machine_state.saved
+                            && live.session_state_code == 1
+                            && live.current_snapshot_id.is_none()
+                            && live.nodes.is_empty()
+                            && verify_attachment_chains(expected_target, &live.working_attachments)
+                                .is_ok()
+                    }
+                    _ => false,
+                };
+                if structural_match {
+                    let target_instance = target_instance.expect("matched target instance");
+                    let source_snapshot_uuid =
+                        source_snapshot_uuid.expect("matched source snapshot");
+                    let source_snapshot = self
+                        .store()
+                        .managed_snapshot(source_snapshot_uuid)?
+                        .filter(|snapshot| {
+                            snapshot.branch_instance_id
+                                == source_context.instance.branch_instance_id
+                                && snapshot.availability == SnapshotAvailability::Available
+                        })
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "RECOVERY_EVIDENCE_CONFLICT: clone source snapshot is no longer available"
+                            )
+                        })?;
+                    if let Some(identity) = source_context.branch.agent_identity.as_ref() {
+                        self.store().set_native_branch_agent_identity(
+                            &source.project_id,
+                            target_branch,
+                            identity,
+                        )?;
+                    }
+                    if let Some(kb_state) = source_context.branch.kb_state.as_ref() {
+                        self.store().set_native_branch_kb_state(
+                            &source.project_id,
+                            target_branch,
+                            kb_state,
+                        )?;
+                    }
+                    self.store().set_native_branch_debug_state(
+                        &source.project_id,
+                        target_branch,
+                        false,
+                        None,
+                    )?;
+                    let clone_mode = match mode {
+                        Some("linked") => "LINKED",
+                        Some("full") => "FULL",
+                        _ => {
+                            bail!("RECOVERY_EVIDENCE_CONFLICT: clone observation has no valid mode")
+                        }
+                    };
+                    let source_attachments =
+                        source_attachments.expect("matched source attachments");
+                    let target_attachments =
+                        target_attachments.expect("matched target attachments");
+                    let edge = self.store().record_branch_clone_edge(
+                        &source_context.instance.branch_instance_id,
+                        &target_instance.branch_instance_id,
+                        source_snapshot_uuid,
+                        clone_mode,
+                        &serde_json::to_value(&source_attachments)?,
+                        &serde_json::to_value(&target_attachments)?,
+                        SNAPSHOT_POLICY_VERSION,
+                        source_operation_id,
+                    )?;
+                    let target_fingerprints = snapshot_fingerprints(
+                        target_live.as_ref().expect("matched target live tree"),
+                    )?;
+                    let captured_lifecycle = source_snapshot
+                        .state_bundle
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("READY");
+                    let materialization =
+                        self.store().append_materialization(NewMaterialization {
+                            branch_instance_id: &target_instance.branch_instance_id,
+                            snapshot_uuid: None,
+                            source_snapshot_uuid: Some(source_snapshot_uuid),
+                            origin: MaterializationOrigin::Clone,
+                            verification_state: VerificationState::Pending,
+                            captured_lifecycle: Some(captured_lifecycle),
+                            restored_by_operation_id: Some(source_operation_id),
+                            working_fingerprint: &target_fingerprints.working,
+                        })?;
+                    self.store().append_operation_event(
+                        &recovery_operation_id,
+                        "RECOVERY_COMMITTED",
+                        "branch_clone_bound_recovery_committed",
+                        &json!({
+                            "source_operation_id":source_operation_id,
+                            "target_branch_instance_id":target_instance.branch_instance_id,
+                            "target_vm_uuid":target_vm_uuid,
+                            "clone_edge":edge,
+                            "materialization":materialization,
+                            "live":target_live,
+                        }),
+                        Some(&target_fingerprints.working),
+                        Some("branch-clone-bound-recovery-committed"),
+                    )?;
+                    return self.finish_snapshot_recovery_decision(
+                        &recovery_operation_id,
+                        &source,
+                        "RECOVERED_CLONE_PENDING",
+                        &json!({
+                            "target_branch":target_branch,
+                            "target_branch_instance_id":target_instance.branch_instance_id,
+                            "target_vm_uuid":target_vm_uuid,
+                            "clone_edge":edge,
+                            "materialization":materialization,
+                            "structural_match":true,
+                        }),
+                        &json!([format!(
+                            "winbranch snapshot verify --branch {target_branch} --start-and-return --project {}",
+                            source.project_id
+                        )]),
+                    );
+                }
+            }
+        }
+        if source.operation == "snapshot.backup.create" && side_effect_requested {
+            let observed = events
+                .iter()
+                .find(|event| event.checkpoint == "snapshot_backup_full_clone_observed");
+            let plan_event = events
+                .iter()
+                .find(|event| event.checkpoint == "snapshot_backup_destination_verified");
+            if let (Some(observed), Some(plan_event)) = (observed, plan_event) {
+                let plan = plan_event
+                    .payload
+                    .get("plan")
+                    .ok_or_else(|| anyhow!("backup recovery plan evidence is missing"))?;
+                let source_fingerprint =
+                    required_value_string(plan, "source_fingerprint", "backup recovery plan")?;
+                let source_snapshot_uuid =
+                    required_value_string(plan, "source_snapshot_uuid", "backup recovery plan")?;
+                let destination_failure_domain = required_value_string(
+                    plan,
+                    "destination_failure_domain",
+                    "backup recovery plan",
+                )?;
+                let destination_root = manifest_path(plan, "destination_root")?;
+                let settings_file = manifest_path(&observed.payload, "target_settings_file")?;
+                if !settings_file.starts_with(&destination_root) {
+                    bail!("BACKUP_MEDIA_ESCAPE: observed settings file escaped destination root");
+                }
+                let backup_machine_id = required_value_string(
+                    &observed.payload,
+                    "backup_machine_id",
+                    "backup clone observation",
+                )?;
+                let backup_machine_name = required_value_string(
+                    &observed.payload,
+                    "backup_machine_name",
+                    "backup clone observation",
+                )?;
+                let target_attachments: Vec<StorageAttachment> = serde_json::from_value(
+                    observed
+                        .payload
+                        .get("target_attachments")
+                        .cloned()
+                        .ok_or_else(|| anyhow!("backup clone observation omitted attachments"))?,
+                )?;
+                let expected_target_fingerprint = observed
+                    .payload
+                    .get("target_fingerprints")
+                    .and_then(|value| value.get("working"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("backup clone observation omitted fingerprint"))?;
+                let context =
+                    self.snapshot_context(&source.project_id, source.branch_id.as_deref())?;
+                if context.instance.branch_instance_id
+                    != required_value_string(
+                        plan,
+                        "source_branch_instance_id",
+                        "backup recovery plan",
+                    )?
+                {
+                    bail!("RECOVERY_EVIDENCE_CONFLICT: backup source branch instance changed");
+                }
+                let source_snapshot = self
+                    .store()
+                    .managed_snapshot(source_snapshot_uuid)?
+                    .filter(|snapshot| {
+                        snapshot.branch_instance_id == context.instance.branch_instance_id
+                            && snapshot.availability == SnapshotAvailability::Available
+                    })
+                    .ok_or_else(|| {
+                        anyhow!("RECOVERY_EVIDENCE_CONFLICT: backup source snapshot changed")
+                    })?;
+                let backend = self.connect_backend()?;
+                let registered = backend.list_machines()?.iter().any(|machine| {
+                    machine.id == backup_machine_id && machine.name == backup_machine_name
+                });
+                if !registered {
+                    bail!("RECOVERY_EVIDENCE_CONFLICT: observed backup VM is not registered");
+                }
+                let backup_live = stable_unlocked_live_tree(
+                    backend.as_ref(),
+                    backup_machine_id,
+                    Duration::from_secs(30),
+                )?;
+                if !backup_live.machine_state.powered_off
+                    || backup_live.machine_state.saved
+                    || snapshot_fingerprints(&backup_live)?.working != expected_target_fingerprint
+                    || verify_attachment_chains(
+                        &target_attachments,
+                        &backup_live.working_attachments,
+                    )
+                    .is_err()
+                {
+                    bail!("RECOVERY_EVIDENCE_CONFLICT: observed backup VM changed");
+                }
+                let source_live = stable_live_tree(backend.as_ref(), &context.vm_uuid)?;
+                if snapshot_fingerprints(&source_live)?.working != source_fingerprint {
+                    bail!("BACKUP_SOURCE_CHANGED: source changed before backup recovery commit");
+                }
+                let payload_directory = destination_root.join("manifest");
+                fs::create_dir_all(&payload_directory)?;
+                let config_copy = payload_directory.join("backup-config.vbox");
+                copy_file_with_retry(&settings_file, &config_copy, Duration::from_secs(30))?;
+                fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&config_copy)?
+                    .sync_all()?;
+                let mut payload_files =
+                    vec![backup_file_evidence(&destination_root, &config_copy)?];
+                for attachment in &target_attachments {
+                    if attachment.device_type != 3 {
+                        continue;
+                    }
+                    for medium in &attachment.medium_chain {
+                        let path = Path::new(&medium.location);
+                        if !path.starts_with(&destination_root) {
+                            bail!(
+                                "BACKUP_MEDIA_ESCAPE: cloned medium {} escaped destination root {}",
+                                path.display(),
+                                destination_root.display()
+                            );
+                        }
+                        payload_files.push(backup_file_evidence(&destination_root, path)?);
+                    }
+                }
+                payload_files.sort_by(|left, right| {
+                    left["relative_path"]
+                        .as_str()
+                        .cmp(&right["relative_path"].as_str())
+                });
+                payload_files
+                    .dedup_by(|left, right| left["relative_path"] == right["relative_path"]);
+                let manifest = json!({
+                    "schema_version":1,
+                    "project":source.project_id,
+                    "source_branch_id":context.branch_id,
+                    "source_branch_instance_id":context.instance.branch_instance_id,
+                    "source_vm_uuid":context.vm_uuid,
+                    "source_snapshot_uuid":source_snapshot.snapshot_uuid,
+                    "source_fingerprint":source_fingerprint,
+                    "failure_domain_contract":plan.get("failure_domain_contract"),
+                    "source_volume_failure_domain":plan.get("source_volume_failure_domain"),
+                    "destination_user_root":plan.get("destination_user_root"),
+                    "destination_root":destination_root,
+                    "destination_failure_domain":destination_failure_domain,
+                    "destination_volume_failure_domain":plan.get("destination_volume_failure_domain"),
+                    "physical_volume_separation":plan.get("physical_volume_separation"),
+                    "backup_machine_id":backup_machine_id,
+                    "backup_machine_name":backup_machine_name,
+                    "backup_settings_file":settings_file,
+                    "payload_files":payload_files,
+                    "clone_recovery_evidence":observed.payload,
+                });
+                let backup = self.store().create_snapshot_backup(
+                    &context.instance.branch_instance_id,
+                    &source_snapshot.snapshot_uuid,
+                    source_fingerprint,
+                    destination_failure_domain,
+                    &manifest,
+                    source_operation_id,
+                )?;
+                self.store().append_operation_event(
+                    &recovery_operation_id,
+                    "RECOVERY_COMMITTED",
+                    "snapshot_backup_observed_recovery_committed",
+                    &json!({
+                        "source_operation_id":source_operation_id,
+                        "backup":backup,
+                        "side_effect_repeated":false,
+                    }),
+                    Some(source_fingerprint),
+                    Some("snapshot-backup-observed-recovery-committed"),
+                )?;
+                return self.finish_snapshot_recovery_decision(
+                    &recovery_operation_id,
+                    &source,
+                    "RECOVERED_BACKUP_CREATED_UNVERIFIED",
+                    &json!({
+                        "backup":backup,
+                        "backup_machine_id":backup_machine_id,
+                        "destination_root":destination_root,
+                        "side_effect_repeated":false,
+                    }),
+                    &json!([format!(
+                        "winbranch snapshot backup verify {} --restore-drill --project {}",
+                        backup.backup_id, source.project_id
+                    )]),
+                );
+            }
+        }
+        if source.operation == "snapshot.backup.verify" && side_effect_requested {
+            let backup_id = required_request_string(&source.request, "backup_id")?;
+            if let Some(observed) = events
+                .iter()
+                .find(|event| event.checkpoint == "snapshot_backup_restore_drill_observed")
+                && observed.payload.get("backup_id").and_then(Value::as_str) == Some(backup_id)
+                && let Some(restore_drill) = observed.payload.get("restore_drill")
+            {
+                let stored = self
+                    .store()
+                    .snapshot_backup(backup_id)?
+                    .ok_or_else(|| anyhow!("snapshot backup {backup_id:?} does not exist"))?;
+                let backup = self.store().verify_snapshot_backup(
+                    backup_id,
+                    &stored.manifest,
+                    Some(restore_drill),
+                )?;
+                self.store().append_operation_event(
+                    &recovery_operation_id,
+                    "RECOVERY_COMMITTED",
+                    "snapshot_backup_restore_drill_recovery_committed",
+                    &json!({
+                        "source_operation_id":source_operation_id,
+                        "backup":backup,
+                        "restore_drill":restore_drill,
+                        "side_effect_repeated":false,
+                    }),
+                    Some(&stored.source_fingerprint),
+                    Some("snapshot-backup-restore-drill-recovery-committed"),
+                )?;
+                return self.finish_snapshot_recovery_decision(
+                    &recovery_operation_id,
+                    &source,
+                    "RECOVERED_BACKUP_RESTORE_DRILL",
+                    &json!({
+                        "backup":backup,
+                        "restore_drill":restore_drill,
+                        "side_effect_repeated":false,
+                    }),
+                    &json!([]),
+                );
             }
         }
         if source.operation == "snapshot.create" && side_effect_requested {
@@ -4180,13 +5339,102 @@ pub fn snapshot_fingerprints(report: &SnapshotTreeReport) -> Result<SnapshotFing
 
 fn stable_live_tree(backend: &dyn HypervisorBackend, vm_uuid: &str) -> Result<SnapshotTreeReport> {
     let first = backend.branch_snapshot_tree(vm_uuid)?;
-    let first_fingerprints = snapshot_fingerprints(&first)?;
+    ensure_snapshot_tree_limit(first.nodes.len(), "live")?;
     let second = backend.branch_snapshot_tree(vm_uuid)?;
+    ensure_snapshot_tree_limit(second.nodes.len(), "live")?;
+    stable_live_reads(first, second)
+}
+
+fn cold_snapshot_session_ready(live: &SnapshotTreeReport) -> bool {
+    live.machine_state.powered_off && !live.machine_state.saved && live.session_state_code == 1
+}
+
+fn delete_owned_machine_after_shutdown(
+    backend: &dyn HypervisorBackend,
+    spec: &OwnedMachineDeleteSpec,
+) -> Result<ProgressReport> {
+    for attempt in 1..=6 {
+        match backend.delete_owned_machine(spec) {
+            Ok(progress) => return Ok(progress),
+            Err(error) => {
+                if attempt == 6 || !owned_machine_cleanup_error_is_retryable(&error) {
+                    return Err(error);
+                }
+                thread::sleep(Duration::from_secs(2));
+            }
+        }
+    }
+    unreachable!("bounded owned-machine cleanup loop always returns")
+}
+
+fn owned_machine_cleanup_error_is_retryable(error: &anyhow::Error) -> bool {
+    let detail = format!("{error:#}");
+    detail.contains("0x80BB0007")
+        && (detail.contains("IMachine::Unregister") || detail.contains("IMachine::LockMachine"))
+}
+
+fn restore_drill_log_diagnostics(drill_directory: &Path) -> Option<String> {
+    let log = fs::read_to_string(drill_directory.join("Logs").join("VBox.log")).ok()?;
+    let mut selected = log
+        .lines()
+        .rev()
+        .filter(|line| {
+            let folded = line.to_ascii_lowercase();
+            folded.contains("error")
+                || folded.contains("fatal")
+                || folded.contains("verr_")
+                || folded.contains("guru")
+        })
+        .take(16)
+        .collect::<Vec<_>>();
+    selected.reverse();
+    let diagnostics = selected.join(" | ").chars().take(8_192).collect::<String>();
+    (!diagnostics.is_empty()).then_some(diagnostics)
+}
+
+fn virtualbox_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        path.strip_prefix(r"\\?\")
+            .unwrap_or(path.as_ref())
+            .to_owned()
+    }
+}
+
+fn stable_live_reads(
+    first: SnapshotTreeReport,
+    second: SnapshotTreeReport,
+) -> Result<SnapshotTreeReport> {
+    let first_fingerprints = snapshot_fingerprints(&first)?;
     let second_fingerprints = snapshot_fingerprints(&second)?;
     if first_fingerprints != second_fingerprints {
         bail!("UNSTABLE_LIVE_STATE: VirtualBox snapshot state changed between preflight reads");
     }
     Ok(second)
+}
+
+fn ensure_snapshot_tree_limit(node_count: usize, source: &str) -> Result<()> {
+    if node_count > MAX_SNAPSHOT_TREE_NODES {
+        bail!(
+            "SNAPSHOT_TREE_LIMIT_EXCEEDED: {source} tree has {node_count} nodes; the first release supports at most {MAX_SNAPSHOT_TREE_NODES} nodes and will not silently truncate or paginate mutation evidence"
+        );
+    }
+    Ok(())
+}
+
+fn snapshot_recovery_commit_checkpoint(checkpoint: &str) -> bool {
+    matches!(
+        checkpoint,
+        "snapshot_create_db_committed"
+            | "snapshot_checkout_pending_committed"
+            | "snapshot_materialization_verified"
+            | "snapshot_delete_tombstoned"
+            | "branch_clone_pending_committed"
+            | "snapshot_backup_manifest_committed"
+            | "snapshot_backup_verification_committed"
+    )
 }
 
 fn stable_unlocked_live_tree(
@@ -4197,16 +5445,16 @@ fn stable_unlocked_live_tree(
     let deadline = std::time::Instant::now() + timeout;
     loop {
         let first = stable_live_tree(backend, vm_uuid)?;
-        if first.session_state_code == 1 {
+        if cold_snapshot_session_ready(&first) {
             std::thread::sleep(Duration::from_millis(250));
             let second = stable_live_tree(backend, vm_uuid)?;
-            if second.session_state_code == 1 {
+            if cold_snapshot_session_ready(&second) {
                 return Ok(second);
             }
         }
         if std::time::Instant::now() >= deadline {
             bail!(
-                "UNSTABLE_LIVE_STATE: VirtualBox machine session did not become durably unlocked within {} seconds",
+                "UNSTABLE_LIVE_STATE: VirtualBox machine did not become durably PoweredOff/non-Saved/Unlocked within {} seconds",
                 timeout.as_secs()
             );
         }
@@ -4359,7 +5607,7 @@ impl NativeOrchestrator {
                         .and_then(Value::as_bool)
                 })
         };
-        Ok(json!({
+        let bundle = json!({
             "schema_version":1,
             "state":context.branch.state,
             "project_id":context.instance.project_id,
@@ -4374,8 +5622,48 @@ impl NativeOrchestrator {
             "guest_debug_enabled":context.branch.guest_debug_enabled,
             "guest_bcd_debug_enabled":guest_bcd_debug_enabled,
             "host_debugger_state":"STOPPED",
-        }))
+        });
+        ensure_snapshot_payload_secret_free(&bundle)?;
+        Ok(bundle)
     }
+}
+
+fn ensure_snapshot_payload_secret_free(value: &Value) -> Result<()> {
+    match value {
+        Value::Object(values) => {
+            for (key, value) in values {
+                let normalized = key.to_ascii_lowercase().replace(['-', ' '], "_");
+                if matches!(
+                    normalized.as_str(),
+                    "password"
+                        | "secret"
+                        | "token"
+                        | "access_token"
+                        | "refresh_token"
+                        | "private_key"
+                        | "client_private_key"
+                        | "server_private_key"
+                ) {
+                    bail!(
+                        "SNAPSHOT_SECRET_REJECTED: snapshot evidence cannot contain sensitive field {key:?}"
+                    );
+                }
+                ensure_snapshot_payload_secret_free(value)?;
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                ensure_snapshot_payload_secret_free(value)?;
+            }
+        }
+        Value::String(value) if value.contains("-----BEGIN PRIVATE KEY-----") => {
+            bail!(
+                "SNAPSHOT_SECRET_REJECTED: snapshot evidence cannot contain private key material"
+            );
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn working_node(report: &SnapshotTreeReport, fingerprints: &SnapshotFingerprints) -> Value {
@@ -4421,6 +5709,14 @@ fn required_request_string<'a>(request: &'a Value, field: &str) -> Result<&'a st
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| anyhow!("source operation request has no {field:?}"))
+}
+
+fn required_value_string<'a>(value: &'a Value, field: &str, subject: &str) -> Result<&'a str> {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| anyhow!("RECOVERY_EVIDENCE_CONFLICT: {subject} omitted {field}"))
 }
 
 fn validate_description(description: Option<&str>) -> Result<()> {
@@ -4668,7 +5964,33 @@ fn backup_file_evidence(root: &Path, path: &Path) -> Result<Value> {
     }))
 }
 
-fn failure_domain(path: &Path) -> Result<String> {
+fn copy_file_with_retry(source: &Path, destination: &Path, timeout: Duration) -> Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match fs::copy(source, destination) {
+            Ok(_) => return Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+                ) && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to freeze backup config {} as {}",
+                        source.display(),
+                        destination.display()
+                    )
+                });
+            }
+        }
+    }
+}
+
+fn volume_failure_domain(path: &Path) -> Result<String> {
     let canonical = fs::canonicalize(path)
         .with_context(|| format!("failed to resolve failure domain for {}", path.display()))?;
     let component = canonical
@@ -4676,6 +5998,19 @@ fn failure_domain(path: &Path) -> Result<String> {
         .next()
         .ok_or_else(|| anyhow!("path {} has no volume component", canonical.display()))?;
     Ok(component.as_os_str().to_string_lossy().to_string())
+}
+
+fn user_path_failure_domain(path: &Path) -> Result<String> {
+    let canonical = fs::canonicalize(path)
+        .with_context(|| format!("failed to resolve failure domain for {}", path.display()))?;
+    let normalized = canonical
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_lowercase();
+    if normalized.is_empty() {
+        bail!("backup failure-domain path is empty");
+    }
+    Ok(format!("user-path:{normalized}"))
 }
 
 fn verify_captured_guest_expected_state(
@@ -4985,6 +6320,116 @@ mod tests {
         BranchSnapshotNode, MachineStateInfo, MachineSummary, StorageMedium,
     };
 
+    fn unavailable_backend() -> Result<Box<dyn HypervisorBackend>> {
+        bail!("test backend unavailable")
+    }
+
+    #[test]
+    fn owned_machine_cleanup_retry_is_limited_to_virtualbox_unlock_races() {
+        assert!(owned_machine_cleanup_error_is_retryable(&anyhow!(
+            "IMachine::Unregister failed (HRESULT 0x80BB0007)"
+        )));
+        assert!(owned_machine_cleanup_error_is_retryable(&anyhow!(
+            "IMachine::LockMachine failed (HRESULT 0x80BB0007)"
+        )));
+        assert!(!owned_machine_cleanup_error_is_retryable(&anyhow!(
+            "ownership marker mismatch (HRESULT 0x80BB0007)"
+        )));
+        assert!(!owned_machine_cleanup_error_is_retryable(&anyhow!(
+            "IMachine::Unregister failed (HRESULT 0x80004005)"
+        )));
+    }
+
+    #[test]
+    fn restore_drill_diagnostics_select_only_relevant_log_lines() {
+        let directory = tempfile::tempdir().unwrap();
+        let logs = directory.path().join("Logs");
+        fs::create_dir(&logs).unwrap();
+        fs::write(
+            logs.join("VBox.log"),
+            "ordinary line\nVERR_NEM_VM_CREATE_FAILED\nanother line\nFatal error detail\n",
+        )
+        .unwrap();
+        let diagnostics = restore_drill_log_diagnostics(directory.path()).unwrap();
+        assert!(diagnostics.contains("VERR_NEM_VM_CREATE_FAILED"));
+        assert!(diagnostics.contains("Fatal error detail"));
+        assert!(!diagnostics.contains("ordinary line"));
+    }
+
+    #[test]
+    fn virtualbox_paths_remove_windows_verbatim_prefix_only_at_api_boundary() {
+        assert_eq!(
+            virtualbox_path(Path::new(r"\\?\C:\backup\vm.vbox")),
+            r"C:\backup\vm.vbox"
+        );
+        assert_eq!(
+            virtualbox_path(Path::new(r"\\?\UNC\server\share\vm.vbox")),
+            r"\\server\share\vm.vbox"
+        );
+        assert_eq!(
+            virtualbox_path(Path::new(r"C:\backup\vm.vbox")),
+            r"C:\backup\vm.vbox"
+        );
+    }
+
+    fn unavailable_reconcile_orchestrator() -> NativeOrchestrator {
+        let store = winbranch_state::StateStore::open_memory().unwrap();
+        store.save_project("lab", "recipe", &json!({})).unwrap();
+        let iso = store
+            .save_iso_fingerprint(winbranch_state::IsoFingerprint {
+                canonical_path: "C:\\fixture.iso",
+                size_bytes: 1,
+                sha256: "aa",
+                os_type_id: Some("Windows11_64"),
+                os_version: None,
+                os_flavor: None,
+                languages: None,
+                hints: None,
+                unattended_supported: Some(true),
+                images: &json!([]),
+                status: "READY",
+                last_error: None,
+            })
+            .unwrap();
+        store
+            .ensure_native_base(winbranch_state::NewNativeBase {
+                project_id: "lab",
+                base_id: "base",
+                spec_hash: "base-spec",
+                spec: &json!({}),
+                spec_source_path: "base.yaml",
+                vm_name: "base",
+                snapshot_name: "frozen-base",
+                iso_id: &iso.iso_id,
+                iso_sha256: &iso.sha256,
+                ownership_marker: "owned",
+            })
+            .unwrap();
+        store
+            .ensure_native_branch(NewNativeBranch {
+                project_id: "lab",
+                branch_id: "branch",
+                base_id: "base",
+                clone_name: "branch",
+                recipe_hash: "recipe",
+                kb_number: None,
+            })
+            .unwrap();
+        store
+            .set_native_branch_resources(
+                "lab",
+                "branch",
+                "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+                "cccccccc-cccc-cccc-cccc-cccccccccccc",
+                "dddddddd-dddd-dddd-dddd-dddddddddddd",
+                "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee",
+                "080027000001",
+            )
+            .unwrap();
+        NativeOrchestrator::new(store, ".", unavailable_backend)
+    }
+
     fn tree(
         nodes: Vec<BranchSnapshotNode>,
         current: Option<&str>,
@@ -5170,6 +6615,54 @@ mod tests {
     }
 
     #[test]
+    fn backend_unavailable_reconcile_is_unknown_repeatable_and_non_destructive() {
+        let orchestrator = unavailable_reconcile_orchestrator();
+        let before = orchestrator
+            .store()
+            .native_branch("lab", "branch")
+            .unwrap()
+            .unwrap();
+        let first = orchestrator
+            .snapshot_reconcile("lab", Some("branch"))
+            .unwrap();
+        let second = orchestrator
+            .snapshot_reconcile("lab", Some("branch"))
+            .unwrap();
+        assert_eq!(first.classification, ReconcileClassification::Unknown);
+        assert_eq!(second.classification, ReconcileClassification::Unknown);
+        assert!(first.materialization.is_none());
+        assert!(second.materialization.is_none());
+        assert_ne!(
+            first.observation.observation_id,
+            second.observation.observation_id
+        );
+        assert!(first.observation.working_fingerprint.is_none());
+        assert!(second.observation.working_fingerprint.is_none());
+        let after = orchestrator
+            .store()
+            .native_branch("lab", "branch")
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.vm_uuid, after.vm_uuid);
+        assert_eq!(before.state, after.state);
+        assert_eq!(before.snapshot_uuid, after.snapshot_uuid);
+        assert!(
+            orchestrator
+                .store()
+                .current_materialization(
+                    &orchestrator
+                        .store()
+                        .active_branch_instance("lab", "branch")
+                        .unwrap()
+                        .unwrap()
+                        .branch_instance_id
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn current_lineage_detection_distinguishes_sibling_leaf() {
         let root = BranchSnapshotNode {
             snapshot_id: "root".to_owned(),
@@ -5205,6 +6698,48 @@ mod tests {
         assert!(snapshot_is_current_ancestor(&report, "root"));
         assert!(snapshot_is_current_ancestor(&report, "b"));
         assert!(!snapshot_is_current_ancestor(&report, "a"));
+    }
+
+    #[test]
+    fn stable_double_read_rejects_a_concurrent_virtualbox_mutation() {
+        let first = tree(Vec::new(), None, false);
+        assert!(
+            !stable_live_reads(first.clone(), first.clone())
+                .unwrap()
+                .current_state_modified
+        );
+        let mut changed = first.clone();
+        changed.current_state_modified = true;
+        assert!(
+            stable_live_reads(first.clone(), changed)
+                .unwrap_err()
+                .to_string()
+                .contains("UNSTABLE_LIVE_STATE")
+        );
+        let mut changed_session = first.clone();
+        changed_session.session_state_code = 2;
+        assert!(
+            stable_live_reads(first, changed_session)
+                .unwrap_err()
+                .to_string()
+                .contains("UNSTABLE_LIVE_STATE")
+        );
+    }
+
+    #[test]
+    fn cold_snapshot_session_requires_powered_off_non_saved_and_unlocked() {
+        let ready = tree(Vec::new(), None, false);
+        assert!(cold_snapshot_session_ready(&ready));
+        let mut unlocking = ready.clone();
+        unlocking.session_state_code = 2;
+        assert!(!cold_snapshot_session_ready(&unlocking));
+        let mut running = ready.clone();
+        running.machine_state.powered_off = false;
+        running.machine_state.running = true;
+        assert!(!cold_snapshot_session_ready(&running));
+        let mut saved = ready;
+        saved.machine_state.saved = true;
+        assert!(!cold_snapshot_session_ready(&saved));
     }
 
     #[test]
@@ -5422,6 +6957,29 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_evidence_secret_canary_is_rejected_but_hashes_are_allowed() {
+        let safe = json!({
+            "token_configured":false,
+            "token_credential_id":"credential-reference-only",
+            "client_certificate_sha256":"a".repeat(64),
+            "server_private_key_sha256":"b".repeat(64),
+        });
+        ensure_snapshot_payload_secret_free(&safe).unwrap();
+        for sensitive in [
+            json!({"password":"WINBRANCH_SECRET_CANARY"}),
+            json!({"nested":{"access-token":"WINBRANCH_SECRET_CANARY"}}),
+            json!({"nested":[{"client_private_key":"WINBRANCH_SECRET_CANARY"}]}),
+            json!({"data":"-----BEGIN PRIVATE KEY-----\nWINBRANCH_SECRET_CANARY"}),
+        ] {
+            let error = ensure_snapshot_payload_secret_free(&sensitive)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("SNAPSHOT_SECRET_REJECTED"));
+            assert!(!error.contains("WINBRANCH_SECRET_CANARY"));
+        }
+    }
+
+    #[test]
     fn confirmation_disk_binding_excludes_volatile_free_bytes() {
         let first = DiskObservation {
             volume_path: "C:\\fixture".to_owned(),
@@ -5445,6 +7003,24 @@ mod tests {
     }
 
     #[test]
+    fn user_selected_backup_root_is_the_logical_failure_domain() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("backup-a");
+        let second = directory.path().join("backup-b");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        assert_eq!(
+            volume_failure_domain(&first).unwrap(),
+            volume_failure_domain(&second).unwrap()
+        );
+        let first_domain = user_path_failure_domain(&first).unwrap();
+        let second_domain = user_path_failure_domain(&second).unwrap();
+        assert!(first_domain.starts_with("user-path:"));
+        assert_ne!(first_domain, second_domain);
+        assert_eq!(first_domain, user_path_failure_domain(&first).unwrap());
+    }
+
+    #[test]
     fn verified_delete_evidence_advances_effective_fingerprint_without_new_head() {
         let mut materialization = verified_materialization("before-delete");
         let materialization_id = materialization.materialization_id.clone();
@@ -5462,5 +7038,151 @@ mod tests {
             materialization.verification_state,
             VerificationState::Verified
         );
+    }
+
+    #[test]
+    fn snapshot_tree_limit_is_explicit_and_never_silently_truncates() {
+        ensure_snapshot_tree_limit(200, "live").unwrap();
+        let error = ensure_snapshot_tree_limit(201, "live")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("SNAPSHOT_TREE_LIMIT_EXCEEDED"));
+        assert!(error.contains("201"));
+        assert!(error.contains("at most 200"));
+        assert!(error.contains("will not silently truncate"));
+    }
+
+    #[test]
+    fn clone_journal_covers_every_recoverable_commit_boundary() {
+        let source = include_str!("snapshot.rs");
+        let requested = source
+            .find("\"branch_clone_vbox_requested\"")
+            .expect("clone side-effect request checkpoint");
+        let observed = source
+            .find("\"branch_clone_vbox_observed\"")
+            .expect("clone VirtualBox observation checkpoint");
+        let bound = source
+            .find("\"branch_clone_resources_bound\"")
+            .expect("clone durable resource bind checkpoint");
+        let edge = source
+            .find("\"branch_clone_edge_committed\"")
+            .expect("clone edge checkpoint");
+        let pending = source
+            .find("\"branch_clone_pending_committed\"")
+            .expect("clone materialization checkpoint");
+        assert!(requested < observed && observed < bound && bound < edge && edge < pending);
+        let recovery = source
+            .find("\"branch_clone_bound_recovery_committed\"")
+            .expect("durably bound clone recovery checkpoint");
+        let quarantine = source
+            .find("\"QUARANTINED_MANUAL_ACTION\"")
+            .expect("partial target quarantine disposition");
+        assert!(recovery > pending);
+        assert!(quarantine > recovery);
+    }
+
+    #[test]
+    fn backup_hash_checkpoint_cannot_skip_a_requested_restore_drill() {
+        assert!(!snapshot_recovery_commit_checkpoint(
+            "snapshot_backup_hashes_verified"
+        ));
+        assert!(snapshot_recovery_commit_checkpoint(
+            "snapshot_backup_verification_committed"
+        ));
+        let source = include_str!("snapshot.rs");
+        let source = &source[source.find("pub fn snapshot_backup_verify").unwrap()..];
+        let requested = source
+            .find("\"snapshot_backup_restore_drill_requested\"")
+            .unwrap();
+        let observed = source
+            .find("\"snapshot_backup_restore_drill_observed\"")
+            .unwrap();
+        let committed = source
+            .find("\"snapshot_backup_verification_committed\"")
+            .unwrap();
+        assert!(requested < observed && observed < committed);
+        assert!(source.contains("\"RECOVERED_BACKUP_RESTORE_DRILL\""));
+        assert!(source.contains("\"side_effect_repeated\":false"));
+        assert!(source.contains("/WinBranch/BackupDrills"));
+        assert!(source.contains("delete_owned_machine"));
+        assert!(source.contains("\"drill_target_absent\""));
+    }
+
+    #[test]
+    fn snapshot_fault_matrix_has_requested_observed_and_committed_boundaries() {
+        let source = include_str!("snapshot.rs");
+        for checkpoints in [
+            [
+                "snapshot_create_vbox_requested",
+                "snapshot_create_vbox_observed",
+                "snapshot_create_db_committed",
+            ],
+            [
+                "snapshot_checkout_restore_requested",
+                "snapshot_checkout_restore_observed",
+                "snapshot_checkout_pending_committed",
+            ],
+            [
+                "snapshot_delete_vbox_requested",
+                "snapshot_delete_vbox_observed",
+                "snapshot_delete_tombstoned",
+            ],
+            [
+                "branch_clone_vbox_requested",
+                "branch_clone_vbox_observed",
+                "branch_clone_pending_committed",
+            ],
+            [
+                "snapshot_backup_full_clone_requested",
+                "snapshot_backup_full_clone_observed",
+                "snapshot_backup_manifest_committed",
+            ],
+            [
+                "snapshot_backup_restore_drill_requested",
+                "snapshot_backup_restore_drill_observed",
+                "snapshot_backup_verification_committed",
+            ],
+        ] {
+            let requested = source
+                .find(checkpoints[0])
+                .unwrap_or_else(|| panic!("missing requested checkpoint {}", checkpoints[0]));
+            let observed = source
+                .find(checkpoints[1])
+                .unwrap_or_else(|| panic!("missing observed checkpoint {}", checkpoints[1]));
+            let committed = source
+                .find(checkpoints[2])
+                .unwrap_or_else(|| panic!("missing commit checkpoint {}", checkpoints[2]));
+            assert!(
+                requested < observed && observed < committed,
+                "journal checkpoints are out of order: {checkpoints:?}"
+            );
+            assert!(!snapshot_recovery_commit_checkpoint(checkpoints[0]));
+            assert!(!snapshot_recovery_commit_checkpoint(checkpoints[1]));
+            assert!(snapshot_recovery_commit_checkpoint(checkpoints[2]));
+        }
+        let verify_requested = source
+            .find("snapshot_verify_guest_start_requested")
+            .unwrap();
+        let verify_committed = source.find("snapshot_materialization_verified").unwrap();
+        assert!(verify_requested < verify_committed);
+        assert!(snapshot_recovery_commit_checkpoint(
+            "snapshot_materialization_verified"
+        ));
+        let preserve_requested = source.find("snapshot_checkout_preserve_requested").unwrap();
+        let preserve_observed = source.find("snapshot_checkout_preserve_observed").unwrap();
+        let preserve_committed = source.find("snapshot_checkout_preserve_committed").unwrap();
+        assert!(preserve_requested < preserve_observed && preserve_observed < preserve_committed);
+        assert!(!snapshot_recovery_commit_checkpoint(
+            "snapshot_checkout_preserve_committed"
+        ));
+        let anchor_requested = source.find("branch_clone_anchor_requested").unwrap();
+        let anchor_observed = source.find("branch_clone_anchor_observed").unwrap();
+        let anchor_committed = source.find("branch_clone_anchor_committed").unwrap();
+        assert!(anchor_requested < anchor_observed && anchor_observed < anchor_committed);
+        assert!(source.contains("RESTARTED_FROM_COMMITTED_CLONE_ANCHOR"));
+        assert!(source.contains("\"anchor_side_effect_repeated\":false"));
+        let state_source = include_str!("../../state/src/snapshot.rs");
+        assert!(state_source.contains("WINBRANCH_TEST_ABORT_AFTER_OPERATION_EVENT"));
+        assert!(state_source.contains("std::process::abort()"));
     }
 }

@@ -145,17 +145,18 @@ release CLI로 보존 branch UUID `0021912f-bf3a-4568-b603-385fbf20d170`을 실�
 - clone target UART/NAT 격리, 새 VM/MAC/ownership과 `PENDING` 검증
 - snapshot-aware branch destroy의 read-only plan/hash, side-effect 직전 freshness 재검증과 durable instance/snapshot/materialization/artifact/clone edge/journal/receipt 보존
 - snapshot-derived ephemeral test, external result atomic commit, return-point restore/verify, disposable destroy와 quarantined-run recovery
-- 별도 failure-domain backup의 full-clone export, manifest/hash 재검증과 isolated restore-drill 구현
+- 사용자 지정 경로 failure-domain backup의 full-clone export, manifest/hash 재검증과 isolated restore-drill 구현
 
 ## Branch snapshot tree 자동 검증
 
 snapshot 구현 반영 후 기록된 release gate는 다음과 같다.
 
 - `cargo fmt --all -- --check`: 통과
-- `cargo test --workspace --all-targets`: 118 passed, 0 failed
+- `cargo test --workspace --all-targets`: 133 passed, 0 failed (debug/release 각각)
 - `cargo clippy --workspace --all-targets -- -D warnings`: 통과
-- state 계층에서 migration, case-insensitive name/tombstone, append-only materialization/head, journal idempotency/receipt hash, clone dependency release, backup hash binding, test-run terminal manifest와 destroy audit 검증
-- CLI에서 snapshot tree/clone/test/backup 명령 계약과 global project/state-db 배치 검증
+- state 계층에서 migration, case-insensitive name/tombstone, append-only materialization/head, journal idempotency/receipt hash, 실제 child process abort 후 durable event/lock, clone dependency release, backup hash binding, test-run terminal manifest와 destroy audit 검증
+- orchestrator에서 backend unavailable 반복 reconcile, stable double-read, 200-node 한도, clone/backup journal 경계와 비중복 recovery, secret canary 검증
+- CLI에서 snapshot tree/clone/test/backup 명령 계약, full topology human/JSON 출력과 global project/state-db 배치 검증
 
 실제 VirtualBox 7.2.6 인수 fixture:
 
@@ -167,19 +168,10 @@ snapshot 구현 반영 후 기록된 release gate는 다음과 같다.
 - historical `Branch-A`의 linked/full clone, source 불변, linked dependency 차단/해제와 full media 독립성 검증
 - linked depth 8 허용/9 거부, managed leaf medium merge와 plan-bound branch destroy receipt 검증
 - ephemeral test 성공과 의도적 실패 모두 외부 결과 확정 후 return point 복귀 및 disposable target destroy
-- 최종 canonical branch는 cold `PreTest`, materialization `VERIFIED`; disposable VM과 active clone dependency는 0
+- 최종 canonical branch는 cold `PreTest`, materialization `VERIFIED`; disposable VM과 active clone dependency는 0이며 검증용 full backup 두 개는 사용자 지정 backup root에 보존
 
-현재 canonical DB는 v15 migration과 `integrity_check=ok`, FK 위반 0을 통과했다. 최종 live 감사에는 project-owned base/canonical VM만 남고 disposable VM/path, active operation·resource lock과 active clone dependency는 0이다.
+현재 canonical DB는 v15 migration과 `integrity_check=ok`, FK 위반 0을 통과했다. 최종 live 감사에는 project-owned base/canonical VM과 보존된 full backup 두 개만 남고 disposable VM/path, 실행 VM, active operation·resource lock과 active clone dependency는 0이다.
 
-## Branch snapshot tree 잔여 제한
+## Branch snapshot tree 완료 상태
 
-정상 경로 구현과 위 인수 결과는 완료됐지만 snapshot feature 전체의 완료 정의는 아직 충족하지 않는다.
-
-- snapshot create/checkout/verify/reconcile/delete/clone/backup recovery dispatcher는 journal+live/durable evidence로 commit, 안전한 재실행 또는 quarantine을 결정한다. 각 VirtualBox progress 경계의 실제 process-kill matrix는 아직 부족하다.
-- reconcile의 전체 분류, matching incomplete create `RECOVERABLE` bind와 external `DRIFTED` append/dedup은 구현됐다. backend unavailable과 외부 mutation 실 VM matrix는 남아 있다.
-- operational collect/driver/screenshot artifact는 branch instance/snapshot/materialization/operation별 immutable provenance namespace를 사용한다.
-- checkout 후 restore가 되살린 UART/NAT와 host debugger/agent transport는 재격리하며 identity/KB/BCD/Guest Additions/LocalSystem agent readiness를 검증한다.
-- managed non-current leaf delete/merge와 plan-bound destroy는 검증됐고, clone partial-target process-kill과 concurrency 전체 matrix의 실물 증거가 부족하다.
-- host에 filesystem failure domain이 `C:` 하나뿐이어서 별도 volume backup과 isolated restore drill 실물 시험은 실행하지 못했다.
-
-남은 구현 순서와 완료 조건은 `SNAPSHOT_IMPLEMENTATION_PLAN.md`를 단일 기준으로 관리한다.
+`SNAPSHOT_IMPLEMENTATION_PLAN.md`의 75개 항목을 모두 구현·검증했다. 실제 VirtualBox process-kill, 외부 mutation, 사용자 지정 경로 full backup/hash/restore drill, mutation별 disk/working-set 계측과 임시 리소스 회수를 포함한다. 단일 C: 환경에서는 `physical_volume_separation=false`를 기록해 장치 장애 격리를 주장하지 않는다.

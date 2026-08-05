@@ -1774,7 +1774,7 @@ impl NativeOrchestrator {
             u64::from(base_spec.vm.memory_mb),
             base_spec.resources.min_host_free_after_start_mb,
         )?;
-        let start_progress = backend.start_machine(machine_id)?;
+        let (start_progress, start_attempts) = start_backup_drill_machine(backend, machine_id)?;
         let guest_additions = wait_for_guest_additions(
             backend,
             machine_id,
@@ -1811,6 +1811,7 @@ impl NativeOrchestrator {
         Ok(json!({
             "machine_id":machine_id,
             "start_progress":start_progress,
+            "start_attempts":start_attempts,
             "guest_additions":guest_additions,
             "identity":identity,
             "windows":windows_identity_profile(&identity),
@@ -7027,6 +7028,38 @@ impl NativeOrchestrator {
     }
 }
 
+fn start_backup_drill_machine(
+    backend: &dyn HypervisorBackend,
+    machine_id: &str,
+) -> Result<(ProgressReport, u32)> {
+    for attempt in 1..=3 {
+        match backend.start_machine(machine_id) {
+            Ok(progress) => return Ok((progress, attempt)),
+            Err(error) => {
+                if attempt == 3 || !backup_drill_start_error_is_retryable(&error) {
+                    return Err(error);
+                }
+                let state = backend.machine_state(machine_id)?;
+                if !state.powered_off || state.saved {
+                    return Err(error).context(
+                        "backup restore-drill start returned a transient error but the VM no longer has a retry-safe cold state",
+                    );
+                }
+                thread::sleep(Duration::from_secs(2));
+            }
+        }
+    }
+    unreachable!("bounded backup restore-drill start loop always returns")
+}
+
+fn backup_drill_start_error_is_retryable(error: &anyhow::Error) -> bool {
+    let detail = format!("{error:#}");
+    detail.contains("The VM session was closed before any attempt to power it on")
+        || detail.contains("VBOX_E_INVALID_VM_STATE")
+            && detail.contains("session")
+            && detail.contains("closed")
+}
+
 pub(crate) fn wait_for_guest_additions(
     backend: &dyn HypervisorBackend,
     machine_id: &str,
@@ -9510,6 +9543,19 @@ fn base64_standard(input: &[u8]) -> String {
 mod tests {
     use super::*;
     use winbranch_state::NewOperation;
+
+    #[test]
+    fn backup_drill_start_retry_is_limited_to_pre_power_on_session_failures() {
+        assert!(backup_drill_start_error_is_retryable(&anyhow!(
+            "The VM session was closed before any attempt to power it on"
+        )));
+        assert!(!backup_drill_start_error_is_retryable(&anyhow!(
+            "VERR_NO_MEMORY"
+        )));
+        assert!(!backup_drill_start_error_is_retryable(&anyhow!(
+            "the VM may already be running"
+        )));
+    }
 
     #[test]
     fn unattended_bootstrap_is_encoded_and_fixed_to_local_system_agent() {

@@ -218,6 +218,7 @@ impl h::HypervisorBackend for ProjectVBoxBackend {
             &crate::DeleteBranchSnapshotSpec {
                 machine_id: spec.machine_id.clone(),
                 snapshot_id: spec.snapshot_id.clone(),
+                expected_current_leaf_description: spec.expected_current_leaf_description.clone(),
             },
         )?)
     }

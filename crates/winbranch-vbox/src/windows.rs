@@ -430,6 +430,7 @@ pub struct SnapshotRestoreResult {
 pub struct DeleteBranchSnapshotSpec {
     pub machine_id: String,
     pub snapshot_id: String,
+    pub expected_current_leaf_description: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1412,14 +1413,25 @@ impl VirtualBox {
                     "target snapshot is absent from the live tree",
                 )
             })?;
-        if before.current_snapshot_id.as_deref() == Some(&snapshot_id)
-            || !target.child_snapshot_ids.is_empty()
-            || snapshot_is_ancestor(&before, &snapshot_id, before.current_snapshot_id.as_deref())
+        let deleting_current = before.current_snapshot_id.as_deref() == Some(&snapshot_id);
+        let current_leaf_cleanup_authorized = deleting_current
+            && spec
+                .expected_current_leaf_description
+                .as_deref()
+                .is_some_and(|expected| !expected.is_empty() && target.description == expected);
+        if !target.child_snapshot_ids.is_empty()
+            || (deleting_current && !current_leaf_cleanup_authorized)
+            || (!deleting_current
+                && snapshot_is_ancestor(
+                    &before,
+                    &snapshot_id,
+                    before.current_snapshot_id.as_deref(),
+                ))
         {
             return Err(VboxError::new(
                 "VirtualBox::delete_branch_snapshot",
                 -1,
-                "only a non-current leaf outside the current lineage may be deleted",
+                "only a non-current leaf outside the current lineage, or an explicitly matched current cleanup leaf, may be deleted",
             ));
         }
 
@@ -1433,13 +1445,18 @@ impl VirtualBox {
         drop(locked);
 
         let after = self.branch_snapshot_tree(&spec.machine_id)?;
+        let expected_current = if deleting_current {
+            target.parent_snapshot_id.as_deref()
+        } else {
+            before.current_snapshot_id.as_deref()
+        };
         if after.nodes.len().saturating_add(1) != before.nodes.len()
             || after
                 .nodes
                 .iter()
                 .any(|node| node.snapshot_id == snapshot_id)
-            || after.current_snapshot_id != before.current_snapshot_id
-            || after.current_state_modified != before.current_state_modified
+            || after.current_snapshot_id.as_deref() != expected_current
+            || (!deleting_current && after.current_state_modified != before.current_state_modified)
         {
             return Err(VboxError::new(
                 "IMachine::DeleteSnapshot verification",

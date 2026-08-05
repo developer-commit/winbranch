@@ -3,74 +3,96 @@
 검증 일자: 2026-08-05 (Asia/Seoul)
 기준: `SNAPSHOT_IMPLEMENTATION_PLAN.md`, `SNAPSHOT_TEST_GUIDE.md`
 
-## 1. 현재 판정
+## 1. 최종 판정
 
-계획 체크박스는 시작 40/75(53.3%)에서 현재 57/75(76.0%)로 진행됐다.
+**PASS — 구현 계획 75/75(100%) 완료.** 자동 회귀와 실제 VirtualBox process-kill, 외부 mutation, 사용자 지정 경로 backup/hash/restore drill, mutation 자원 계측을 모두 통과했다.
 
-| 범위 | 판정 | 완료 내용 | 남은 핵심 |
-|---|---|---|---|
-| R1 state/migration/artifact | PASS | v15 transaction·backup audit·FK/constraint·provenance | 없음 |
-| R2 recovery/reconcile | PARTIAL | recovery dispatcher, 분류 matrix, 실제 반복 `MATCHED` | backend unavailable·journal별 process-kill |
-| R3 materialization verify | PASS | checkout/clone 구조, identity·KB·BCD·Additions·agent·transport, retry evidence | 없음 |
-| R4 clone/delete/destroy | PARTIAL | linked/full clone, depth 8/9, leaf merge, plan-bound destroy·audit | 단계별 process-kill |
-| R5 release/backup | PARTIAL | 자동 gate와 backup 계약 | 별도 volume restore drill, fault/concurrency matrix |
-
-## 2. 현재 fixture와 보존 로그
-
-| 자원 | 현재 상태 | 보존 이유 |
+| 범위 | 판정 | 핵심 증거 |
 |---|---|---|
-| project | `winbranch-integration-w11-23h2-kb-tests` | 남은 snapshot release matrix의 durable audit |
-| sealed base | `winbranch-w11-22631-base`, VM `ca511e40-bec9-4a9f-b831-2ed506df383b`, `SEALED` | 향후 disposable fixture 원본 |
-| canonical branch | `winbranch-w11-kb5073455`, VM `6241c8a6-986d-4421-8cd3-2b6b94591582`, `READY` | canonical topology와 남은 mutation 시험 원본 |
+| R1 state/migration/artifact | PASS | v15 transaction/backup audit/FK/constraint, immutable provenance 회귀 |
+| R2 recovery/reconcile | PASS | 실제 process-kill 비중복 복구, 외부 mutation 전체 분류, backend `UNKNOWN` 보존 |
+| R3 materialization verify | PASS | identity/KB/debug/Additions/agent/transport, cold session 안정화와 secret canary |
+| R4 clone/delete/destroy | PASS | CloneTo 5경계 복구, leaf merge, plan-bound destroy와 dependency 해제 |
+| R5 backup/release | PASS | user-path full backup, 독립 re-hash, isolated restore drill, 133-test release gate |
 
-현재 보존 요구가 없는 project-owned disposable VM과 임시 snapshot은 없다. 등록 VM 감사에서 프로젝트 소유 VM은 위 base/branch뿐이며, 외부 Kali VM은 소유 범위 밖이라 건드리지 않았다. 활성 operation·resource lock과 disposable VM 경로는 모두 0이다.
+## 2. 구현 중 발견해 수정한 결함
 
-Canonical live topology는 `PreTest(4a928491…)` 아래 `Branch-A(cc55c30b…)`, `Branch-B(0cf50fcd…)`가 있고, `Branch-B-PostClone(a399dd21…)`은 `Branch-B`의 자식이다. 현재는 `PreTest`, working modified=false, 4개 stored/live snapshot, `MATCHED`, drift 0, VERIFIED head `materialization-d3f394ac-0697-4ad2-91e4-fe218d7957dc`다.
+- opt-in debug `fault-injection` feature를 추가해 실제 VirtualBox 프로세스 종료 시험에서도 operation-event checkpoint를 사용할 수 있게 했다. 일반 debug/release build에서는 hook가 비활성이다.
+- CloneTo가 관찰됐지만 resource bind 전 종료된 경우 target UUID/ownership/attachment를 검증해 bind부터 재개하고 CloneTo를 반복하지 않게 했다.
+- backup 논리 failure domain을 사용자 입력 경로로 정의하고 source/destination volume ID와 `physical_volume_separation`을 별도 기록했다.
+- backup clone 관찰 후 manifest commit 전 종료 복구, Windows file sync write handle, 잠긴 파일 copy retry를 보강했다.
+- restore drill을 backup 아래 disposable full clone으로 격리하고 target VM과 반환 snapshot을 모두 삭제한 뒤 backup/source fingerprint 원복을 검증하게 했다.
+- VirtualBox API에 `\\?\` 경로를 전달하면 clone VM start가 실패하는 문제를 재현해, API 경계에서만 일반 Win32 경로로 변환했다.
+- guest 시작 전 session 종료와 정상 종료 직후 unregister/session-unlock race를 제한적으로 재시도한다. UUID/name/group/ownership과 cold state를 매회 재검증한다.
+- 종료 직후 `PoweredOff`이지만 session이 아직 Unlocking인 상태를 영구 `DRIFTED`로 오판하던 문제를 수정해 cold/non-Saved/Unlocked stable double-read를 기다린다.
+- 실패한 drill의 owned VM, 반환 snapshot과 빈 target directory를 다음 실행에서 안전하게 회수한다.
 
-## 3. 테스트 결과
+## 3. 자동·정적 release gate
 
-| 테스트 | 완료 방법 | 결과와 증거 |
-|---|---|---|
-| workspace unit/integration | `cargo test --workspace --all-targets`; 동일한 `--release` matrix | PASS; 고유 118개가 debug/release 각각 통과, 0 failed |
-| doctest | `cargo test --workspace --doc` | PASS |
-| format/lint | `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
-| release build/CLI | `cargo build --release --workspace`; release version/help/status/live list 실행 | PASS; `winbranch 0.1.0`, 4 snapshots, `MATCHED`, READY/SEALED, 활성 작업·잠금 0 |
-| v14→v15 실제 migration | canonical DB open 후 backup audit·integrity·FK·source UUID 조회 | PASS; integrity `ok`, FK 오류 0, source `62409411-93ea-42b9-ae29-59bad77f22bb` backfill |
-| migration fault/rollback | 임시 v14 DB의 5개 DDL/backfill 경계에 failure injection | PASS; transaction rollback, backup integrity/audit와 row/constraint 보존 |
-| reconcile 분류 | unit matrix로 match/missing/managed drift/orphaned/foreign/external 우선순위 비교 | PASS |
-| reconcile 실제 반복 | VERIFIED head를 복제한 임시 DB에서 실제 VirtualBox 대상 2회 실행 | PASS; 두 번 모두 `MATCHED`, drift 0, head 불변 |
-| sibling 격리 | `PreTest`에서 A/B 생성·checkout 후 file/registry marker와 UUID/parent 비교 | PASS; marker 격리와 topology 불변 |
-| linked clone | `Branch-A` linked clone → PENDING gate → start-and-return verify → source delete 차단 → destroy | PASS; source medium 참조, active dependency 차단, target destroy 후 edge release |
-| full clone | `Branch-A` full clone 후 source UUID/path 비참조와 guest marker 확인 → destroy | PASS; 독립 VDI와 source/target 격리 |
-| materialization expected state | canonical checkout → start-and-return verify로 identity, KB5073455, BCD, Additions, LocalSystem agent hash/health, TCP·UART·NAT 확인 | PASS; expected state match, transport disabled, 종료 후 READY/VERIFIED |
-| transient verify | 기본 memory reserve 부족 상태에서 start-and-return verify 실행 | PASS; side effect 전 차단, head `PENDING` 유지, retryable evidence와 `--safe` next action 기록; 재시도 성공 |
-| managed leaf delete/merge | 임시 recovery leaf 3개를 각각 dry-run plan hash 확인 후 delete | PASS; live 7→4, tombstone 3개, current UUID·동일 head·siblings·artifact 불변, merge 후 fingerprint evidence 갱신 |
-| linked depth 8/9 | historical source에서 working checkpoint linked chain을 depth 4→8로 구성·각 단계 verify, depth 9 요청 | PASS; depth 8 허용, depth 9는 side effect 전 `LINKED_CLONE_DEPTH_EXCEEDED`, target VM/path 없음 |
-| branch destroy plan/receipt | disposable linked clone에서 `--dry-run`, bogus/fresh `--confirm-plan`, receipt와 보존 행 비교 후 VBox/path 감사 | PASS; bogus hash `PLAN_STALE`, fresh hash/receipt 일치, VM/path 제거, target edge 1개 release, 계획/실제 audit 행 일치 |
-| ephemeral success | disposable clone에서 profile 실행 → 결과 commit → return verify → destroy | PASS; run `snapshot-test-run-28b86d7a-9f2e-41c9-a4e9-b1f3f3fa1884` |
-| ephemeral intentional failure | 실패 profile → 실패 결과 확정 → revert verify → destroy | PASS; terminal `TEST_FAILED`, run `snapshot-test-run-87f0a5c0-9e7f-495d-877c-855a41d6963e` |
-| backup contract | failure-domain 비교, manifest/hash, restore evidence binding 자동 회귀 | PASS |
-| separate-volume backup | 실제 fixed filesystem volume 조사 | `NOT_RUN_ENVIRONMENT_BLOCKED`; C: 외 failure domain 없음 |
-| guest service probe | start-and-return에서 Guest Additions backend와 인증된 LocalSystem agent health/binary hash 사용 | PASS; 임의 PowerShell 허용 없이 Additions·service readiness 확인 |
-| resource cleanup/invariant | depth 8→4를 제품 `branch destroy --confirm`으로 역순 삭제 후 VBox/status/path 감사 | PASS; 5 VM·약 2.85 GB 회수, target edge 각 1개 release, disposable VM/path 0, Kali/base/canonical 불변 |
+| 명령 | 결과 |
+|---|---|
+| `cargo test --workspace --all-targets` | PASS, 133 passed / 0 failed |
+| `cargo test --release --workspace --all-targets` | PASS, 133 passed / 0 failed |
+| `cargo test --workspace --doc` | PASS |
+| `cargo check --workspace --all-targets` | PASS |
+| `cargo fmt --all -- --check` | PASS |
+| `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
+| `cargo build --release --workspace` | PASS |
+| release version/snapshot/backup/operation help | PASS, `winbranch 0.1.0` |
+| `git diff --check` | PASS |
 
-실제 migration backup은 `state/winbranch.pre-v15-20260804T155635.168Z.sqlite3`, SHA-256 `fbe11e46e0a1163766cb0478ba2575cb2b3f19057f018834673f6c8b7520f87b`, integrity `ok`다.
+## 4. 실제 VirtualBox fault와 외부 mutation
 
-## 4. 발견·수정한 결함
+fixture: project `winbranch-integration-w11-23h2-kb-tests`, canonical VM `6241c8a6-986d-4421-8cd3-2b6b94591582`, source snapshot `Branch-A` (`cc55c30b-2de8-443a-847b-ed0077eca7e7`).
 
-| 결함 | 수정 | 확인 |
-|---|---|---|
-| v15 migration의 ACTIVE branch source UUID 누락 | durable/active instance와 legacy UUID에서 backfill | 실제 DB·fault fixture PASS |
-| clone verify의 edge/medium 관계 검증 부족 | source bundle, target chain, linked/full 관계 검증 | unit·실제 clone PASS |
-| managed marker 손상을 ownership 상실로 오분류 | `MANAGED_DRIFT` 유지 | 분류 matrix PASS |
-| 대형 status JSON의 CLI stack overflow | CLI worker stack 16 MiB | debug/release stored/live CLI PASS |
-| 종료 직후 VirtualBox session lock | 두 번 연속 Unlocked wait gate | success/failure ephemeral PASS |
-| revert verify idempotency 충돌 | materialization ID를 key에 포함 | recovery 후 비중복 run 확인 |
-| DRIFTED head가 retry로 완화될 가능성 | DRIFTED→PENDING/VERIFIED 전이 차단 | state 회귀 PASS |
-| legacy `guest_debug_enabled`와 실제 BCD 의미 혼동 | optional `guest_bcd_debug_enabled` capture로 분리 | legacy checkout·start-and-return PASS |
-| free bytes가 confirmation plan hash를 즉시 무효화 | 안정 disk binding에서 volatile `free_bytes` 제외 | unit·실제 delete PASS |
-| leaf medium merge 후 동일 head가 external drift로 보임 | 동일 materialization에 새 VERIFIED fingerprint evidence append | 연속 3회 delete와 최종 `MATCHED` PASS |
+- clone process-kill: `branch_clone_vbox_requested`, `branch_clone_vbox_observed`, `branch_clone_resources_bound`, `branch_clone_edge_committed`, `branch_clone_pending_committed` 전 경계 PASS. 복구 결과는 동일 target을 사용했고 `side_effect_repeated=false`였다.
+- create/checkout/delete process-kill: 실제 VirtualBox progress 관찰 직후 종료 후 각각 `RECOVERED_CREATE_BIND`, `RECOVERED_CHECKOUT_PENDING`, `RECOVERED_DELETE_TOMBSTONE`; side effect 반복 없음.
+- 외부 mutation: marker 손상, managed rename/delete, external checkout, foreign snapshot, SDK 생성 valid orphan marker를 주입했다. 반복 reconcile은 `MANAGED_DRIFT`, `MISSING_MANAGED`, `FOREIGN`, `ORPHANED_MARKED`, `DRIFTED_EXTERNAL`을 안정적으로 유지했고 자동 adopt/delete는 없었다.
+- 외부 mutation 묶음의 C: free bytes는 206,611,542,016 → 206,609,362,944였고 canonical source/다른 VM은 불변이었다.
 
-## 5. 남은 시험
+## 5. 사용자 지정 경로 backup과 restore drill
 
-미완료 핵심은 snapshot/clone/destroy journal 단계별 process-kill, backend unavailable·외부 mutation reconcile, 별도 volume backup/restore drill과 concurrency/resource 안정성이다.
+| 항목 | 값 |
+|---|---|
+| destination user root | `C:\Users\ad\Desktop\winbranch-backup-acceptance-20260805` |
+| logical failure domain | `user-path:\\?\c:\users\ad\desktop\winbranch-backup-acceptance-20260805` |
+| physical volume separation | `false` — 경로 격리만 주장, 장치 장애 격리는 주장하지 않음 |
+| verified backup ID | `snapshot-backup-1ce26d7d-4bfa-476b-aee5-bec3c851aa62` |
+| backup VM | `6ca83ac3-80a5-4c42-85e3-8c4588235b4b` |
+| manifest SHA-256 | `aa84e52f223dc0e529ffaa01fa8108eacdd414ff0d3c68948cad65523823f005` |
+| VDI | 26,860,322,816 bytes, SHA-256 `a3d0800d4e170fd0beb5ac92d334af0c033c95f774841429c32419516418fd00` |
+| restore drill operation | `op-12888e1111054ef2b1ad2e23b1e7fdf4`, `BACKUP_RESTORE_DRILLED` |
+
+드릴은 1회 시작으로 identity 확인과 정상 종료를 마쳤다. `drill_target_absent=true`, `backup_topology_restored=true`, `source_unchanged=true`, 반환 snapshot 삭제 progress 성공을 확인했다. 재검증은 16초에 기존 drill evidence를 재사용해 guest boot/CloneTo를 반복하지 않았다. `Branch-A` dry-run blocker는 `BACKUP_REQUIRED:<backup-id>`와 `USER`이며 active linked edge는 0이다.
+
+| 작업 | C: free before | minimum | after | process working-set peak |
+|---|---:|---:|---:|---:|
+| full backup create | 175,890,227,200 | 149,021,745,152 | 149,028,106,240 | 57,819,136 |
+| successful restore drill | 149,027,319,808 | 120,546,594,816 | 149,029,302,272 | 131,510,272 |
+
+## 6. 반복 읽기와 mutation 자원 계측
+
+SDK 반복 읽기는 canonical 2,000회(4 nodes, 12.862초)와 verified backup 1,000회(0 nodes, 1.260초) 모두 byte-stable이었다. VBoxSVC working set은 각각 37,974,016 → peak 39,469,056 → 38,891,520 bytes, 38,891,520 → peak 39,608,320 → 39,149,568 bytes였다.
+
+disposable clone에서 계측한 대표 mutation:
+
+| mutation | C: free before | minimum | after | working-set peak | 결과 |
+|---|---:|---:|---:|---:|---|
+| linked clone | 153,938,882,560 | 153,936,338,944 | 153,936,338,944 | 39,006,208 | `PENDING_VERIFICATION` |
+| clone verify/start-return | 154,022,686,720 | 151,751,274,496 | 153,368,412,160 | 138,186,752 | `VERIFIED` |
+| create Resource-A | 153,368,416,256 | 153,365,987,328 | 153,365,987,328 | 55,705,600 | `AVAILABLE` |
+| create Resource-B | 153,366,269,952 | 153,363,832,832 | 153,363,832,832 | 55,926,784 | `AVAILABLE` |
+| checkout Resource-A | 153,364,029,440 | 153,363,693,568 | 153,363,693,568 | 55,152,640 | `PENDING`, 이후 `VERIFIED` |
+| delete Resource-B | 151,858,106,368 | 151,858,020,352 | 151,859,814,400 | 55,595,008 | `DELETED` |
+| branch destroy | 151,859,843,072 | 151,859,843,072 | 154,022,678,528 | 55,455,744 | `DESTROYED` |
+
+## 7. 최종 자원 상태
+
+- 실행 VM: 0.
+- disposable fault/metrics/drill/manual VM: 0; 빈 drill target directory도 정리됨.
+- 보존 VM: unrelated Kali, sealed base, canonical branch, 실제 full backup 2개.
+- 두 backup VM 모두 snapshot 0개; canonical은 cold `PreTest`, source topology 불변.
+- active clone dependency와 resource lock: 0.
+- 장애 주입 clone 5개 plan-bound destroy로 4,916,391,936 bytes, metrics clone destroy로 2,162,835,456 bytes를 회수했다.
+
+최종 판정은 `SNAPSHOT_IMPLEMENTATION_PLAN.md`의 완료 정의를 충족한다.

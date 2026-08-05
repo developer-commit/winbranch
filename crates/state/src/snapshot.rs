@@ -1234,6 +1234,45 @@ impl StateStore {
             .source_snapshot_uuid
             .map(normalize_uuid)
             .transpose()?;
+        if let Some(operation_id) = materialization.restored_by_operation_id {
+            let mut statement = self.connection.prepare(
+                "SELECT materialization_id FROM branch_materializations WHERE branch_instance_id=?1 AND origin=?2 AND restored_by_operation_id=?3 ORDER BY created_at,materialization_id",
+            )?;
+            let ids = statement
+                .query_map(
+                    params![
+                        materialization.branch_instance_id,
+                        materialization.origin.to_string(),
+                        operation_id
+                    ],
+                    |row| row.get::<_, String>(0),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            if ids.len() > 1 {
+                return Err(StateError::Invariant(format!(
+                    "operation {operation_id:?} already created multiple {} materializations for branch instance {}",
+                    materialization.origin, materialization.branch_instance_id
+                )));
+            }
+            if let Some(materialization_id) = ids.first() {
+                let existing = self.materialization(materialization_id)?.ok_or_else(|| {
+                    StateError::Invariant(
+                        "operation materialization disappeared during idempotency check".to_owned(),
+                    )
+                })?;
+                if existing.snapshot_uuid != snapshot_uuid
+                    || existing.source_snapshot_uuid != source_snapshot_uuid
+                    || existing.initial_verification_state != materialization.verification_state
+                    || existing.captured_lifecycle.as_deref() != materialization.captured_lifecycle
+                    || existing.working_fingerprint != materialization.working_fingerprint
+                {
+                    return Err(StateError::Invariant(format!(
+                        "operation {operation_id:?} attempted to reuse a materialization identity with different evidence"
+                    )));
+                }
+                return Ok(existing);
+            }
+        }
         let now = Utc::now().to_rfc3339();
         let transaction = self.connection.unchecked_transaction()?;
         transaction.execute(
@@ -1470,12 +1509,22 @@ impl StateStore {
             params![operation_id, now],
         )?;
         transaction.commit()?;
-        self.operation_events(operation_id)?
+        let event = self
+            .operation_events(operation_id)?
             .into_iter()
             .find(|event| event.sequence == sequence)
             .ok_or_else(|| {
                 StateError::Invariant("operation event disappeared after append".to_owned())
-            })
+            })?;
+        #[cfg(all(debug_assertions, any(test, feature = "fault-injection")))]
+        if std::env::var("WINBRANCH_TEST_ABORT_AFTER_OPERATION_EVENT")
+            .ok()
+            .as_deref()
+            == Some(checkpoint)
+        {
+            std::process::abort();
+        }
+        Ok(event)
     }
 
     pub fn operation_events(
@@ -1660,6 +1709,21 @@ impl StateStore {
             )));
         }
         let snapshot_uuid = normalize_uuid(source_snapshot_uuid)?;
+        if let Some(existing) = self.branch_clone_edge_for_target(target_branch_instance_id)? {
+            if existing.source_branch_instance_id != source_branch_instance_id
+                || existing.source_snapshot_uuid != snapshot_uuid
+                || existing.clone_mode != clone_mode
+                || existing.source_chain != *source_chain
+                || existing.target_chain != *target_chain
+                || existing.policy_version != policy_version
+                || existing.created_operation_id != created_operation_id
+            {
+                return Err(StateError::Invariant(format!(
+                    "clone target {target_branch_instance_id} is already bound to different durable evidence"
+                )));
+            }
+            return Ok(existing);
+        }
         let source_owned: bool = self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM branch_snapshots WHERE branch_instance_id=?1 AND snapshot_uuid=?2 AND availability='AVAILABLE')",
             params![source_branch_instance_id, snapshot_uuid],
@@ -3017,6 +3081,90 @@ mod tests {
         assert_eq!(pending.latest_verification_evidence, Some(evidence));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn operation_event_commit_survives_a_real_process_abort() {
+        const CHECKPOINT: &str = "snapshot_process_abort_boundary";
+        if let Some(database) = std::env::var_os("WINBRANCH_TEST_EVENT_ABORT_DB") {
+            let store = StateStore::open(std::path::Path::new(&database)).unwrap();
+            let request = serde_json::json!({"test":"event-abort"});
+            let operation = store
+                .begin_operation(
+                    crate::NewOperation {
+                        project_id: "process-abort",
+                        branch_id: Some("branch"),
+                        operation: "branch.clone.snapshot",
+                        request: &request,
+                        previous_lifecycle: Some("READY"),
+                        checkpoint: "accepted",
+                        owner_pid: std::process::id(),
+                        owner_process_started_at: None,
+                        owner_user_sid: Some("S-1-5-21-process-abort-test"),
+                        safe_state: "CHECK_STATUS_BEFORE_RETRY",
+                        cancellable: true,
+                    },
+                    &["project/process-abort/branch/branch".to_owned()],
+                )
+                .unwrap();
+            let _ = store.append_operation_event(
+                &operation.operation_id,
+                "SIDE_EFFECT_OBSERVED",
+                CHECKPOINT,
+                &serde_json::json!({"durable":true}),
+                Some("working-fingerprint"),
+                Some("process-abort-boundary"),
+            );
+            panic!("the debug fault hook did not abort the child process");
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.db");
+        drop(StateStore::open(&database).unwrap());
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "snapshot::tests::operation_event_commit_survives_a_real_process_abort",
+                "--nocapture",
+            ])
+            .env("WINBRANCH_TEST_EVENT_ABORT_DB", &database)
+            .env("WINBRANCH_TEST_ABORT_AFTER_OPERATION_EVENT", CHECKPOINT)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!status.success());
+
+        let store = StateStore::open(&database).unwrap();
+        let operation = store
+            .operations("process-abort", Some("branch"))
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("aborted child operation remains durable");
+        assert_eq!(operation.status, crate::OperationStatus::Running);
+        assert_eq!(operation.checkpoint, CHECKPOINT);
+        let events = store.operation_events(&operation.operation_id).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].checkpoint, CHECKPOINT);
+        assert_eq!(events[0].payload, serde_json::json!({"durable":true}));
+        assert_eq!(
+            store
+                .operation_resource_locks(&operation.operation_id)
+                .unwrap()
+                .len(),
+            1
+        );
+        store
+            .interrupt_operation(
+                &operation.operation_id,
+                "test cleanup after verified process abort",
+                "TEST_PROCESS_ABORT",
+                &serde_json::json!([]),
+            )
+            .unwrap();
+    }
+
     #[test]
     fn operation_journal_and_receipt_are_monotonic_idempotent_and_hashed() {
         let (store, _instance, operation) = fixture();
@@ -3358,6 +3506,60 @@ mod tests {
                 &operation,
             )
             .unwrap();
+        let repeated_edge = store
+            .record_branch_clone_edge(
+                &source_instance,
+                &target_instance.branch_instance_id,
+                snapshot_id,
+                "LINKED",
+                &serde_json::json!(["source"]),
+                &serde_json::json!(["target"]),
+                "policy",
+                &operation,
+            )
+            .unwrap();
+        assert_eq!(edge, repeated_edge);
+        let materialization = store
+            .append_materialization(NewMaterialization {
+                branch_instance_id: &target_instance.branch_instance_id,
+                snapshot_uuid: None,
+                source_snapshot_uuid: Some(snapshot_id),
+                origin: MaterializationOrigin::Clone,
+                verification_state: VerificationState::Pending,
+                captured_lifecycle: Some("READY"),
+                restored_by_operation_id: Some(&operation),
+                working_fingerprint: "clone-working",
+            })
+            .unwrap();
+        let repeated_materialization = store
+            .append_materialization(NewMaterialization {
+                branch_instance_id: &target_instance.branch_instance_id,
+                snapshot_uuid: None,
+                source_snapshot_uuid: Some(snapshot_id),
+                origin: MaterializationOrigin::Clone,
+                verification_state: VerificationState::Pending,
+                captured_lifecycle: Some("READY"),
+                restored_by_operation_id: Some(&operation),
+                working_fingerprint: "clone-working",
+            })
+            .unwrap();
+        assert_eq!(materialization, repeated_materialization);
+        assert!(
+            store
+                .append_materialization(NewMaterialization {
+                    branch_instance_id: &target_instance.branch_instance_id,
+                    snapshot_uuid: None,
+                    source_snapshot_uuid: Some(snapshot_id),
+                    origin: MaterializationOrigin::Clone,
+                    verification_state: VerificationState::Pending,
+                    captured_lifecycle: Some("READY"),
+                    restored_by_operation_id: Some(&operation),
+                    working_fingerprint: "conflicting-working",
+                })
+                .unwrap_err()
+                .to_string()
+                .contains("different evidence")
+        );
         assert_eq!(
             store
                 .branch_clone_edge_for_target(&target_instance.branch_instance_id)

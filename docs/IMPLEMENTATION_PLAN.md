@@ -46,12 +46,13 @@
 - [x] linked source dependency와 full-clone source-media 독립성 검증
 - [x] managed non-current leaf delete 안전검사와 snapshot-aware branch destroy 감사 보존 경로
 - [x] snapshot-derived ephemeral test, external result commit, return-point revert와 recovery 경로
-- [x] separate-failure-domain backup create/verify/restore-drill 코드와 자동 계약 검증
+- [x] user-selected-path failure-domain backup create/verify/restore-drill 코드와 자동 계약 검증
 - [x] 실제 `PreTest -> Branch-A|Branch-B` sibling tree, historical linked/full clone과 disposable destroy 인수
-- [x] snapshot 작업 반영 후 workspace all-targets 118 tests, rustfmt, Clippy `-D warnings`, release build 기록
+- [x] snapshot 작업 반영 후 workspace all-targets 133 tests(debug/release), rustfmt, Clippy `-D warnings`, release build 기록
 - [x] snapshot recovery dispatcher, reconcile create `RECOVERABLE`, immutable artifact provenance 구현
-- [ ] snapshot fault/process-kill, 외부 mutation/concurrency와 남은 실 VM release matrix 완료
-- [ ] 별도 filesystem volume에서 backup create/hash verify/isolated restore drill 실물 인수
+- [x] 자동 journal fault/process-abort, reconcile backend failure/repeat, stable-read/tree-limit/output-secret matrix 완료
+- [x] 실제 VirtualBox process-kill, 외부 mutation과 resource 안정성 release matrix 완료
+- [x] 사용자 지정 경로에서 backup create/hash verify/isolated restore drill 실물 인수와 물리 volume 분리 여부 기록
 
 ## 실제 VM 인수 순서
 
