@@ -7,16 +7,16 @@ use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     thread,
     time::Duration,
 };
 use winbranch_domain::{NativeBranchState, content_hash, sha256_file};
 use winbranch_hypervisor::{
     BranchCloneMode, BranchCloneResult, BranchSnapshotNode, CloneBranchSnapshotSpec,
-    DeleteBranchSnapshotSpec, GuestAdditionsInfo, HypervisorBackend, OwnedMachineDeleteSpec,
-    ProgressReport, RestoreBranchSnapshotSpec, SnapshotDeleteResult, SnapshotRestoreResult,
-    SnapshotTreeReport, StorageAttachment, TakeBranchSnapshotSpec,
+    DeleteBranchSnapshotSpec, GuestAdditionsInfo, HypervisorBackend, MachineStateInfo,
+    OwnedMachineDeleteSpec, ProgressReport, RestoreBranchSnapshotSpec, SnapshotDeleteResult,
+    SnapshotRestoreResult, SnapshotTreeReport, StorageAttachment, TakeBranchSnapshotSpec,
 };
 use winbranch_state::{
     BranchCloneEdgeRecord, BranchInstanceRecord, BranchInstanceStatus, ManagedSnapshotRecord,
@@ -32,6 +32,7 @@ const SNAPSHOT_POLICY_VERSION: &str = "snapshot-v1-chain8-disk15";
 const EXPECTED_GROWTH_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MINIMUM_FREE_AFTER_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 const MAX_SNAPSHOT_TREE_NODES: usize = 200;
+const SNAPSHOT_BACKUP_DELETE_POLICY_VERSION: &str = "snapshot-backup-delete-v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SnapshotFingerprints {
@@ -261,6 +262,69 @@ pub struct SnapshotBackupVerifyReport {
     pub backup: SnapshotBackupRecord,
     pub files_verified: Vec<Value>,
     pub restore_drill: Option<Value>,
+    pub receipt: OperationReceiptRecord,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SnapshotBackupUnbindPlan {
+    pub schema_version: u32,
+    pub project: String,
+    pub branch_id: String,
+    pub branch_instance_id: String,
+    pub backup_id: String,
+    pub snapshot_uuid: String,
+    pub backup_manifest_sha256: String,
+    pub backup_verified: bool,
+    pub backup_verified_at: Option<DateTime<Utc>>,
+    pub restore_drilled: bool,
+    pub restore_drill_sha256: Option<String>,
+    pub backup_protection_present: bool,
+    pub blockers: SnapshotDeleteBlockers,
+    pub plan_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SnapshotBackupUnbindReport {
+    pub schema_version: u32,
+    pub backup_id: String,
+    pub snapshot_uuid: String,
+    pub plan: SnapshotBackupUnbindPlan,
+    pub removed_reason: String,
+    pub blockers: SnapshotDeleteBlockers,
+    pub receipt: OperationReceiptRecord,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SnapshotBackupDeletePlan {
+    pub schema_version: u32,
+    pub policy_version: String,
+    pub project: String,
+    pub branch_id: String,
+    pub branch_instance_id: String,
+    pub backup_id: String,
+    pub snapshot_uuid: String,
+    pub backup_manifest_sha256: String,
+    pub destination_user_root: PathBuf,
+    pub destination_root: PathBuf,
+    pub backup_machine_id: String,
+    pub backup_machine_name: String,
+    pub expected_ownership_value: String,
+    pub machine_registered: bool,
+    pub machine_state: Option<MachineStateInfo>,
+    pub estimated_reclaimed_bytes: u64,
+    pub backup_protection_present: bool,
+    pub snapshot_blockers: SnapshotDeleteBlockers,
+    pub blockers: Vec<String>,
+    pub plan_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SnapshotBackupDeleteReport {
+    pub schema_version: u32,
+    pub plan: SnapshotBackupDeletePlan,
+    pub delete_progress: Option<ProgressReport>,
+    pub backup: SnapshotBackupRecord,
+    pub reclaimed_bytes: u64,
     pub receipt: OperationReceiptRecord,
 }
 
@@ -2257,7 +2321,7 @@ impl NativeOrchestrator {
                 "backup_required":backup_id,
             }),
             warnings: &json!([
-                "only the unscoped USER protection can be removed by snapshot unprotect"
+                "snapshot unprotect removes only USER; an exact BACKUP_REQUIRED binding requires snapshot backup unbind"
             ]),
             next_actions: &json!([format!(
                 "winbranch snapshot protections {} --branch {} --project {project}",
@@ -3774,6 +3838,487 @@ impl NativeOrchestrator {
             backup,
             files_verified,
             restore_drill: drill,
+            receipt,
+        })
+    }
+
+    pub fn snapshot_backup_unbind_plan(
+        &self,
+        project: &str,
+        backup_id: &str,
+    ) -> Result<SnapshotBackupUnbindPlan> {
+        let backup = self
+            .store()
+            .snapshot_backup(backup_id)?
+            .ok_or_else(|| anyhow!("snapshot backup {backup_id:?} does not exist"))?;
+        let instance = self
+            .store()
+            .branch_instance(&backup.branch_instance_id)?
+            .ok_or_else(|| anyhow!("backup source branch instance is missing"))?;
+        if instance.project_id != project {
+            bail!(
+                "backup {backup_id} belongs to project {}",
+                instance.project_id
+            );
+        }
+        if instance.status != BranchInstanceStatus::Active {
+            bail!(
+                "SNAPSHOT_BACKUP_SOURCE_INACTIVE: backup source branch instance is {}",
+                instance.status
+            );
+        }
+        let snapshot = self
+            .store()
+            .managed_snapshot(&backup.snapshot_uuid)?
+            .ok_or_else(|| anyhow!("backup source snapshot is missing"))?;
+        if snapshot.branch_instance_id != instance.branch_instance_id {
+            bail!("SNAPSHOT_BACKUP_BINDING_DRIFT: backup source branch instance changed");
+        }
+        if snapshot.availability != SnapshotAvailability::Available {
+            bail!(
+                "SNAPSHOT_UNAVAILABLE: backup binding target is {}",
+                snapshot.availability
+            );
+        }
+        let blockers = self
+            .store()
+            .snapshot_delete_blockers(&snapshot.snapshot_uuid)?;
+        let expected_reason = format!("BACKUP_REQUIRED:{backup_id}");
+        let backup_protection_present = blockers
+            .protection_reasons
+            .iter()
+            .any(|reason| reason == &expected_reason);
+        let restore_drill_sha256 = backup
+            .restore_drill
+            .as_ref()
+            .map(content_hash)
+            .transpose()?;
+        let plan_hash = content_hash(&json!({
+            "policy":"snapshot-backup-unbind-v1",
+            "project":project,
+            "branch_id":instance.branch_id,
+            "branch_instance_id":instance.branch_instance_id,
+            "backup_id":backup.backup_id,
+            "snapshot_uuid":snapshot.snapshot_uuid,
+            "backup_manifest_sha256":backup.manifest_sha256,
+            "backup_verified_at":backup.verified_at,
+            "restore_drill_sha256":restore_drill_sha256,
+            "backup_protection_present":backup_protection_present,
+            "blockers":blockers,
+        }))?;
+        Ok(SnapshotBackupUnbindPlan {
+            schema_version: 1,
+            project: project.to_owned(),
+            branch_id: instance.branch_id,
+            branch_instance_id: instance.branch_instance_id,
+            backup_id: backup.backup_id,
+            snapshot_uuid: snapshot.snapshot_uuid,
+            backup_manifest_sha256: backup.manifest_sha256,
+            backup_verified: backup.verified_at.is_some(),
+            backup_verified_at: backup.verified_at,
+            restore_drilled: backup.restore_drill.is_some(),
+            restore_drill_sha256,
+            backup_protection_present,
+            blockers,
+            plan_hash,
+        })
+    }
+
+    pub fn snapshot_backup_unbind(
+        &self,
+        project: &str,
+        backup_id: &str,
+        confirm_plan: &str,
+    ) -> Result<SnapshotBackupUnbindReport> {
+        let operation_id = self.active_operation_id()?;
+        let plan = self.snapshot_backup_unbind_plan(project, backup_id)?;
+        if confirm_plan != plan.plan_hash {
+            bail!("PLAN_STALE: expected --confirm-plan {}", plan.plan_hash);
+        }
+        if !plan.backup_protection_present {
+            bail!(
+                "SNAPSHOT_BACKUP_PROTECTION_ABSENT: no removable BACKUP_REQUIRED:{backup_id} protection exists"
+            );
+        }
+        self.store().append_operation_event(
+            &operation_id,
+            "INTENT",
+            "snapshot_backup_unbind_plan_verified",
+            &serde_json::to_value(&plan)?,
+            None,
+            Some("snapshot-backup-unbind-plan-verified"),
+        )?;
+        if !self.store().remove_backup_required_snapshot_protection(
+            &plan.snapshot_uuid,
+            backup_id,
+            &plan.blockers,
+        )? {
+            bail!("PLAN_STALE: BACKUP_REQUIRED binding changed before removal");
+        }
+        let blockers = self.store().snapshot_delete_blockers(&plan.snapshot_uuid)?;
+        let next_actions = if blockers.is_empty() {
+            json!([format!(
+                "winbranch snapshot delete {} --branch {} --dry-run --project {project}",
+                plan.snapshot_uuid, plan.branch_id
+            )])
+        } else {
+            json!([format!(
+                "winbranch snapshot protections {} --branch {} --project {project}",
+                plan.snapshot_uuid, plan.branch_id
+            )])
+        };
+        let request_hash = content_hash(&json!({
+            "project":project,
+            "backup_id":backup_id,
+            "snapshot_uuid":plan.snapshot_uuid,
+            "confirm_plan":confirm_plan,
+        }))?;
+        let receipt = self.store().create_operation_receipt(NewOperationReceipt {
+            operation_id: &operation_id,
+            outcome: "SUCCEEDED",
+            subject_status: "BACKUP_PROTECTION_UNBOUND",
+            request_hash: &request_hash,
+            plan_hash: Some(&plan.plan_hash),
+            before: &serde_json::to_value(&plan.blockers)?,
+            after: &serde_json::to_value(&blockers)?,
+            changes: &json!({
+                "removed_reason":"BACKUP_REQUIRED",
+                "reference_id":backup_id,
+                "snapshot_uuid":plan.snapshot_uuid,
+            }),
+            warnings: &json!(["backup record, backup files and source snapshot were preserved"]),
+            next_actions: &next_actions,
+        })?;
+        self.store().append_operation_event(
+            &operation_id,
+            "DB_COMMITTED",
+            "snapshot_backup_unbind_committed",
+            &json!({
+                "snapshot_uuid":plan.snapshot_uuid,
+                "removed_reason":"BACKUP_REQUIRED",
+                "reference_id":backup_id,
+                "blockers":blockers,
+                "receipt_id":receipt.receipt_id,
+            }),
+            None,
+            Some("snapshot-backup-unbind-committed"),
+        )?;
+        Ok(SnapshotBackupUnbindReport {
+            schema_version: 1,
+            backup_id: backup_id.to_owned(),
+            snapshot_uuid: plan.snapshot_uuid.clone(),
+            plan,
+            removed_reason: "BACKUP_REQUIRED".to_owned(),
+            blockers,
+            receipt,
+        })
+    }
+
+    pub fn snapshot_backup_delete_plan(
+        &self,
+        project: &str,
+        backup_id: &str,
+    ) -> Result<SnapshotBackupDeletePlan> {
+        let backup = self
+            .store()
+            .snapshot_backup(backup_id)?
+            .ok_or_else(|| anyhow!("snapshot backup {backup_id:?} does not exist"))?;
+        if backup.deleted_at.is_some() {
+            bail!("SNAPSHOT_BACKUP_DELETED: backup {backup_id} is already deleted");
+        }
+        let instance = self
+            .store()
+            .branch_instance(&backup.branch_instance_id)?
+            .ok_or_else(|| anyhow!("backup source branch instance is missing"))?;
+        if instance.project_id != project {
+            bail!(
+                "backup {backup_id} belongs to project {}",
+                instance.project_id
+            );
+        }
+        let manifest = &backup.manifest;
+        let manifest_project = backup_manifest_string(manifest, "project")?;
+        let manifest_instance = backup_manifest_string(manifest, "source_branch_instance_id")?;
+        let manifest_snapshot = backup_manifest_string(manifest, "source_snapshot_uuid")?;
+        if manifest_project != project
+            || manifest_instance != backup.branch_instance_id
+            || !manifest_snapshot.eq_ignore_ascii_case(&backup.snapshot_uuid)
+        {
+            bail!("SNAPSHOT_BACKUP_MANIFEST_DRIFT: source identity does not match the backup row");
+        }
+        let destination_user_root =
+            PathBuf::from(backup_manifest_string(manifest, "destination_user_root")?);
+        let destination_root = PathBuf::from(backup_manifest_string(manifest, "destination_root")?);
+        let destination_root = validate_backup_destination_root(
+            &destination_user_root,
+            &destination_root,
+            &backup.created_operation_id,
+        )?;
+        let destination_user_root =
+            fs::canonicalize(&destination_user_root).with_context(|| {
+                format!(
+                    "failed to canonicalize backup user root {}",
+                    destination_user_root.display()
+                )
+            })?;
+        let backup_machine_id = backup_manifest_string(manifest, "backup_machine_id")?.to_owned();
+        let backup_machine_name =
+            backup_manifest_string(manifest, "backup_machine_name")?.to_owned();
+        let backup_settings_file =
+            PathBuf::from(backup_manifest_string(manifest, "backup_settings_file")?);
+        if backup_settings_file.parent() != Some(destination_root.as_path()) {
+            bail!(
+                "SNAPSHOT_BACKUP_PATH_ESCAPE: settings file {} is not directly under {}",
+                backup_settings_file.display(),
+                destination_root.display()
+            );
+        }
+        validate_backup_payload_paths(manifest, &destination_root)?;
+
+        let expected_ownership_value =
+            format!("winbranch-backup/{project}/{}", backup.created_operation_id);
+        let backend = self.connect_backend()?;
+        let registered = backend
+            .list_machines()?
+            .into_iter()
+            .find(|machine| machine.id.eq_ignore_ascii_case(&backup_machine_id));
+        if registered
+            .as_ref()
+            .is_some_and(|machine| machine.name != backup_machine_name)
+        {
+            bail!("SNAPSHOT_BACKUP_IDENTITY_DRIFT: registered backup VM name changed");
+        }
+        let machine_registered = registered.is_some();
+        let machine_state = if machine_registered {
+            Some(backend.machine_state(&backup_machine_id)?)
+        } else {
+            None
+        };
+        let estimated_reclaimed_bytes = if destination_root.exists() {
+            backup_directory_size(&destination_root)?
+        } else {
+            0
+        };
+        let snapshot_blockers = self
+            .store()
+            .snapshot_delete_blockers(&backup.snapshot_uuid)?;
+        let expected_reason = format!("BACKUP_REQUIRED:{backup_id}");
+        let backup_protection_present = snapshot_blockers
+            .protection_reasons
+            .iter()
+            .any(|reason| reason == &expected_reason);
+        let mut blockers = Vec::new();
+        if backup_protection_present {
+            blockers.push(format!(
+                "SNAPSHOT_BACKUP_BOUND: run `snapshot backup unbind {backup_id} --dry-run` first"
+            ));
+        }
+        if machine_state
+            .as_ref()
+            .is_some_and(|state| (!state.powered_off && !state.aborted) || state.saved)
+        {
+            blockers.push(
+                "SNAPSHOT_BACKUP_NOT_COLD: deletion requires PoweredOff or Aborted, never Saved"
+                    .to_owned(),
+            );
+        }
+        if machine_registered && !destination_root.exists() {
+            blockers.push(
+                "SNAPSHOT_BACKUP_STORAGE_MISSING: registered backup VM has no owned destination root"
+                    .to_owned(),
+            );
+        }
+        let plan_hash = content_hash(&json!({
+            "policy_version":SNAPSHOT_BACKUP_DELETE_POLICY_VERSION,
+            "project":project,
+            "branch_id":instance.branch_id,
+            "branch_instance_id":instance.branch_instance_id,
+            "backup_id":backup.backup_id,
+            "snapshot_uuid":backup.snapshot_uuid,
+            "backup_manifest_sha256":backup.manifest_sha256,
+            "destination_user_root":destination_user_root,
+            "destination_root":destination_root,
+            "backup_machine_id":backup_machine_id,
+            "backup_machine_name":backup_machine_name,
+            "expected_ownership_value":expected_ownership_value,
+            "machine_registered":machine_registered,
+            "machine_state":machine_state,
+            "estimated_reclaimed_bytes":estimated_reclaimed_bytes,
+            "backup_protection_present":backup_protection_present,
+            "snapshot_blockers":snapshot_blockers,
+            "blockers":blockers,
+        }))?;
+        Ok(SnapshotBackupDeletePlan {
+            schema_version: 1,
+            policy_version: SNAPSHOT_BACKUP_DELETE_POLICY_VERSION.to_owned(),
+            project: project.to_owned(),
+            branch_id: instance.branch_id,
+            branch_instance_id: instance.branch_instance_id,
+            backup_id: backup.backup_id,
+            snapshot_uuid: backup.snapshot_uuid,
+            backup_manifest_sha256: backup.manifest_sha256,
+            destination_user_root,
+            destination_root,
+            backup_machine_id,
+            backup_machine_name,
+            expected_ownership_value,
+            machine_registered,
+            machine_state,
+            estimated_reclaimed_bytes,
+            backup_protection_present,
+            snapshot_blockers,
+            blockers,
+            plan_hash,
+        })
+    }
+
+    pub fn snapshot_backup_delete(
+        &self,
+        project: &str,
+        backup_id: &str,
+        confirm_plan: &str,
+    ) -> Result<SnapshotBackupDeleteReport> {
+        let operation_id = self.active_operation_id()?;
+        let plan = self.snapshot_backup_delete_plan(project, backup_id)?;
+        if confirm_plan != plan.plan_hash {
+            bail!("PLAN_STALE: expected --confirm-plan {}", plan.plan_hash);
+        }
+        if !plan.blockers.is_empty() {
+            bail!(
+                "SNAPSHOT_BACKUP_DELETE_BLOCKED: {}",
+                plan.blockers.join("; ")
+            );
+        }
+        self.store().append_operation_event(
+            &operation_id,
+            "INTENT",
+            "snapshot_backup_delete_plan_verified",
+            &serde_json::to_value(&plan)?,
+            Some(&plan.plan_hash),
+            Some("snapshot-backup-delete-plan-verified"),
+        )?;
+        let fresh_plan = self.snapshot_backup_delete_plan(project, backup_id)?;
+        if fresh_plan.plan_hash != plan.plan_hash {
+            bail!(
+                "PLAN_STALE: backup delete inputs changed before side effect; expected {}",
+                fresh_plan.plan_hash
+            );
+        }
+        self.store().append_operation_event(
+            &operation_id,
+            "SIDE_EFFECT_REQUESTED",
+            "snapshot_backup_delete_requested",
+            &json!({
+                "backup_id":backup_id,
+                "backup_machine_id":plan.backup_machine_id,
+                "destination_root":plan.destination_root,
+            }),
+            Some(&plan.plan_hash),
+            Some("snapshot-backup-delete-requested"),
+        )?;
+        let backend = self.connect_backend()?;
+        let delete_progress = if plan.machine_registered {
+            Some(delete_owned_machine_after_shutdown(
+                backend.as_ref(),
+                &OwnedMachineDeleteSpec {
+                    machine_id: plan.backup_machine_id.clone(),
+                    expected_name: plan.backup_machine_name.clone(),
+                    allowed_groups: vec!["/WinBranch/Backups".to_owned()],
+                    ownership_key: "WinBranch/Ownership".to_owned(),
+                    expected_ownership_value: plan.expected_ownership_value.clone(),
+                },
+            )?)
+        } else {
+            None
+        };
+        if backend
+            .list_machines()?
+            .iter()
+            .any(|machine| machine.id.eq_ignore_ascii_case(&plan.backup_machine_id))
+        {
+            bail!("SNAPSHOT_BACKUP_DELETE_INCOMPLETE: backup VM remains registered");
+        }
+        self.store().append_operation_event(
+            &operation_id,
+            "SIDE_EFFECT_OBSERVED",
+            "snapshot_backup_delete_observed",
+            &json!({
+                "backup_id":backup_id,
+                "backup_machine_id":plan.backup_machine_id,
+                "machine_registered":false,
+                "delete_progress":delete_progress,
+            }),
+            Some(&plan.plan_hash),
+            Some("snapshot-backup-delete-observed"),
+        )?;
+        if plan.destination_root.exists() {
+            backup_directory_size(&plan.destination_root)?;
+            fs::remove_dir_all(&plan.destination_root).with_context(|| {
+                format!(
+                    "failed to remove owned backup directory {}",
+                    plan.destination_root.display()
+                )
+            })?;
+        }
+        if plan.destination_root.exists() {
+            bail!("SNAPSHOT_BACKUP_DELETE_INCOMPLETE: backup directory remains");
+        }
+        let before = self
+            .store()
+            .snapshot_backup(backup_id)?
+            .ok_or_else(|| anyhow!("snapshot backup disappeared before tombstone"))?;
+        let request_hash = content_hash(&json!({
+            "project":project,
+            "backup_id":backup_id,
+            "confirm_plan":confirm_plan,
+        }))?;
+        let receipt = self.store().create_operation_receipt(NewOperationReceipt {
+            operation_id: &operation_id,
+            outcome: "SUCCEEDED",
+            subject_status: "BACKUP_DELETED",
+            request_hash: &request_hash,
+            plan_hash: Some(&plan.plan_hash),
+            before: &serde_json::to_value(&before)?,
+            after: &json!({
+                "backup_id":backup_id,
+                "machine_registered":false,
+                "destination_root_exists":false,
+            }),
+            changes: &json!({
+                "deleted_backup_machine_id":plan.backup_machine_id,
+                "deleted_destination_root":plan.destination_root,
+                "reclaimed_bytes":plan.estimated_reclaimed_bytes,
+            }),
+            warnings: &json!([
+                "the backup payload cannot be restored after this operation",
+                "source branch, snapshot tombstone, backup row and receipts are preserved as audit evidence"
+            ]),
+            next_actions: &json!([]),
+        })?;
+        let backup = self.store().mark_snapshot_backup_deleted(
+            backup_id,
+            &plan.backup_manifest_sha256,
+            &operation_id,
+            &receipt.receipt_id,
+        )?;
+        self.store().append_operation_event(
+            &operation_id,
+            "DB_COMMITTED",
+            "snapshot_backup_delete_committed",
+            &json!({
+                "backup_id":backup_id,
+                "delete_receipt_id":receipt.receipt_id,
+                "deleted_at":backup.deleted_at,
+            }),
+            Some(&plan.plan_hash),
+            Some("snapshot-backup-delete-committed"),
+        )?;
+        Ok(SnapshotBackupDeleteReport {
+            schema_version: 1,
+            reclaimed_bytes: plan.estimated_reclaimed_bytes,
+            plan,
+            delete_progress,
+            backup,
             receipt,
         })
     }
@@ -5740,6 +6285,156 @@ fn owned_machine_cleanup_error_is_retryable(error: &anyhow::Error) -> bool {
         && (detail.contains("IMachine::Unregister") || detail.contains("IMachine::LockMachine"))
 }
 
+fn backup_manifest_string<'a>(manifest: &'a Value, key: &str) -> Result<&'a str> {
+    manifest
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| anyhow!("SNAPSHOT_BACKUP_MANIFEST_INVALID: {key} is missing"))
+}
+
+fn validate_backup_destination_root(
+    user_root: &Path,
+    destination_root: &Path,
+    created_operation_id: &str,
+) -> Result<PathBuf> {
+    if !user_root.is_absolute() || !destination_root.is_absolute() {
+        bail!("SNAPSHOT_BACKUP_PATH_INVALID: backup roots must be absolute");
+    }
+    if !created_operation_id.starts_with("op-")
+        || !created_operation_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '-')
+    {
+        bail!("SNAPSHOT_BACKUP_OPERATION_INVALID: unsafe creation operation id");
+    }
+    let user_root = fs::canonicalize(user_root)
+        .with_context(|| format!("failed to canonicalize backup root {}", user_root.display()))?;
+    let expected = user_root
+        .join("winbranch-backups")
+        .join(created_operation_id);
+    if destination_root.exists() {
+        let destination_root = fs::canonicalize(destination_root).with_context(|| {
+            format!(
+                "failed to canonicalize backup destination {}",
+                destination_root.display()
+            )
+        })?;
+        let expected = fs::canonicalize(&expected).with_context(|| {
+            format!(
+                "backup destination is not the expected operation root {}",
+                expected.display()
+            )
+        })?;
+        if destination_root != expected {
+            bail!(
+                "SNAPSHOT_BACKUP_PATH_ESCAPE: {} is not the exact owned operation root {}",
+                destination_root.display(),
+                expected.display()
+            );
+        }
+        return Ok(destination_root);
+    }
+    let expected_parent = expected
+        .parent()
+        .ok_or_else(|| anyhow!("backup destination has no parent"))?;
+    let actual_parent = destination_root
+        .parent()
+        .ok_or_else(|| anyhow!("backup destination has no parent"))?;
+    let expected_parent = fs::canonicalize(expected_parent).with_context(|| {
+        format!(
+            "failed to canonicalize backup operation parent {}",
+            expected_parent.display()
+        )
+    })?;
+    let actual_parent = fs::canonicalize(actual_parent).with_context(|| {
+        format!(
+            "failed to canonicalize backup destination parent {}",
+            actual_parent.display()
+        )
+    })?;
+    if actual_parent != expected_parent
+        || destination_root
+            .file_name()
+            .and_then(|value| value.to_str())
+            != Some(created_operation_id)
+    {
+        bail!("SNAPSHOT_BACKUP_PATH_ESCAPE: absent destination is outside its owned root");
+    }
+    Ok(expected_parent.join(created_operation_id))
+}
+
+fn validate_backup_payload_paths(manifest: &Value, destination_root: &Path) -> Result<()> {
+    let payloads = manifest
+        .get("payload_files")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("SNAPSHOT_BACKUP_MANIFEST_INVALID: payload_files is missing"))?;
+    if payloads.is_empty() {
+        bail!("SNAPSHOT_BACKUP_MANIFEST_INVALID: payload_files is empty");
+    }
+    for payload in payloads {
+        let relative = backup_manifest_string(payload, "relative_path")?;
+        let relative = Path::new(relative);
+        if relative.is_absolute()
+            || !relative
+                .components()
+                .all(|component| matches!(component, std::path::Component::Normal(_)))
+        {
+            bail!(
+                "SNAPSHOT_BACKUP_PATH_ESCAPE: unsafe payload path {}",
+                relative.display()
+            );
+        }
+        let payload_path = destination_root.join(relative);
+        if payload_path.exists() {
+            let payload_path = fs::canonicalize(&payload_path)?;
+            if !payload_path.starts_with(destination_root) {
+                bail!(
+                    "SNAPSHOT_BACKUP_PATH_ESCAPE: payload {} escaped its owned root",
+                    payload_path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn backup_directory_size(directory: &Path) -> Result<u64> {
+    let metadata = fs::symlink_metadata(directory)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!(
+            "SNAPSHOT_BACKUP_PATH_UNSAFE: {} is not a regular directory",
+            directory.display()
+        );
+    }
+    let mut size = 0_u64;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            bail!(
+                "SNAPSHOT_BACKUP_PATH_UNSAFE: reparse/symlink entry {} is not reclaimable",
+                path.display()
+            );
+        }
+        let entry_size = if metadata.is_dir() {
+            backup_directory_size(&path)?
+        } else if metadata.is_file() {
+            metadata.len()
+        } else {
+            bail!(
+                "SNAPSHOT_BACKUP_PATH_UNSAFE: special entry {} is not reclaimable",
+                path.display()
+            );
+        };
+        size = size
+            .checked_add(entry_size)
+            .ok_or_else(|| anyhow!("backup directory size overflow"))?;
+    }
+    Ok(size)
+}
+
 fn restore_drill_log_diagnostics(drill_directory: &Path) -> Option<String> {
     let log = fs::read_to_string(drill_directory.join("Logs").join("VBox.log")).ok()?;
     let mut selected = log
@@ -6789,6 +7484,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn backup_delete_path_validation_is_operation_exact_and_counts_regular_files() {
+        let root = tempfile::tempdir().unwrap();
+        let backups = root.path().join("winbranch-backups");
+        let owned = backups.join("op-safe123");
+        fs::create_dir_all(owned.join("manifest")).unwrap();
+        fs::write(owned.join("disk.vdi"), b"disk").unwrap();
+        fs::write(owned.join("manifest").join("backup-config.vbox"), b"cfg").unwrap();
+        let validated =
+            validate_backup_destination_root(root.path(), &owned, "op-safe123").unwrap();
+        assert_eq!(backup_directory_size(&validated).unwrap(), 7);
+        assert!(
+            validate_backup_destination_root(root.path(), &owned, "op-other")
+                .unwrap_err()
+                .to_string()
+                .contains("expected operation root")
+        );
+        assert!(
+            validate_backup_payload_paths(
+                &json!({"payload_files":[{"relative_path":"..\\escape.vdi"}]}),
+                &validated,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("unsafe payload path")
+        );
+    }
+
     fn unavailable_reconcile_orchestrator() -> NativeOrchestrator {
         let store = winbranch_state::StateStore::open_memory().unwrap();
         store.save_project("lab", "recipe", &json!({})).unwrap();
@@ -7257,6 +7980,145 @@ mod tests {
             .map(|event| event.checkpoint)
             .collect::<Vec<_>>();
         assert!(unprotect_checkpoints.contains(&"snapshot_unprotect_committed".to_owned()));
+    }
+
+    #[test]
+    fn backup_unbind_is_plan_bound_and_removes_only_the_exact_backup_reason() {
+        let orchestrator = unavailable_reconcile_orchestrator();
+        let protect_operation = orchestrator
+            .store()
+            .begin_operation(
+                winbranch_state::NewOperation {
+                    project_id: "lab",
+                    branch_id: Some("branch"),
+                    operation: "snapshot.protect",
+                    request: &json!({}),
+                    previous_lifecycle: Some("PLANNED"),
+                    checkpoint: "accepted",
+                    owner_pid: 1,
+                    owner_process_started_at: Some(1),
+                    owner_user_sid: Some("sid"),
+                    safe_state: "NO_SIDE_EFFECTS_STARTED",
+                    cancellable: false,
+                },
+                &["project/lab/branch/branch/snapshots".to_owned()],
+            )
+            .unwrap();
+        orchestrator.set_active_operation(Some(protect_operation.operation_id.clone()));
+        let instance = orchestrator
+            .store()
+            .active_branch_instance("lab", "branch")
+            .unwrap()
+            .unwrap();
+        let snapshot_id = "11111111-1111-1111-1111-111111111111";
+        orchestrator
+            .store()
+            .insert_managed_snapshot(NewManagedSnapshot {
+                snapshot_uuid: snapshot_id,
+                branch_instance_id: &instance.branch_instance_id,
+                vm_uuid: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                parent_snapshot_uuid: None,
+                name: "BackupProtected",
+                vbox_name_at_create: "BackupProtected",
+                user_description: None,
+                role: SnapshotRole::Normal,
+                state_bundle: &json!({"state":"READY"}),
+                attachment_chains: &json!([]),
+                created_operation_id: &protect_operation.operation_id,
+            })
+            .unwrap();
+        let manifest = json!({
+            "destination_root":"C:\\backup\\fixture",
+            "payload_files":[{"relative_path":"disk.vdi","sha256":"aa"}],
+        });
+        let backup = orchestrator
+            .store()
+            .create_snapshot_backup(
+                &instance.branch_instance_id,
+                snapshot_id,
+                "source-fingerprint",
+                "user-path:c:/backup",
+                &manifest,
+                &protect_operation.operation_id,
+            )
+            .unwrap();
+        orchestrator
+            .store()
+            .verify_snapshot_backup(
+                &backup.backup_id,
+                &manifest,
+                Some(&json!({"identity_verified":true,"returned_state":"POWERED_OFF"})),
+            )
+            .unwrap();
+        let protected = orchestrator
+            .snapshot_protect("lab", Some("branch"), snapshot_id, Some(&backup.backup_id))
+            .unwrap();
+        assert!(
+            protected
+                .blockers
+                .protection_reasons
+                .contains(&format!("BACKUP_REQUIRED:{}", backup.backup_id))
+        );
+        orchestrator
+            .store()
+            .complete_operation(&protect_operation.operation_id, None)
+            .unwrap();
+
+        let unbind_operation = orchestrator
+            .store()
+            .begin_operation(
+                winbranch_state::NewOperation {
+                    project_id: "lab",
+                    branch_id: Some("branch"),
+                    operation: "snapshot.backup.unbind",
+                    request: &json!({"backup_id":backup.backup_id}),
+                    previous_lifecycle: Some("PLANNED"),
+                    checkpoint: "accepted",
+                    owner_pid: 1,
+                    owner_process_started_at: Some(1),
+                    owner_user_sid: Some("sid"),
+                    safe_state: "NO_SIDE_EFFECTS_STARTED",
+                    cancellable: false,
+                },
+                &[
+                    format!("snapshot-backup/{}", backup.backup_id),
+                    "project/lab/branch/branch/snapshots".to_owned(),
+                ],
+            )
+            .unwrap();
+        orchestrator.set_active_operation(Some(unbind_operation.operation_id.clone()));
+        let plan = orchestrator
+            .snapshot_backup_unbind_plan("lab", &backup.backup_id)
+            .unwrap();
+        assert!(plan.backup_protection_present);
+        assert!(plan.backup_verified);
+        assert!(plan.restore_drilled);
+        assert_eq!(plan.snapshot_uuid, snapshot_id);
+        let stale = orchestrator
+            .snapshot_backup_unbind("lab", &backup.backup_id, "stale-plan")
+            .unwrap_err()
+            .to_string();
+        assert!(stale.contains("PLAN_STALE"));
+
+        let report = orchestrator
+            .snapshot_backup_unbind("lab", &backup.backup_id, &plan.plan_hash)
+            .unwrap();
+        assert_eq!(report.removed_reason, "BACKUP_REQUIRED");
+        assert_eq!(report.blockers.protection_reasons, vec!["USER"]);
+        assert_eq!(report.receipt.subject_status, "BACKUP_PROTECTION_UNBOUND");
+        assert!(
+            orchestrator
+                .store()
+                .snapshot_backup(&backup.backup_id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            !orchestrator
+                .snapshot_backup_unbind_plan("lab", &backup.backup_id)
+                .unwrap()
+                .backup_protection_present
+        );
     }
 
     #[test]

@@ -444,6 +444,13 @@ CREATE TABLE schema_migration_audits (
 PRAGMA user_version = 15;
 "#;
 
+const MIGRATION_17: &str = r#"
+ALTER TABLE snapshot_backups ADD COLUMN deleted_at TEXT;
+ALTER TABLE snapshot_backups ADD COLUMN deleted_operation_id TEXT REFERENCES tasks(task_id) ON DELETE RESTRICT;
+ALTER TABLE snapshot_backups ADD COLUMN delete_receipt_id TEXT REFERENCES operation_receipts(receipt_id) ON DELETE RESTRICT;
+PRAGMA user_version = 17;
+"#;
+
 macro_rules! string_enum {
     ($name:ident { $($variant:ident => $value:literal),+ $(,)? }) => {
         #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -702,6 +709,9 @@ pub struct SnapshotBackupRecord {
     pub restore_drill: Option<Value>,
     pub created_operation_id: String,
     pub created_at: DateTime<Utc>,
+    pub deleted_at: Option<DateTime<Utc>>,
+    pub deleted_operation_id: Option<String>,
+    pub delete_receipt_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -756,6 +766,12 @@ pub struct NewOperationReceipt<'a> {
 impl StateStore {
     pub(crate) fn migrate_snapshot_v14(&self) -> Result<(), StateError> {
         self.connection.execute_batch(MIGRATION_14)?;
+        self.verify_snapshot_schema()?;
+        Ok(())
+    }
+
+    pub(crate) fn migrate_snapshot_v17(&self) -> Result<(), StateError> {
+        self.connection.execute_batch(MIGRATION_17)?;
         self.verify_snapshot_schema()?;
         Ok(())
     }
@@ -1856,7 +1872,7 @@ impl StateStore {
     ) -> Result<Option<SnapshotBackupRecord>, StateError> {
         self.connection
             .query_row(
-                "SELECT backup_id,branch_instance_id,snapshot_uuid,source_fingerprint,destination_failure_domain,manifest_json,manifest_sha256,verified_at,restore_drill_json,created_operation_id,created_at FROM snapshot_backups WHERE backup_id=?1",
+                "SELECT backup_id,branch_instance_id,snapshot_uuid,source_fingerprint,destination_failure_domain,manifest_json,manifest_sha256,verified_at,restore_drill_json,created_operation_id,created_at,deleted_at,deleted_operation_id,delete_receipt_id FROM snapshot_backups WHERE backup_id=?1",
                 [backup_id],
                 map_snapshot_backup,
             )
@@ -1894,6 +1910,11 @@ impl StateStore {
         let stored = self.snapshot_backup(backup_id)?.ok_or_else(|| {
             StateError::Invariant(format!("snapshot backup {backup_id:?} does not exist"))
         })?;
+        if stored.deleted_at.is_some() {
+            return Err(StateError::Invariant(format!(
+                "snapshot backup {backup_id:?} has been deleted"
+            )));
+        }
         let actual_hash = content_hash(manifest)?;
         if actual_hash != stored.manifest_sha256 || *manifest != stored.manifest {
             return Err(StateError::Invariant(format!(
@@ -1919,6 +1940,41 @@ impl StateStore {
         )?;
         self.snapshot_backup(backup_id)?.ok_or_else(|| {
             StateError::Invariant("snapshot backup disappeared after verification".to_owned())
+        })
+    }
+
+    pub fn mark_snapshot_backup_deleted(
+        &self,
+        backup_id: &str,
+        expected_manifest_sha256: &str,
+        deleted_operation_id: &str,
+        delete_receipt_id: &str,
+    ) -> Result<SnapshotBackupRecord, StateError> {
+        if expected_manifest_sha256.is_empty()
+            || deleted_operation_id.is_empty()
+            || delete_receipt_id.is_empty()
+        {
+            return Err(StateError::Invariant(
+                "backup deletion evidence must not be empty".to_owned(),
+            ));
+        }
+        let changed = self.connection.execute(
+            "UPDATE snapshot_backups SET deleted_at=?2,deleted_operation_id=?3,delete_receipt_id=?4 WHERE backup_id=?1 AND manifest_sha256=?5 AND deleted_at IS NULL",
+            params![
+                backup_id,
+                Utc::now().to_rfc3339(),
+                deleted_operation_id,
+                delete_receipt_id,
+                expected_manifest_sha256,
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StateError::Invariant(format!(
+                "snapshot backup {backup_id:?} changed before deletion commit"
+            )));
+        }
+        self.snapshot_backup(backup_id)?.ok_or_else(|| {
+            StateError::Invariant("snapshot backup disappeared after delete tombstone".to_owned())
         })
     }
 
@@ -2086,6 +2142,50 @@ impl StateStore {
         let removed = transaction.execute(
             "DELETE FROM snapshot_protection_reasons WHERE snapshot_uuid=?1 AND reason='USER' AND reference_id=''",
             [&snapshot_uuid],
+        )?;
+        transaction.commit()?;
+        Ok(removed == 1)
+    }
+
+    pub fn remove_backup_required_snapshot_protection(
+        &self,
+        snapshot_uuid: &str,
+        backup_id: &str,
+        expected_blockers: &SnapshotDeleteBlockers,
+    ) -> Result<bool, StateError> {
+        let snapshot_uuid = normalize_uuid(snapshot_uuid)?;
+        if backup_id.is_empty() {
+            return Err(StateError::Invariant(
+                "backup protection reference must not be empty".to_owned(),
+            ));
+        }
+        let transaction = self.connection.unchecked_transaction()?;
+        let protection_reasons = {
+            let mut protections = transaction.prepare(
+                "SELECT reason || CASE WHEN reference_id='' THEN '' ELSE ':' || reference_id END FROM snapshot_protection_reasons WHERE snapshot_uuid=?1 ORDER BY reason,reference_id",
+            )?;
+            protections
+                .query_map([&snapshot_uuid], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?
+        };
+        let active_linked_clone_edges = {
+            let mut edges = transaction.prepare(
+                "SELECT clone_edge_id FROM branch_clone_edges WHERE source_snapshot_uuid=?1 AND clone_mode='LINKED' AND dependency_state='ACTIVE' ORDER BY clone_edge_id",
+            )?;
+            edges
+                .query_map([&snapshot_uuid], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?
+        };
+        let current_blockers = SnapshotDeleteBlockers {
+            protection_reasons,
+            active_linked_clone_edges,
+        };
+        if &current_blockers != expected_blockers {
+            return Ok(false);
+        }
+        let removed = transaction.execute(
+            "DELETE FROM snapshot_protection_reasons WHERE snapshot_uuid=?1 AND reason='BACKUP_REQUIRED' AND reference_id=?2",
+            params![snapshot_uuid, backup_id],
         )?;
         transaction.commit()?;
         Ok(removed == 1)
@@ -2307,6 +2407,12 @@ fn map_snapshot_backup(row: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotBack
             .transpose()?,
         created_operation_id: row.get(9)?,
         created_at: parse_date(row.get(10)?)?,
+        deleted_at: row
+            .get::<_, Option<String>>(11)?
+            .map(parse_date)
+            .transpose()?,
+        deleted_operation_id: row.get(12)?,
+        delete_receipt_id: row.get(13)?,
     })
 }
 
@@ -2573,7 +2679,7 @@ mod tests {
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 16);
+        assert_eq!(version, 17);
         assert_eq!(store.foreign_key_violations().unwrap(), 0);
         let synchronous: u32 = store
             .connection
@@ -3047,6 +3153,35 @@ mod tests {
                 "USER:legacy-scoped-user",
             ]
         );
+        assert!(
+            !store
+                .remove_backup_required_snapshot_protection(snapshot_id, "backup-1", &expected)
+                .unwrap(),
+            "a stale blocker set must not authorize backup unbind"
+        );
+        let fresh = store.snapshot_delete_blockers(snapshot_id).unwrap();
+        assert!(
+            !store
+                .remove_backup_required_snapshot_protection(
+                    snapshot_id,
+                    "different-backup",
+                    &fresh,
+                )
+                .unwrap(),
+            "unbind must match the exact backup reference"
+        );
+        assert!(
+            store
+                .remove_backup_required_snapshot_protection(snapshot_id, "backup-1", &fresh)
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .snapshot_delete_blockers(snapshot_id)
+                .unwrap()
+                .protection_reasons,
+            vec!["ROLE:policy-baseline", "USER:legacy-scoped-user"]
+        );
     }
 
     #[test]
@@ -3428,6 +3563,53 @@ mod tests {
             )
             .unwrap_err();
         assert!(mismatch.to_string().contains("manifest mismatch"));
+        let receipt = store
+            .create_operation_receipt(NewOperationReceipt {
+                operation_id: &operation,
+                outcome: "SUCCEEDED",
+                subject_status: "BACKUP_DELETED",
+                request_hash: "request",
+                plan_hash: Some("plan"),
+                before: &serde_json::to_value(&verified).unwrap(),
+                after: &serde_json::json!({"deleted":true}),
+                changes: &serde_json::json!(["backup payload removed"]),
+                warnings: &serde_json::json!([]),
+                next_actions: &serde_json::json!([]),
+            })
+            .unwrap();
+        let deleted = store
+            .mark_snapshot_backup_deleted(
+                &backup.backup_id,
+                &backup.manifest_sha256,
+                &operation,
+                &receipt.receipt_id,
+            )
+            .unwrap();
+        assert!(deleted.deleted_at.is_some());
+        assert_eq!(
+            deleted.deleted_operation_id.as_deref(),
+            Some(operation.as_str())
+        );
+        assert_eq!(
+            deleted.delete_receipt_id.as_deref(),
+            Some(receipt.receipt_id.as_str())
+        );
+        let verify_deleted = store
+            .verify_snapshot_backup(&backup.backup_id, &manifest, None)
+            .unwrap_err();
+        assert!(verify_deleted.to_string().contains("has been deleted"));
+        assert!(
+            store
+                .mark_snapshot_backup_deleted(
+                    &backup.backup_id,
+                    &backup.manifest_sha256,
+                    &operation,
+                    &receipt.receipt_id,
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("changed before deletion commit")
+        );
     }
 
     #[test]

@@ -119,6 +119,8 @@ Reserve 우선순위는 invocation `--safe`, recipe `min_host_free_after_start_m
 
 KB selector는 Windows 10, Windows 11과 연도별 Windows Server family, release, build/UBR, x64/arm64/x86을 정규화한다. Candidate별 package type, product, release, architecture, preview/dynamic/.NET 제외와 GUID 유효성을 평가한다. 정확히 하나가 아니면 후보 원문과 거부 사유를 durable diagnostics에 남기고 `NEEDS_USER_ACTION`으로 중단한다.
 
+`kb select|reject`는 requested KB, recipe hash, guest identity와 정렬된 catalog candidate set의 approval fingerprint에 결정을 저장할 뿐 package side effect를 수행하지 않는다. `branch resume`이 installed state, prerequisite, live identity와 catalog를 다시 읽어 fingerprint를 재계산한다. Required prerequisite는 main KB decision 소비 전에 별도 결정적 선택, download/install, 선택적 reboot와 verify를 수행할 수 있다. 같은 fingerprint의 select는 persisted GUID를 operator override로 사용하고, reject는 해당 GUID를 제외한 뒤 결정적 필터를 다시 적용한다. Main candidate가 확정된 경우에만 download → single-MSU/size/SHA-256 검증 → install → 선택적 reboot → HotFix/package verify를 수행한다. Fingerprint가 변하면 과거 결정을 사용하지 않고 fresh deterministic selection 또는 새 `NEEDS_USER_ACTION`으로 전환한다.
+
 Guest agent는 LocalSystem allowlist operation만 수행한다. 제한된 branch PowerShell은 AST를 검사해 power/service control, nested shell, dynamic invocation과 WinBranch/Guest Additions control resource 변경을 차단한다.
 
 ## 5. Debug 구현과 책임 경계
@@ -190,6 +192,8 @@ Snapshot 완료 계획의 R1~R5 75개 항목은 모두 구현됐다.
 - 독립 re-hash와 isolated restore drill
 - source/destination volume과 `physical_volume_separation` 분리
 - hash+restore evidence가 있는 backup만 `BACKUP_REQUIRED` protection에 연결
+- `snapshot backup unbind`는 backup/snapshot identity, manifest/evidence hash와 전체 blocker set을 plan hash에 묶고 exact `BACKUP_REQUIRED:<backup-id>` row만 CAS로 제거한다. Backup record/files와 snapshot은 보존되며 source snapshot medium 회수는 별도의 snapshot delete plan/confirm에서 수행한다.
+- `snapshot backup delete`는 unbind된 backup에 대해 manifest identity, cold VM UUID/name, `/WinBranch/Backups` ownership/group, 생성 operation 전용 사용자 경로와 현재 blocker set을 `snapshot-backup-delete-v1` plan hash로 고정한다. Confirm은 adapter 재검증 뒤 full-clone VM/media와 exact operation directory를 제거하고, backup row에는 v17 `deleted_at`·delete operation/receipt tombstone을 보존한다. Source snapshot이 이미 tombstone이어도 독립적인 backup 회수가 가능하다.
 
 ## 7. 안전 불변식
 

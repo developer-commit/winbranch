@@ -149,9 +149,9 @@ impl StateStore {
         let connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 16 {
+        if version > 17 {
             return Err(StateError::Invariant(format!(
-                "state database schema v{version} is newer than this build supports (v16)"
+                "state database schema v{version} is newer than this build supports (v17)"
             )));
         }
         let migration_backup = if (1..15).contains(&version) {
@@ -267,6 +267,10 @@ impl StateStore {
         }
         if version < 16 {
             self.migrate_native_v16()?;
+            version = 16;
+        }
+        if version < 17 {
+            self.migrate_snapshot_v17()?;
         }
         Ok(())
     }

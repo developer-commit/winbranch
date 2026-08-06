@@ -12,8 +12,8 @@
 |---|---|
 | `cargo fmt --all -- --check` | PASS |
 | `cargo check --workspace --all-targets --jobs 1` | PASS |
-| `cargo test --workspace --all-targets --jobs 1` | PASS, 164 passed / 0 failed |
-| `cargo test --release --workspace --all-targets --jobs 1` | PASS, 164 passed / 0 failed |
+| `cargo test --workspace --all-targets --jobs 1` | PASS, 168 passed / 0 failed |
+| `cargo test --release --workspace --all-targets --jobs 1` | PASS, 168 passed / 0 failed |
 | `cargo test --workspace --doc --jobs 1` | PASS |
 | `cargo clippy --workspace --all-targets --all-features --jobs 1 -- -D warnings` | PASS |
 | `cargo build --release --workspace --jobs 1` | PASS |
@@ -88,7 +88,7 @@ Preflight 종료 조건:
 
 ### 3.1 State와 migration
 
-- v14→v15 backup, transaction rollback과 `integrity_check`
+- v14→v15 backup/transaction rollback과 v17 backup delete tombstone migration, `integrity_check`
 - FK/CHECK/unique constraint와 branch-ID reuse
 - managed name case-insensitive uniqueness와 tombstone 이름 재사용 금지
 - append-only materialization/head/verification/observation
@@ -96,6 +96,7 @@ Preflight 종료 조건:
 - 실제 child process abort 뒤 durable event와 lock recovery
 - clone dependency와 target destroy 해제
 - backup manifest/hash/restore evidence binding
+- backup delete manifest/VM/path plan binding, immutable receipt와 재삭제 거부
 - immutable artifact namespace와 legacy unscoped read-only 계약
 
 ### 3.2 Orchestrator와 snapshot
@@ -150,7 +151,7 @@ Preflight 종료 조건:
 | verify | cold structural와 start-and-return assurance, drift/retry evidence 분리 |
 | branch clone | source pin, linked/full 관계, cursor receipt, mandatory verify action |
 | snapshot delete | current/child/ancestor/protection/clone-edge blocker와 plan freshness |
-| snapshot protect | backup verify/drill 선검증과 blocker-set CAS unprotect |
+| snapshot protect | backup verify/drill 선검증, USER unprotect와 exact backup-ID CAS unbind |
 | snapshot test | disposable clone, result atomic commit, return point와 cleanup/recovery |
 | backup | user path failure domain, full clone, re-hash, isolated restore drill |
 | external mutation | foreign/orphaned/managed drift/external checkout을 자동 소유·삭제하지 않음 |
@@ -248,6 +249,14 @@ Disposable tree에 다음 변이를 각각 주입한다.
   --project winbranch-integration-w11-23h2-kb-tests
 & $wb snapshot backup verify <backup-id> --restore-drill `
   --project winbranch-integration-w11-23h2-kb-tests
+& $wb snapshot backup unbind <backup-id> --dry-run `
+  --project winbranch-integration-w11-23h2-kb-tests
+& $wb snapshot backup unbind <backup-id> --confirm-plan <hash> `
+  --project winbranch-integration-w11-23h2-kb-tests
+& $wb snapshot backup delete <backup-id> --dry-run `
+  --project winbranch-integration-w11-23h2-kb-tests
+& $wb snapshot backup delete <backup-id> --confirm-plan <hash> `
+  --project winbranch-integration-w11-23h2-kb-tests
 ```
 
 검증 항목:
@@ -259,6 +268,10 @@ Disposable tree에 다음 변이를 각각 주입한다.
 - drill target absence, backup topology 복원과 source fingerprint 불변
 - 같은 C:이면 `physical_volume_separation=false`이며 device-failure 격리를 주장하지 않음
 - hash verify와 restore drill이 모두 있어야 backup protection 연결 가능
+- stale plan과 다른 backup ID는 unbind 거부, exact `BACKUP_REQUIRED:<backup-id>`만 제거
+- unbind 뒤 backup record/files와 source snapshot은 보존되고 별도 snapshot delete plan이 source medium 회수를 담당
+- backup delete dry-run은 exact VM identity/ownership/group, cold state, manifest SHA와 생성 operation 전용 경로, 예상 회수량을 hash-bound하며 남은 `BACKUP_REQUIRED:<backup-id>`를 차단
+- backup delete confirm 뒤 VM registration과 exact operation directory는 사라지고 backup row의 delete tombstone/receipt 및 source snapshot audit은 보존
 
 ## 6. Debug 책임 경계 인수
 
@@ -322,6 +335,11 @@ winbranch debug host status
 | manifest SHA-256 | `aa84e52f223dc0e529ffaa01fa8108eacdd414ff0d3c68948cad65523823f005` |
 | VDI | 26,860,322,816 bytes, SHA-256 `a3d0800d4e170fd0beb5ac92d334af0c033c95f774841429c32419516418fd00` |
 | restore drill | `BACKUP_RESTORE_DRILLED`, target absent/source unchanged |
+| protection unbind | `receipt-70a2c270-1757-4a3b-bb1f-c0b7b1761569`, exact backup reason 제거 |
+| source leaf 회수 | `receipt-024e0917-500f-4788-805b-b5d67fa54168`, `Branch-A` tombstone/live·VDI absent |
+| verified backup 회수 | plan `78af4ce668bbe8aa022bc215cbdbd98a56b90240c062865cbd04388189317fd7`, `receipt-6e063c22-7842-49af-b78e-09da458ac9ae` |
+| recovered failed-create backup 회수 | `snapshot-backup-c100c1f7-648f-4387-b5df-f428b789a8c1`, plan `51b51affa891fd9e719a25fda138774114d50f647a8d386e1c34fe0b3bd332db`, `receipt-9a9ee93b-eed7-43f1-8340-25ee92f7615b` |
+| backup payload 회수량 | 53,720,665,128 logical bytes; C: available space +53,720,043,520 bytes |
 
 ### 7.3 Resource와 cleanup
 
@@ -329,7 +347,10 @@ winbranch debug host status
 - Disposable fault/metrics/drill/test VM: 0
 - Active clone dependency와 resource lock: 0
 - Canonical source는 cold `PreTest`, materialization `VERIFIED`
-- Unrelated VM, sealed base, canonical branch와 검증용 full backup 보존
+- Unrelated VM, sealed base, canonical branch와 backup audit tombstone/receipt 보존
+- `Branch-A`의 `BACKUP_REQUIRED`를 plan-bound unbind한 뒤 leaf와 differencing VDI를 회수했으며 live tree/DB는 `MATCHED`
+- 제품 관리 full backup VM 2개와 exact operation directory 2개를 plan-bound delete로 회수했다. 두 VM UUID와 경로는 부재하고, 상위 사용자 지정 root는 보존되며 파일/operation directory는 0개다.
+- 삭제 후 두 backup ID의 재삭제 dry-run은 `SNAPSHOT_BACKUP_DELETED`로 거부됐고 source VM `6241c8a6-986d-4421-8cd3-2b6b94591582`는 계속 등록돼 있다.
 - Fault clone 5개에서 4,916,391,936 bytes, metrics clone에서 2,162,835,456 bytes 회수
 - Snapshot UX overwrite 인수의 disposable VM/media 3,625,983,776 bytes 회수
 

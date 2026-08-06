@@ -11057,6 +11057,19 @@ mod tests {
                 .and_then(Value::as_str),
             Some("superseded package")
         );
+        assert_eq!(
+            rejected.get("safe_state").and_then(Value::as_str),
+            Some("NO_PACKAGE_DOWNLOADED_OR_INSTALLED")
+        );
+        let rejected_state = orchestrator
+            .store()
+            .native_branch("lab", "kb-branch")
+            .unwrap()
+            .unwrap()
+            .kb_state
+            .unwrap();
+        assert_eq!(valid_kb_rejections(&rejected_state, "fingerprint").len(), 1);
+        assert!(valid_kb_rejections(&rejected_state, "changed-fingerprint").is_empty());
         let selected = orchestrator
             .kb_select(
                 "lab",
@@ -11069,6 +11082,10 @@ mod tests {
                 .pointer("/selected_candidate/Guid")
                 .and_then(Value::as_str),
             Some("973bc97f-8215-4d9a-b488-129df47e7a6d")
+        );
+        assert_eq!(
+            selected.pointer("/next_actions/0").and_then(Value::as_str),
+            Some("winbranch branch resume kb-branch --project lab")
         );
         let stored = orchestrator
             .store()

@@ -394,16 +394,16 @@ enum KbCommand {
         #[arg(long)]
         branch: Option<String>,
     },
-    /// Approve exactly one GUID from the persisted candidate set.
+    /// Approve one persisted GUID for this fingerprint; `branch resume` may install it.
     Select {
         /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
         branch: Option<String>,
-        /// Exact GUID from the persisted eligible candidate set.
+        /// Exact GUID from the persisted candidate set; this is an explicit operator override.
         #[arg(long)]
         guid: String,
     },
-    /// Permanently reject one GUID for the current identity/catalog fingerprint.
+    /// Reject one GUID for this fingerprint; `branch resume` re-evaluates the remainder.
     Reject {
         /// Branch display ID; defaults to the interactive project cursor.
         #[arg(long)]
@@ -458,9 +458,9 @@ enum BranchCommand {
         #[arg(long)]
         no_use: bool,
     },
-    /// Resume an existing branch from its persisted recipe and resources.
+    /// Resume persisted work; a KB decision can trigger download, install, reboot, and verify.
     Resume {
-        /// Existing incomplete branch display ID.
+        /// Existing incomplete or NEEDS_USER_ACTION branch display ID.
         branch_id: String,
     },
     /// Safely abandon an incomplete branch while explicitly choosing resource retention.
@@ -809,6 +809,28 @@ enum SnapshotBackupCommand {
         /// Boot an isolated disposable full-copy target, verify it, stop it, and remove it.
         #[arg(long)]
         restore_drill: bool,
+    },
+    /// Release one exact BACKUP_REQUIRED binding without deleting the backup or snapshot.
+    Unbind {
+        /// Backup identifier named by the BACKUP_REQUIRED protection.
+        backup_id: String,
+        /// Print the fingerprint-bound binding-removal plan without changing SQLite state.
+        #[arg(long, conflicts_with = "confirm_plan")]
+        dry_run: bool,
+        /// Fresh plan hash authorizing removal of only BACKUP_REQUIRED:<BACKUP_ID>.
+        #[arg(long, value_name = "HASH", conflicts_with = "dry_run")]
+        confirm_plan: Option<String>,
+    },
+    /// Permanently remove one unbound backup VM and its owned payload directory.
+    Delete {
+        /// Backup identifier returned by snapshot backup create.
+        backup_id: String,
+        /// Print the identity-, ownership-, state-, and path-bound deletion plan.
+        #[arg(long, conflicts_with = "confirm_plan")]
+        dry_run: bool,
+        /// Fresh plan hash authorizing deletion of exactly this owned backup.
+        #[arg(long, value_name = "HASH", conflicts_with = "dry_run")]
+        confirm_plan: Option<String>,
     },
 }
 
@@ -1808,6 +1830,44 @@ fn run() -> Result<()> {
                         &backup_id,
                         restore_drill,
                     )?),
+                    SnapshotBackupCommand::Unbind {
+                        backup_id,
+                        dry_run,
+                        confirm_plan,
+                    } => {
+                        if dry_run {
+                            print(&orchestrator.snapshot_backup_unbind_plan(project, &backup_id)?)
+                        } else if let Some(confirm_plan) = confirm_plan {
+                            print(&orchestrator.snapshot_backup_unbind(
+                                project,
+                                &backup_id,
+                                &confirm_plan,
+                            )?)
+                        } else {
+                            bail!(
+                                "snapshot backup unbind requires --dry-run or --confirm-plan HASH"
+                            )
+                        }
+                    }
+                    SnapshotBackupCommand::Delete {
+                        backup_id,
+                        dry_run,
+                        confirm_plan,
+                    } => {
+                        if dry_run {
+                            print(&orchestrator.snapshot_backup_delete_plan(project, &backup_id)?)
+                        } else if let Some(confirm_plan) = confirm_plan {
+                            print(&orchestrator.snapshot_backup_delete(
+                                project,
+                                &backup_id,
+                                &confirm_plan,
+                            )?)
+                        } else {
+                            bail!(
+                                "snapshot backup delete requires --dry-run or --confirm-plan HASH"
+                            )
+                        }
+                    }
                 },
             },
             Command::Agent {
@@ -2503,9 +2563,6 @@ fn command_read_semantics(command: &Command) -> &'static str {
         } => "pure-state-read",
         Command::Doctor
         | Command::Status { .. }
-        | Command::Branch {
-            command: BranchCommand::Identity { .. },
-        }
         | Command::Snapshot {
             command:
                 SnapshotCommand::List { live: true, .. }
@@ -2549,10 +2606,18 @@ fn command_read_semantics(command: &Command) -> &'static str {
             command:
                 SnapshotCommand::Checkout { dry_run: true, .. }
                 | SnapshotCommand::Delete { dry_run: true, .. }
-                | SnapshotCommand::Unprotect { dry_run: true, .. },
+                | SnapshotCommand::Unprotect { dry_run: true, .. }
+                | SnapshotCommand::Backup {
+                    command:
+                        SnapshotBackupCommand::Unbind { dry_run: true, .. }
+                        | SnapshotBackupCommand::Delete { dry_run: true, .. },
+                },
         } => "live-probe-no-persist",
         Command::Iso {
             command: IsoCommand::Scan | IsoCommand::Register { .. },
+        }
+        | Command::Branch {
+            command: BranchCommand::Identity { .. },
         }
         | Command::Snapshot {
             command: SnapshotCommand::Reconcile { .. },
@@ -3245,7 +3310,12 @@ fn tracked_operation_spec(
             | SnapshotCommand::Checkout { dry_run: true, .. }
             | SnapshotCommand::Delete { dry_run: true, .. }
             | SnapshotCommand::Protections { .. }
-            | SnapshotCommand::Unprotect { dry_run: true, .. } => return Ok(None),
+            | SnapshotCommand::Unprotect { dry_run: true, .. }
+            | SnapshotCommand::Backup {
+                command:
+                    SnapshotBackupCommand::Unbind { dry_run: true, .. }
+                    | SnapshotBackupCommand::Delete { dry_run: true, .. },
+            } => return Ok(None),
             SnapshotCommand::Create {
                 name,
                 branch,
@@ -3469,6 +3539,99 @@ fn tracked_operation_spec(
                     previous_lifecycle: None,
                     resource_keys,
                     cancellable: *restore_drill,
+                }
+            }
+            SnapshotCommand::Backup {
+                command:
+                    SnapshotBackupCommand::Unbind {
+                        backup_id,
+                        dry_run: false,
+                        confirm_plan,
+                    },
+            } => {
+                let backup = store.snapshot_backup(backup_id)?.ok_or_else(|| {
+                    anyhow::anyhow!("snapshot backup {backup_id:?} does not exist")
+                })?;
+                let instance = store
+                    .branch_instance(&backup.branch_instance_id)?
+                    .ok_or_else(|| anyhow::anyhow!("backup source branch instance is missing"))?;
+                if instance.project_id != project {
+                    bail!(
+                        "backup {backup_id} belongs to project {}",
+                        instance.project_id
+                    );
+                }
+                TrackedOperationSpec {
+                    project_id: project.to_owned(),
+                    branch_id: Some(instance.branch_id),
+                    operation: "snapshot.backup.unbind",
+                    request: json!({
+                        "backup_id":backup_id,
+                        "confirm_plan":confirm_plan,
+                    }),
+                    previous_lifecycle: None,
+                    resource_keys: vec![
+                        format!("snapshot-backup/{backup_id}"),
+                        format!(
+                            "project/{project}/branch-instance/{}/snapshots",
+                            instance.branch_instance_id
+                        ),
+                    ],
+                    cancellable: false,
+                }
+            }
+            SnapshotCommand::Backup {
+                command:
+                    SnapshotBackupCommand::Delete {
+                        backup_id,
+                        dry_run: false,
+                        confirm_plan,
+                    },
+            } => {
+                let backup = store.snapshot_backup(backup_id)?.ok_or_else(|| {
+                    anyhow::anyhow!("snapshot backup {backup_id:?} does not exist")
+                })?;
+                if backup.deleted_at.is_some() {
+                    bail!("SNAPSHOT_BACKUP_DELETED: backup {backup_id} is already deleted");
+                }
+                let instance = store
+                    .branch_instance(&backup.branch_instance_id)?
+                    .ok_or_else(|| anyhow::anyhow!("backup source branch instance is missing"))?;
+                if instance.project_id != project {
+                    bail!(
+                        "backup {backup_id} belongs to project {}",
+                        instance.project_id
+                    );
+                }
+                let mut resource_keys = vec![format!("snapshot-backup/{backup_id}")];
+                if let Some(machine_id) = backup
+                    .manifest
+                    .get("backup_machine_id")
+                    .and_then(Value::as_str)
+                {
+                    resource_keys.push(format!("vm/{machine_id}"));
+                }
+                if let Some(destination_root) = backup
+                    .manifest
+                    .get("destination_root")
+                    .and_then(Value::as_str)
+                {
+                    resource_keys.push(format!(
+                        "backup-destination/{}",
+                        content_hash(&json!(destination_root))?
+                    ));
+                }
+                TrackedOperationSpec {
+                    project_id: project.to_owned(),
+                    branch_id: Some(instance.branch_id),
+                    operation: "snapshot.backup.delete",
+                    request: json!({
+                        "backup_id":backup_id,
+                        "confirm_plan":confirm_plan,
+                    }),
+                    previous_lifecycle: None,
+                    resource_keys,
+                    cancellable: false,
                 }
             }
         },
@@ -4037,6 +4200,16 @@ fn cli_error_next_actions(
         "SNAPSHOT_DELETE_PROTECTED" | "SNAPSHOT_DELETE_CLONE_DEPENDENCY" | "SNAPSHOT_PROTECTED" => {
             actions.push(format!("winbranch snapshot protections <SNAPSHOT> {branch_args}").trim().to_owned());
             actions.push(format!("winbranch snapshot unprotect <SNAPSHOT> --dry-run {branch_args}").trim().to_owned());
+            if let Some(backup_id) = backup_required_reference_from_message(message) {
+                actions.push(
+                    format!(
+                        "winbranch snapshot backup unbind {backup_id} --dry-run{}",
+                        project.map_or(String::new(), |project| format!(" --project {project}"))
+                    )
+                    .trim()
+                    .to_owned(),
+                );
+            }
         }
         "SNAPSHOT_TREE_LIMIT_EXCEEDED" => {
             actions.push(format!("winbranch snapshot current {branch_args}").trim().to_owned());
@@ -4111,6 +4284,16 @@ fn key_value_from_message<'a>(message: &'a str, key: &str) -> Option<&'a str> {
         .split_whitespace()
         .find_map(|part| part.strip_prefix(&prefix))
         .map(|value| value.trim_matches(|character: char| matches!(character, ',' | ';')))
+}
+
+fn backup_required_reference_from_message(message: &str) -> Option<&str> {
+    let tail = message.split_once("BACKUP_REQUIRED:")?.1;
+    let end = tail
+        .find(|character: char| {
+            !(character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'))
+        })
+        .unwrap_or(tail.len());
+    (end != 0).then_some(&tail[..end])
 }
 
 fn operation_error_is_retryable(error_code: &str) -> bool {
@@ -4705,7 +4888,12 @@ fn command_uses_virtualbox(command: &Command) -> bool {
                 | SnapshotCommand::Reconcile { .. }
                 | SnapshotCommand::Delete { .. }
                 | SnapshotCommand::Test { .. }
-                | SnapshotCommand::Backup { .. },
+                | SnapshotCommand::Backup {
+                    command:
+                        SnapshotBackupCommand::Create { .. }
+                        | SnapshotBackupCommand::Verify { .. }
+                        | SnapshotBackupCommand::Delete { .. },
+                },
         }
         | Command::Agent { .. }
         | Command::Status { .. }
@@ -4760,6 +4948,9 @@ fn command_uses_virtualbox(command: &Command) -> bool {
                 | SnapshotCommand::Protect { .. }
                 | SnapshotCommand::Protections { .. }
                 | SnapshotCommand::Unprotect { .. }
+                | SnapshotCommand::Backup {
+                    command: SnapshotBackupCommand::Unbind { .. },
+                }
                 | SnapshotCommand::TestRecover { .. },
         }
         | Command::Use { .. }
@@ -5587,6 +5778,125 @@ fn snapshot_operation_summary(object: &serde_json::Map<String, Value>) -> Option
         return Some(lines.join("\n"));
     }
 
+    if object.contains_key("backup_id")
+        && object.get("policy_version").and_then(Value::as_str) == Some("snapshot-backup-delete-v1")
+        && object.contains_key("plan_hash")
+        && !object.contains_key("receipt")
+    {
+        let blockers = object
+            .get("blockers")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut lines = vec![
+            "Snapshot backup delete plan (no changes made)".to_owned(),
+            format!(
+                "Project / branch: {} / {}",
+                string_at(object.get("project"), "-"),
+                string_at(object.get("branch_id"), "-")
+            ),
+            format!("Backup: {}", string_at(object.get("backup_id"), "-")),
+            format!(
+                "Owned VM: {} ({})  registered={}",
+                string_at(object.get("backup_machine_name"), "-"),
+                string_at(object.get("backup_machine_id"), "-"),
+                object
+                    .get("machine_registered")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            ),
+            format!(
+                "Owned path: {}",
+                string_at(object.get("destination_root"), "-")
+            ),
+            format!(
+                "Estimated reclaim: {} bytes",
+                object
+                    .get("estimated_reclaimed_bytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            ),
+            format!(
+                "BACKUP_REQUIRED binding present: {}",
+                object
+                    .get("backup_protection_present")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            ),
+            format!("Plan hash: {}", string_at(object.get("plan_hash"), "-")),
+        ];
+        for blocker in &blockers {
+            lines.push(format!(
+                "Blocked: {}",
+                blocker.as_str().unwrap_or("unknown blocker")
+            ));
+        }
+        if blockers.is_empty() {
+            lines.push(format!(
+                "Next: winbranch snapshot backup delete {} --confirm-plan {} --project {}",
+                string_at(object.get("backup_id"), "<BACKUP_ID>"),
+                string_at(object.get("plan_hash"), "<HASH>"),
+                string_at(object.get("project"), "<PROJECT>")
+            ));
+        }
+        lines.push(
+            "This permanently removes only the exact WinBranch-owned backup VM and operation directory; audit tombstones remain."
+                .to_owned(),
+        );
+        return Some(lines.join("\n"));
+    }
+
+    if object.contains_key("backup_id")
+        && object.contains_key("snapshot_uuid")
+        && object.contains_key("backup_protection_present")
+        && object.contains_key("plan_hash")
+        && !object.contains_key("receipt")
+    {
+        let present = object
+            .get("backup_protection_present")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut lines = vec![
+            "Snapshot backup unbind plan (no changes made)".to_owned(),
+            format!(
+                "Project / branch: {} / {}",
+                string_at(object.get("project"), "-"),
+                string_at(object.get("branch_id"), "-")
+            ),
+            format!("Backup: {}", string_at(object.get("backup_id"), "-")),
+            format!("Snapshot: {}", string_at(object.get("snapshot_uuid"), "-")),
+            format!("BACKUP_REQUIRED binding present: {present}"),
+            format!(
+                "Backup evidence: verified={}  restore-drilled={}",
+                object
+                    .get("backup_verified")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                object
+                    .get("restore_drilled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            ),
+            format!("Plan hash: {}", string_at(object.get("plan_hash"), "-")),
+        ];
+        append_snapshot_blockers(&mut lines, object.get("blockers"));
+        if present {
+            lines.push(format!(
+                "Next: winbranch snapshot backup unbind {} --confirm-plan {} --project {}",
+                string_at(object.get("backup_id"), "<BACKUP_ID>"),
+                string_at(object.get("plan_hash"), "<HASH>"),
+                string_at(object.get("project"), "<PROJECT>")
+            ));
+        } else {
+            lines.push("No change is authorized: the exact backup binding is absent.".to_owned());
+        }
+        lines.push(
+            "Only the exact BACKUP_REQUIRED:<backup-id> reason is removed; backup data and the snapshot are preserved."
+                .to_owned(),
+        );
+        return Some(lines.join("\n"));
+    }
+
     if object.contains_key("snapshot_uuid")
         && object.contains_key("user_protection_present")
         && object.contains_key("plan_hash")
@@ -5697,7 +6007,8 @@ fn snapshot_operation_summary(object: &serde_json::Map<String, Value>) -> Option
         ];
         append_snapshot_blockers(&mut lines, object.get("blockers"));
         lines.push(
-            "Only an unscoped USER reason can be removed with snapshot unprotect.".to_owned(),
+            "Use snapshot unprotect for USER; use snapshot backup unbind for an exact BACKUP_REQUIRED:<backup-id> binding."
+                .to_owned(),
         );
         return Some(lines.join("\n"));
     }
@@ -5777,6 +6088,10 @@ fn snapshot_operation_summary(object: &serde_json::Map<String, Value>) -> Option
         "verify"
     } else if object.contains_key("delete") {
         "delete"
+    } else if string_at(receipt.get("subject_status"), "") == "BACKUP_DELETED" {
+        "backup delete"
+    } else if object.get("removed_reason").and_then(Value::as_str) == Some("BACKUP_REQUIRED") {
+        "backup unbind"
     } else if object.contains_key("removed_reason") {
         "unprotect"
     } else if object.contains_key("blockers") && object.contains_key("snapshot") {
@@ -5823,6 +6138,18 @@ fn snapshot_operation_summary(object: &serde_json::Map<String, Value>) -> Option
         ));
     } else if let Some(snapshot_uuid) = object.get("snapshot_uuid").and_then(Value::as_str) {
         lines.push(format!("Snapshot: {snapshot_uuid}"));
+    }
+    if let Some(backup_id) = object.get("backup_id").and_then(Value::as_str) {
+        lines.push(format!("Backup binding: {backup_id}"));
+    } else if let Some(backup_id) = object
+        .get("backup")
+        .and_then(|backup| backup.get("backup_id"))
+        .and_then(Value::as_str)
+    {
+        lines.push(format!("Backup: {backup_id}"));
+    }
+    if let Some(reclaimed_bytes) = object.get("reclaimed_bytes").and_then(Value::as_u64) {
+        lines.push(format!("Reclaimed backup payload: {reclaimed_bytes} bytes"));
     }
     if let Some(source_snapshot) = object.get("source_snapshot").and_then(Value::as_object) {
         lines.push(format!(
@@ -5915,7 +6242,12 @@ fn snapshot_operation_summary(object: &serde_json::Map<String, Value>) -> Option
                 separated.map_or("unknown", |value| if value { "yes" } else { "NO" })
             ));
             lines.push(format!(
-                "Preserved cold backup VM: {}",
+                "{} backup VM: {}",
+                if operation == "backup delete" {
+                    "Deleted"
+                } else {
+                    "Preserved cold"
+                },
                 string_at(manifest.get("backup_machine_id"), "?")
             ));
             if separated == Some(false) {
@@ -7329,6 +7661,36 @@ mod tests {
                 }
             }
         ));
+        let backup_unbind = Cli::try_parse_from([
+            "winbranch",
+            "snapshot",
+            "backup",
+            "unbind",
+            "snapshot-backup-1",
+            "--dry-run",
+        ])
+        .expect("snapshot backup binding-removal plan is accepted");
+        assert!(matches!(
+            backup_unbind.command,
+            Command::Snapshot {
+                command: SnapshotCommand::Backup {
+                    command: SnapshotBackupCommand::Unbind { dry_run: true, .. }
+                }
+            }
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "winbranch",
+                "snapshot",
+                "backup",
+                "unbind",
+                "snapshot-backup-1",
+                "--dry-run",
+                "--confirm-plan",
+                "hash",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -7662,6 +8024,119 @@ mod tests {
         )
         .unwrap();
         assert!(backup_verify.contains("Project / branch: lab / instance-1"));
+
+        let unbind_plan = snapshot_operation_summary(
+            serde_json::json!({
+                "schema_version":1,
+                "project":"lab",
+                "branch_id":"branch",
+                "branch_instance_id":"instance-1",
+                "backup_id":"backup-1",
+                "snapshot_uuid":"snapshot-1",
+                "backup_manifest_sha256":"manifest-hash",
+                "backup_verified":true,
+                "restore_drilled":true,
+                "backup_protection_present":true,
+                "blockers":{
+                    "protection_reasons":["BACKUP_REQUIRED:backup-1"],
+                    "active_linked_clone_edges":[]
+                },
+                "plan_hash":"unbind-plan"
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(unbind_plan.contains("Snapshot backup unbind plan (no changes made)"));
+        assert!(unbind_plan.contains("BACKUP_REQUIRED binding present: true"));
+        assert!(unbind_plan.contains(
+            "Next: winbranch snapshot backup unbind backup-1 --confirm-plan unbind-plan --project lab"
+        ));
+        assert!(unbind_plan.contains("backup data and the snapshot are preserved"));
+
+        let unbind_result = snapshot_operation_summary(
+            serde_json::json!({
+                "schema_version":1,
+                "backup_id":"backup-1",
+                "snapshot_uuid":"snapshot-1",
+                "removed_reason":"BACKUP_REQUIRED",
+                "blockers":{
+                    "protection_reasons":[],
+                    "active_linked_clone_edges":[]
+                },
+                "plan":{
+                    "project":"lab",
+                    "branch_id":"branch",
+                    "plan_hash":"unbind-plan"
+                },
+                "receipt":{
+                    "outcome":"SUCCEEDED",
+                    "subject_status":"BACKUP_PROTECTION_UNBOUND",
+                    "operation_id":"op-unbind",
+                    "receipt_id":"receipt-unbind",
+                    "warnings":["backup record, backup files and source snapshot were preserved"],
+                    "next_actions":["winbranch snapshot delete snapshot-1 --branch branch --dry-run --project lab"]
+                }
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(unbind_result.contains("Snapshot backup unbind result"));
+        assert!(unbind_result.contains("Backup binding: backup-1"));
+        assert!(unbind_result.contains("snapshot delete snapshot-1"));
+
+        let backup_delete_plan = snapshot_operation_summary(
+            serde_json::json!({
+                "schema_version":1,
+                "policy_version":"snapshot-backup-delete-v1",
+                "project":"lab",
+                "branch_id":"branch",
+                "branch_instance_id":"instance-1",
+                "backup_id":"backup-1",
+                "snapshot_uuid":"snapshot-1",
+                "backup_machine_id":"vm-1",
+                "backup_machine_name":"winbranch-backup-one",
+                "destination_root":"C:\\backup\\winbranch-backups\\op-one",
+                "machine_registered":true,
+                "estimated_reclaimed_bytes":1024,
+                "backup_protection_present":false,
+                "blockers":[],
+                "plan_hash":"delete-plan"
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(backup_delete_plan.contains("Snapshot backup delete plan (no changes made)"));
+        assert!(backup_delete_plan.contains("Estimated reclaim: 1024 bytes"));
+        assert!(backup_delete_plan.contains(
+            "Next: winbranch snapshot backup delete backup-1 --confirm-plan delete-plan --project lab"
+        ));
+
+        let backup_delete_result = snapshot_operation_summary(
+            serde_json::json!({
+                "schema_version":1,
+                "plan":{"project":"lab","branch_id":"branch","plan_hash":"delete-plan"},
+                "backup":{"backup_id":"backup-1","branch_instance_id":"instance-1"},
+                "reclaimed_bytes":1024,
+                "receipt":{
+                    "outcome":"SUCCEEDED",
+                    "subject_status":"BACKUP_DELETED",
+                    "operation_id":"op-delete",
+                    "receipt_id":"receipt-delete",
+                    "warnings":[],
+                    "next_actions":[]
+                }
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(backup_delete_result.contains("Snapshot backup delete result"));
+        assert!(backup_delete_result.contains("Backup: backup-1"));
+        assert!(backup_delete_result.contains("Reclaimed backup payload: 1024 bytes"));
+        assert!(!backup_delete_result.contains("Preserved cold backup VM"));
     }
 
     #[test]
@@ -7891,6 +8366,14 @@ mod tests {
                 "snapshot",
                 "unprotect",
                 "snapshot-1",
+                "--dry-run",
+            ],
+            vec![
+                "winbranch",
+                "snapshot",
+                "backup",
+                "unbind",
+                "snapshot-backup-1",
                 "--dry-run",
             ],
         ] {
@@ -8365,6 +8848,18 @@ mod tests {
             overwrite_actions
                 .contains(&"winbranch branch start --branch branch-a --project lab".to_owned())
         );
+        let protected_actions = cli_error_next_actions(
+            "SNAPSHOT_DELETE_PROTECTED",
+            "SNAPSHOT_DELETE_PROTECTED: protected by [\"BACKUP_REQUIRED:snapshot-backup-1\"]",
+            None,
+            Some(&target),
+        );
+        assert!(
+            protected_actions.contains(
+                &"winbranch snapshot backup unbind snapshot-backup-1 --dry-run --project lab"
+                    .to_owned()
+            )
+        );
         let external_debugger_actions = cli_error_next_actions(
             "HOST_DEBUGGER_EXTERNAL",
             "HOST_DEBUGGER_EXTERNAL",
@@ -8741,6 +9236,7 @@ mod tests {
             "winbranch debug connection",
             "winbranch artifact prune",
             "winbranch snapshot backup verify",
+            "winbranch snapshot backup unbind",
         ] {
             assert!(
                 leaves.iter().any(|leaf| leaf == required),
@@ -8862,6 +9358,57 @@ mod tests {
     }
 
     #[test]
+    fn kb_manual_decision_documentation_explains_resume_mutation() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let usage = std::fs::read_to_string(workspace.join("docs/USAGE.md")).unwrap();
+        for required in [
+            "`branch resume`은 read-only 명령이 아니라 cancellable `branch.resume` mutation이다",
+            "`selection_source=user_approval`",
+            "정확히 하나의 MSU를 다운로드",
+            "SHA-256을 확인한 뒤 설치",
+            "HotFix/package 증거",
+            "fingerprint가 달라지면 기존 select/reject 결정은 사용하지 않는다",
+            "main KB 선택 결정을 적용하기 전에 prerequisite",
+            "요청한 main KB package",
+        ] {
+            assert!(
+                usage.contains(required),
+                "KB decision/resume documentation omitted: {required}"
+            );
+        }
+    }
+
+    #[test]
+    fn backup_documentation_separates_policy_release_and_owned_resource_delete() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let usage = std::fs::read_to_string(workspace.join("docs/USAGE.md")).unwrap();
+        for required in [
+            "snapshot backup unbind <backup-id>",
+            "`snapshot-backup-unbind-v1` plan hash",
+            "정확히 일치하는 `BACKUP_REQUIRED:<backup-id>` 한 건만 CAS로 제거",
+            "backup record·사용자가 선택한 backup 경로의 파일·source snapshot을 삭제하지 않는다",
+            "별도 snapshot delete plan이 source snapshot medium 회수를 담당",
+            "snapshot backup delete <backup-id>",
+            "`snapshot-backup-delete-v1` plan hash",
+            "생성 operation 전용 `winbranch-backups/<operation-id>` 경로",
+            "backup row에 `deleted_at`, delete operation/receipt를 tombstone으로 남긴다",
+        ] {
+            assert!(
+                usage.contains(required),
+                "backup unbind/delete documentation omitted: {required}"
+            );
+        }
+    }
+
+    #[test]
     fn read_semantics_distinguish_state_probe_refresh_and_mutation() {
         let cases = [
             (vec!["winbranch", "project", "list"], "pure-state-read"),
@@ -8869,9 +9416,14 @@ mod tests {
                 vec!["winbranch", "debug", "connection", "--branch", "branch"],
                 "pure-state-read",
             ),
+            (vec!["winbranch", "branch", "resume", "branch"], "mutation"),
             (
                 vec!["winbranch", "artifact", "verify", "artifact-1"],
                 "live-probe-no-persist",
+            ),
+            (
+                vec!["winbranch", "branch", "identity", "--branch", "branch"],
+                "refresh-and-persist",
             ),
             (
                 vec!["winbranch", "snapshot", "reconcile", "--branch", "branch"],
@@ -8879,6 +9431,29 @@ mod tests {
             ),
             (vec!["winbranch", "operation", "cancel", "op-1"], "mutation"),
             (vec!["winbranch", "operation", "resume", "op-1"], "mutation"),
+            (
+                vec![
+                    "winbranch",
+                    "snapshot",
+                    "backup",
+                    "unbind",
+                    "backup-1",
+                    "--dry-run",
+                ],
+                "live-probe-no-persist",
+            ),
+            (
+                vec![
+                    "winbranch",
+                    "snapshot",
+                    "backup",
+                    "unbind",
+                    "backup-1",
+                    "--confirm-plan",
+                    "hash",
+                ],
+                "mutation",
+            ),
             (
                 vec![
                     "winbranch",
@@ -9009,7 +9584,7 @@ mod tests {
         visit(&Cli::command(), "winbranch", &mut manifest);
         assert_eq!(
             content_hash(&manifest).unwrap(),
-            "1934a2ed109412ceaab6474c88524607196e8d9bf5be856316f175fd5f8e874c",
+            "ced54bd3ddc55cc12a0b7b2f8539a9192e4318f6b74041bc8bc77e7327801565",
             "review public command/argument/help drift and update this golden only with the docs"
         );
     }
