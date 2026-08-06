@@ -18,7 +18,7 @@ use std::{
 };
 use winbranch_domain::{content_hash, sha256_file};
 use winbranch_hypervisor::BranchCloneMode;
-use winbranch_orchestrator::NativeOrchestrator;
+use winbranch_orchestrator::{NativeOrchestrator, PayloadExecutionProfile};
 use winbranch_state::{NewOperation, OperationRecord, OperationStatus, StateStore};
 use windows_sys::Win32::{
     Foundation::{
@@ -207,6 +207,11 @@ enum Command {
     File {
         #[command(subcommand)]
         command: FileCommand,
+    },
+    /// Stage and explicitly execute hash-bound host payloads inside one branch materialization.
+    Payload {
+        #[command(subcommand)]
+        command: PayloadCommand,
     },
     /// Collect the allowlisted system artifact profile into immutable provenance storage.
     Collect {
@@ -777,6 +782,35 @@ enum SnapshotCommand {
         #[arg(long)]
         results: PathBuf,
     },
+    /// Run one explicit hash-bound payload in a clean disposable snapshot clone.
+    PayloadTest {
+        /// Exact snapshot name, UUID, or unique UUID prefix used as the disposable test source.
+        reference: String,
+        /// Host regular file or directory staged only into the disposable branch.
+        #[arg(long)]
+        source: PathBuf,
+        /// Display name and, for a single file, its exact staged filename.
+        #[arg(long)]
+        name: String,
+        /// Executable path relative to a staged directory; required for directories.
+        #[arg(long, value_name = "RELATIVE_PATH")]
+        entry: Option<String>,
+        /// One literal argv element; repeat to preserve exact argument boundaries.
+        #[arg(long = "arg", allow_hyphen_values = true)]
+        argv: Vec<String>,
+        /// Process timeout in the disposable guest.
+        #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u64).range(1..=86400))]
+        timeout_seconds: u64,
+        /// Explicit execution authority; restricted is unavailable until a restricted runner exists.
+        #[arg(long, value_enum)]
+        execution_profile: PayloadExecutionProfileArg,
+        /// Existing or creatable absolute host directory for manifest and raw output evidence.
+        #[arg(long)]
+        results: PathBuf,
+        /// Source branch; explicit mode requires this argument.
+        #[arg(long)]
+        branch: Option<String>,
+    },
     /// Terminalize a quarantined test run after its ephemeral instance is verifiably destroyed.
     TestRecover {
         /// Quarantined snapshot test-run identifier to inspect and terminalize.
@@ -1089,6 +1123,125 @@ enum FileCommand {
     },
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PayloadExecutionProfileArg {
+    /// Reserved safe profile; currently reports a blocker because no low-privilege runner exists.
+    Restricted,
+    /// Execute the exact staged entry as the configured recipe guest account without content filtering.
+    UnrestrictedUser,
+    /// Execute the exact staged entry as LocalSystem through WinBranch Agent without content filtering.
+    UnrestrictedSystem,
+}
+
+impl From<PayloadExecutionProfileArg> for PayloadExecutionProfile {
+    fn from(value: PayloadExecutionProfileArg) -> Self {
+        match value {
+            PayloadExecutionProfileArg::Restricted => Self::Restricted,
+            PayloadExecutionProfileArg::UnrestrictedUser => Self::UnrestrictedUser,
+            PayloadExecutionProfileArg::UnrestrictedSystem => Self::UnrestrictedSystem,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum PayloadCommand {
+    /// Stage and bind host content; requires exact --explicit project and branch targets.
+    Stage {
+        /// Existing host regular file or directory; relative paths use the workspace.
+        source: PathBuf,
+        /// Display name and, for a single file, its exact staged filename.
+        #[arg(long)]
+        name: String,
+        /// Executable path relative to a staged directory; required for directories.
+        #[arg(long, value_name = "RELATIVE_PATH")]
+        entry: Option<String>,
+        /// Existing branch display ID; explicit mode requires this argument.
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// List payload records bound to the active branch instance without contacting the VM.
+    List {
+        /// Existing branch display ID; explicit mode requires this argument.
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// Show one payload record without contacting the VM.
+    Show {
+        /// Durable payload identifier returned by `payload stage`.
+        payload_id: String,
+        /// Existing branch display ID; explicit mode requires this argument.
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// List durable executions of one payload without contacting the VM.
+    Runs {
+        /// Durable payload identifier returned by `payload stage`.
+        payload_id: String,
+        /// Existing branch display ID; explicit mode requires this argument.
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// Show one durable payload execution, its source operation, plan, result, and receipt.
+    RunShow {
+        /// Durable `payload-run-...` identifier.
+        run_id: String,
+        /// Existing branch display ID; explicit mode requires this argument.
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// Plan or run the exact entry; requires exact --explicit project and branch targets.
+    Run {
+        /// Durable payload identifier returned by `payload stage`.
+        payload_id: String,
+        /// One literal argv element; repeat to preserve exact argument boundaries.
+        #[arg(long = "arg", allow_hyphen_values = true)]
+        argv: Vec<String>,
+        /// Execution timeout; system profile kills the tree, user profile requests process termination.
+        #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u64).range(1..=86400))]
+        timeout_seconds: u64,
+        /// Required execution authority; unrestricted profiles deliberately disable content filtering.
+        #[arg(long, value_enum)]
+        execution_profile: PayloadExecutionProfileArg,
+        /// Print the complete hash-bound run plan without executing or persisting a run.
+        #[arg(long, conflicts_with = "confirm_plan")]
+        dry_run: bool,
+        /// Execute only if the complete fresh run plan still matches this hash.
+        #[arg(long, value_name = "HASH", conflicts_with = "dry_run")]
+        confirm_plan: Option<String>,
+        /// Existing branch display ID; explicit mode requires this argument.
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// Safely terminalize an orphaned RUNNING payload execution without executing it again.
+    RunRecover {
+        /// Durable `payload-run-...` identifier left in RUNNING state.
+        run_id: String,
+        /// Print live liveness/result evidence and a hash-bound recovery plan.
+        #[arg(long, conflicts_with = "confirm_plan")]
+        dry_run: bool,
+        /// Recover only if the complete fresh liveness/result plan still matches this hash.
+        #[arg(long, value_name = "HASH", conflicts_with = "dry_run")]
+        confirm_plan: Option<String>,
+        /// Existing branch display ID; explicit mode requires this argument.
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// Delete exact staged guest content while retaining payload/run audit records.
+    Delete {
+        /// Durable payload identifier returned by `payload stage`.
+        payload_id: String,
+        /// Print live manifest, active-run blockers, consequences, and a hash-bound plan.
+        #[arg(long, conflicts_with = "confirm_plan")]
+        dry_run: bool,
+        /// Delete only if the complete fresh plan still matches this hash.
+        #[arg(long, value_name = "HASH", conflicts_with = "dry_run")]
+        confirm_plan: Option<String>,
+        /// Existing branch display ID; explicit mode requires this argument.
+        #[arg(long)]
+        branch: Option<String>,
+    },
+}
+
 fn main() {
     JSON_OUTPUT.store(
         env::args_os().any(|argument| argument == "--json"),
@@ -1168,6 +1321,7 @@ fn run() -> Result<()> {
     configure_syntactic_target_selection(&cli);
     enforce_explicit_project_argument(&cli)?;
     enforce_explicit_branch_argument(&cli)?;
+    enforce_payload_explicit_intent(&cli)?;
     let host_context = detect_host_process_context()?;
     enforce_privilege_boundary(&cli.command, &host_context)?;
     if matches!(
@@ -1808,6 +1962,28 @@ fn run() -> Result<()> {
                     &profile,
                     &results,
                 )?),
+                SnapshotCommand::PayloadTest {
+                    reference,
+                    source,
+                    name,
+                    entry,
+                    argv,
+                    timeout_seconds,
+                    execution_profile,
+                    results,
+                    branch,
+                } => print(&orchestrator.snapshot_payload_test(
+                    project,
+                    branch.as_deref(),
+                    &reference,
+                    &source,
+                    &name,
+                    entry.as_deref(),
+                    &argv,
+                    timeout_seconds,
+                    execution_profile.into(),
+                    &results,
+                )?),
                 SnapshotCommand::TestRecover { test_run_id } => {
                     print(&orchestrator.snapshot_test_recover(project, &test_run_id)?)
                 }
@@ -2032,6 +2208,130 @@ fn run() -> Result<()> {
                         )?;
                         print(&json!({"schema_version":1,"plan":plan,"result":result}))
                     }
+                }
+            }
+            Command::Payload {
+                command:
+                    PayloadCommand::Stage {
+                        source,
+                        name,
+                        entry,
+                        branch,
+                    },
+            } => print(&orchestrator.payload_stage(
+                project,
+                branch.as_deref(),
+                &source,
+                &name,
+                entry.as_deref(),
+            )?),
+            Command::Payload {
+                command: PayloadCommand::List { branch },
+            } => print(&orchestrator.payload_list(project, branch.as_deref())?),
+            Command::Payload {
+                command: PayloadCommand::Show { payload_id, branch },
+            } => print(&orchestrator.payload_show(project, branch.as_deref(), &payload_id)?),
+            Command::Payload {
+                command: PayloadCommand::Runs { payload_id, branch },
+            } => print(&orchestrator.payload_runs(project, branch.as_deref(), &payload_id)?),
+            Command::Payload {
+                command: PayloadCommand::RunShow { run_id, branch },
+            } => print(&orchestrator.payload_run_show(project, branch.as_deref(), &run_id)?),
+            Command::Payload {
+                command:
+                    PayloadCommand::Run {
+                        payload_id,
+                        argv,
+                        timeout_seconds,
+                        execution_profile,
+                        dry_run,
+                        confirm_plan,
+                        branch,
+                    },
+            } => {
+                let profile = PayloadExecutionProfile::from(execution_profile);
+                if dry_run {
+                    print(&orchestrator.payload_run_plan(
+                        project,
+                        branch.as_deref(),
+                        &payload_id,
+                        &argv,
+                        timeout_seconds,
+                        profile,
+                    )?)
+                } else {
+                    let confirm_plan = confirm_plan.as_deref().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "USAGE_ERROR: payload run requires --dry-run or --confirm-plan HASH"
+                        )
+                    })?;
+                    print(&orchestrator.payload_run_with_plan(
+                        project,
+                        branch.as_deref(),
+                        &payload_id,
+                        &argv,
+                        timeout_seconds,
+                        profile,
+                        confirm_plan,
+                    )?)
+                }
+            }
+            Command::Payload {
+                command:
+                    PayloadCommand::RunRecover {
+                        run_id,
+                        dry_run,
+                        confirm_plan,
+                        branch,
+                    },
+            } => {
+                if dry_run {
+                    print(&orchestrator.payload_run_recovery_plan(
+                        project,
+                        branch.as_deref(),
+                        &run_id,
+                    )?)
+                } else {
+                    let confirm_plan = confirm_plan.as_deref().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "USAGE_ERROR: payload run-recover requires --dry-run or --confirm-plan HASH"
+                        )
+                    })?;
+                    print(&orchestrator.payload_run_recover_with_plan(
+                        project,
+                        branch.as_deref(),
+                        &run_id,
+                        confirm_plan,
+                    )?)
+                }
+            }
+            Command::Payload {
+                command:
+                    PayloadCommand::Delete {
+                        payload_id,
+                        dry_run,
+                        confirm_plan,
+                        branch,
+                    },
+            } => {
+                if dry_run {
+                    print(&orchestrator.payload_delete_plan(
+                        project,
+                        branch.as_deref(),
+                        &payload_id,
+                    )?)
+                } else {
+                    let confirm_plan = confirm_plan.as_deref().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "USAGE_ERROR: payload delete requires --dry-run or --confirm-plan HASH"
+                        )
+                    })?;
+                    print(&orchestrator.payload_delete_with_plan(
+                        project,
+                        branch.as_deref(),
+                        &payload_id,
+                        confirm_plan,
+                    )?)
                 }
             }
             Command::Debug {
@@ -2560,6 +2860,14 @@ fn command_read_semantics(command: &Command) -> &'static str {
         }
         | Command::File {
             command: FileCommand::Root { .. },
+        }
+        | Command::Payload {
+            command:
+                PayloadCommand::List { .. }
+                | PayloadCommand::Show { .. }
+                | PayloadCommand::Runs { .. }
+                | PayloadCommand::RunShow { .. }
+                | PayloadCommand::Run { dry_run: true, .. },
         } => "pure-state-read",
         Command::Doctor
         | Command::Status { .. }
@@ -2601,6 +2909,11 @@ fn command_read_semantics(command: &Command) -> &'static str {
         }
         | Command::File {
             command: FileCommand::Put { dry_run: true, .. } | FileCommand::Get { dry_run: true, .. },
+        }
+        | Command::Payload {
+            command:
+                PayloadCommand::RunRecover { dry_run: true, .. }
+                | PayloadCommand::Delete { dry_run: true, .. },
         }
         | Command::Snapshot {
             command:
@@ -2777,6 +3090,26 @@ fn enforce_explicit_project_argument(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+fn enforce_payload_explicit_intent(cli: &Cli) -> Result<()> {
+    if matches!(
+        &cli.command,
+        Command::Payload {
+            command: PayloadCommand::Stage { .. }
+                | PayloadCommand::Run { .. }
+                | PayloadCommand::RunRecover { .. }
+                | PayloadCommand::Delete { .. }
+        } | Command::Snapshot {
+            command: SnapshotCommand::PayloadTest { .. }
+        }
+    ) && !cli.explicit
+    {
+        bail!(
+            "USAGE_ERROR: payload stage, run, run-recover, delete, and snapshot payload-test require --explicit together with exact --project and --branch targets"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy)]
 struct BranchSelection<'a> {
     requested: Option<&'a str>,
@@ -2839,7 +3172,8 @@ fn command_branch_selection(command: &Command) -> Option<BranchSelection<'_>> {
                 | SnapshotCommand::Protect { branch, .. }
                 | SnapshotCommand::Protections { branch, .. }
                 | SnapshotCommand::Unprotect { branch, .. }
-                | SnapshotCommand::Test { branch, .. },
+                | SnapshotCommand::Test { branch, .. }
+                | SnapshotCommand::PayloadTest { branch, .. },
         }
         | Command::Snapshot {
             command:
@@ -2870,6 +3204,17 @@ fn command_branch_selection(command: &Command) -> Option<BranchSelection<'_>> {
                 FileCommand::Root { branch }
                 | FileCommand::Put { branch, .. }
                 | FileCommand::Get { branch, .. },
+        }
+        | Command::Payload {
+            command:
+                PayloadCommand::Stage { branch, .. }
+                | PayloadCommand::List { branch }
+                | PayloadCommand::Show { branch, .. }
+                | PayloadCommand::Runs { branch, .. }
+                | PayloadCommand::RunShow { branch, .. }
+                | PayloadCommand::Run { branch, .. }
+                | PayloadCommand::RunRecover { branch, .. }
+                | PayloadCommand::Delete { branch, .. },
         }
         | Command::Debug {
             command:
@@ -3437,6 +3782,43 @@ fn tracked_operation_spec(
                 ));
                 spec
             }
+            SnapshotCommand::PayloadTest {
+                reference,
+                source,
+                name,
+                entry,
+                argv,
+                timeout_seconds,
+                execution_profile,
+                results,
+                branch,
+            } => {
+                let mut spec = tracked_branch_operation_spec(
+                    store,
+                    project,
+                    branch.as_deref(),
+                    "snapshot.payload-test",
+                    json!({
+                        "branch":branch,
+                        "reference":reference,
+                        "source":source,
+                        "name":name,
+                        "entry":entry,
+                        "argv":argv,
+                        "timeout_seconds":timeout_seconds,
+                        "execution_profile":PayloadExecutionProfile::from(*execution_profile).as_str(),
+                        "results":results,
+                    }),
+                    true,
+                )?;
+                spec.resource_keys
+                    .push(format!("project/{project}/snapshot-tests"));
+                spec.resource_keys.push(format!(
+                    "snapshot-test-results/{}",
+                    content_hash(&json!(results))?
+                ));
+                spec
+            }
             SnapshotCommand::TestRecover { test_run_id } => {
                 let run = store.snapshot_test_run(test_run_id)?.ok_or_else(|| {
                     anyhow::anyhow!("snapshot test run {test_run_id:?} does not exist")
@@ -3747,6 +4129,112 @@ fn tracked_operation_spec(
                 true,
             )?
         }
+        Command::Payload {
+            command:
+                PayloadCommand::Stage {
+                    source,
+                    name,
+                    entry,
+                    branch,
+                },
+        } => tracked_branch_operation_spec(
+            store,
+            project,
+            branch.as_deref(),
+            "payload.stage",
+            json!({"branch":branch,"source":source,"name":name,"entry":entry}),
+            true,
+        )?,
+        Command::Payload {
+            command:
+                PayloadCommand::Run {
+                    payload_id,
+                    argv,
+                    timeout_seconds,
+                    execution_profile,
+                    dry_run,
+                    confirm_plan,
+                    branch,
+                },
+        } => {
+            if *dry_run || confirm_plan.is_none() {
+                return Ok(None);
+            }
+            let mut spec = tracked_branch_operation_spec(
+                store,
+                project,
+                branch.as_deref(),
+                "payload.run",
+                json!({
+                    "branch":branch,
+                    "payload_id":payload_id,
+                    "argv":argv,
+                    "timeout_seconds":timeout_seconds,
+                    "execution_profile":PayloadExecutionProfile::from(*execution_profile).as_str(),
+                    "confirm_plan":confirm_plan,
+                }),
+                true,
+            )?;
+            spec.resource_keys
+                .push(format!("project/{project}/payload/{payload_id}"));
+            spec
+        }
+        Command::Payload {
+            command:
+                PayloadCommand::RunRecover {
+                    run_id,
+                    dry_run,
+                    confirm_plan,
+                    branch,
+                },
+        } => {
+            if *dry_run || confirm_plan.is_none() {
+                return Ok(None);
+            }
+            let mut spec = tracked_branch_operation_spec(
+                store,
+                project,
+                branch.as_deref(),
+                "payload.run.recover",
+                json!({
+                    "branch":branch,
+                    "run_id":run_id,
+                    "confirm_plan":confirm_plan,
+                }),
+                false,
+            )?;
+            spec.resource_keys
+                .push(format!("project/{project}/payload-run/{run_id}"));
+            spec
+        }
+        Command::Payload {
+            command:
+                PayloadCommand::Delete {
+                    payload_id,
+                    dry_run,
+                    confirm_plan,
+                    branch,
+                },
+        } => {
+            if *dry_run || confirm_plan.is_none() {
+                return Ok(None);
+            }
+            let mut spec = tracked_branch_operation_spec(
+                store,
+                project,
+                branch.as_deref(),
+                "payload.delete",
+                json!({
+                    "branch":branch,
+                    "payload_id":payload_id,
+                    "confirm_plan":confirm_plan,
+                }),
+                true,
+            )?;
+            spec.resource_keys
+                .push(format!("project/{project}/payload/{payload_id}"));
+            spec
+        }
         Command::Debug {
             command:
                 DebugCommand::Guest {
@@ -3897,6 +4385,13 @@ fn tracked_operation_spec(
         }
         | Command::File {
             command: FileCommand::Root { .. },
+        }
+        | Command::Payload {
+            command:
+                PayloadCommand::List { .. }
+                | PayloadCommand::Show { .. }
+                | PayloadCommand::Runs { .. }
+                | PayloadCommand::RunShow { .. },
         }
         | Command::Debug {
             command:
@@ -4146,6 +4641,11 @@ fn error_catalog(code: &str) -> (&'static str, bool, &'static str) {
             | "SNAPSHOT_TEST_FAILED"
             | "SECRET_REDIRECT_BLOCKED"
             | "HOST_DEBUGGER_EXTERNAL"
+            | "PAYLOAD_RUN_BLOCKED"
+            | "PAYLOAD_VM_NOT_RUNNING"
+            | "PAYLOAD_MATERIALIZATION_STALE"
+            | "PAYLOAD_CONTENT_DRIFT"
+            | "PAYLOAD_EXECUTION_FAILED"
             | "RECOVERY_REQUIRES_DESTROYED_TARGET"
     ) {
         return (
@@ -4243,6 +4743,36 @@ fn cli_error_next_actions(
                 ));
             }
         }
+        "PAYLOAD_RUN_BLOCKED" => {
+            actions.push(
+                "rerun `payload run --dry-run` with the exact explicit unrestricted profile you intend to authorize"
+                    .to_owned(),
+            );
+        }
+        "PAYLOAD_VM_NOT_RUNNING" => {
+            if let (Some(branch), Some(project)) = (branch, project) {
+                actions.push(format!(
+                    "winbranch branch start --branch {branch} --explicit --project {project}"
+                ));
+            }
+        }
+        "PAYLOAD_MATERIALIZATION_STALE" => {
+            actions.push(
+                "stage a new payload against the current VERIFIED materialization".to_owned(),
+            );
+        }
+        "PAYLOAD_CONTENT_DRIFT" => {
+            actions.push(
+                "do not execute the drifted payload; stage a new payload and use its new ID"
+                    .to_owned(),
+            );
+        }
+        "PAYLOAD_EXECUTION_FAILED" => {
+            actions.push(
+                "inspect branch status and the payload run receipt before retrying; the guest may have crashed, rebooted, or disconnected"
+                    .to_owned(),
+            );
+        }
         "HOST_DEBUGGER_EXTERNAL" => {
             actions.push(
                 format!("winbranch debug connection {branch_args}")
@@ -4315,6 +4845,7 @@ fn operation_failure_safe_state(error_code: &str) -> &'static str {
         "CLEANUP_REQUIRED" => "TEST_RESULT_PRESERVED_TARGET_CLEANUP_REQUIRED",
         "SNAPSHOT_TEST_FAILED" => "TEST_RESULT_COMMITTED_TARGET_DESTROYED",
         "PLAN_STALE" => "NO_UNCONFIRMED_SIDE_EFFECTS",
+        "PAYLOAD_EXECUTION_FAILED" => "PAYLOAD_RESULT_RECORDED_GUEST_STATE_REQUIRES_INSPECTION",
         _ => "CHECK_STATUS_BEFORE_RETRY",
     }
 }
@@ -4888,6 +5419,7 @@ fn command_uses_virtualbox(command: &Command) -> bool {
                 | SnapshotCommand::Reconcile { .. }
                 | SnapshotCommand::Delete { .. }
                 | SnapshotCommand::Test { .. }
+                | SnapshotCommand::PayloadTest { .. }
                 | SnapshotCommand::Backup {
                     command:
                         SnapshotBackupCommand::Create { .. }
@@ -4901,11 +5433,20 @@ fn command_uses_virtualbox(command: &Command) -> bool {
         | Command::File {
             command: FileCommand::Put { .. } | FileCommand::Get { .. },
         }
+        | Command::Payload {
+            command:
+                PayloadCommand::Stage { .. }
+                | PayloadCommand::RunRecover { .. }
+                | PayloadCommand::Delete { .. },
+        }
         | Command::Collect { .. }
         | Command::Destroy { .. }
         | Command::Operation {
             command: OperationCommand::Resume { .. },
         } => true,
+        Command::Payload {
+            command: PayloadCommand::Run { dry_run, .. },
+        } => !dry_run,
         Command::Debug { command } => matches!(
             command,
             DebugCommand::Guest { .. }
@@ -4935,6 +5476,13 @@ fn command_uses_virtualbox(command: &Command) -> bool {
         | Command::Artifact { .. }
         | Command::File {
             command: FileCommand::Root { .. },
+        }
+        | Command::Payload {
+            command:
+                PayloadCommand::List { .. }
+                | PayloadCommand::Show { .. }
+                | PayloadCommand::Runs { .. }
+                | PayloadCommand::RunShow { .. },
         }
         | Command::Branch {
             command: BranchCommand::History { .. },
@@ -6504,8 +7052,328 @@ fn bool_at(value: Option<&Value>) -> &'static str {
         .map_or("unknown", |value| if value { "yes" } else { "NO" })
 }
 
+fn payload_human_summary(object: &serde_json::Map<String, Value>) -> Option<String> {
+    if let (Some(plan), Some(run)) = (
+        object.get("plan").and_then(Value::as_object),
+        object.get("run").and_then(Value::as_object),
+    ) {
+        return Some(
+            [
+                "Payload run result".to_owned(),
+                format!("Payload: {}", string_at(plan.get("payload_id"), "?")),
+                format!("Run: {}", string_at(run.get("run_id"), "?")),
+                format!("Status: {}", string_at(run.get("status"), "?")),
+                format!(
+                    "Termination: {}",
+                    string_at(run.get("termination_kind"), "?")
+                ),
+                format!(
+                    "Exit code: {}",
+                    run.get("exit_code")
+                        .map_or_else(|| "-".to_owned(), compact_value)
+                ),
+                format!(
+                    "Profile: {} / identity {}",
+                    string_at(plan.get("execution_profile"), "?"),
+                    string_at(plan.get("execution_identity"), "?")
+                ),
+                format!(
+                    "Stdout artifact: {}",
+                    object
+                        .get("stdout_artifact")
+                        .and_then(|value| value.get("relative_path"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("-")
+                ),
+                format!(
+                    "Stderr artifact: {}",
+                    object
+                        .get("stderr_artifact")
+                        .and_then(|value| value.get("relative_path"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("-")
+                ),
+                "Use --json for raw artifact metadata, exit-code hex, transport evidence and receipt."
+                    .to_owned(),
+            ]
+            .join("\n"),
+        );
+    }
+    if let Some(run) = object.get("run").and_then(Value::as_object)
+        && object.contains_key("source_operation")
+    {
+        return Some(
+            [
+                "Payload run record (stored state; VM not contacted)".to_owned(),
+                format!("Run: {}", string_at(run.get("run_id"), "?")),
+                format!("Payload: {}", string_at(run.get("payload_id"), "?")),
+                format!("Status: {}", string_at(run.get("status"), "?")),
+                format!(
+                    "Termination / exit: {} / {}",
+                    string_at(run.get("termination_kind"), "-"),
+                    run.get("exit_code")
+                        .map_or_else(|| "-".to_owned(), compact_value)
+                ),
+                format!(
+                    "Profile / process: {} / {}",
+                    string_at(run.get("execution_profile"), "?"),
+                    run.get("process_id")
+                        .map_or_else(|| "-".to_owned(), compact_value)
+                ),
+                format!(
+                    "Source operation: {}",
+                    string_at(run.get("created_operation_id"), "?")
+                ),
+                "Use --json for the captured run plan, result hashes/previews, source operation, and receipt."
+                    .to_owned(),
+            ]
+            .join("\n"),
+        );
+    }
+    if let Some(runs) = object.get("runs").and_then(Value::as_array)
+        && object.contains_key("payload_id")
+    {
+        let mut lines = vec![
+            "Payload runs (stored state; VM not contacted)".to_owned(),
+            format!("Payload: {}", string_at(object.get("payload_id"), "?")),
+            format!("Runs: {}", runs.len()),
+        ];
+        for run in runs.iter().filter_map(Value::as_object) {
+            lines.push(format!(
+                "  {}  status={} termination={} exit={} started={}",
+                string_at(run.get("run_id"), "?"),
+                string_at(run.get("status"), "?"),
+                string_at(run.get("termination_kind"), "-"),
+                run.get("exit_code")
+                    .map_or_else(|| "-".to_owned(), compact_value),
+                string_at(run.get("started_at"), "?"),
+            ));
+        }
+        return Some(lines.join("\n"));
+    }
+    if object.contains_key("plan_hash")
+        && object.contains_key("run_id")
+        && object.contains_key("resolution")
+    {
+        let mut lines = vec![
+            "Payload run recovery plan (no payload re-execution)".to_owned(),
+            format!("Run: {}", string_at(object.get("run_id"), "?")),
+            format!("Resolution: {}", string_at(object.get("resolution"), "?")),
+            format!(
+                "VM state: {}",
+                object
+                    .get("machine_state")
+                    .and_then(|value| value.get("machine"))
+                    .and_then(|value| value.get("state"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+            ),
+        ];
+        if let Some(blockers) = object.get("blockers").and_then(Value::as_array) {
+            lines.push(format!("Blockers: {}", blockers.len()));
+            for blocker in blockers.iter().filter_map(Value::as_str) {
+                lines.push(format!("  BLOCKED: {blocker}"));
+            }
+        }
+        lines.push(format!(
+            "Confirm plan: {}",
+            string_at(object.get("plan_hash"), "?")
+        ));
+        return Some(lines.join("\n"));
+    }
+    if object.contains_key("plan_hash")
+        && object.contains_key("payload_id")
+        && object.contains_key("expected_manifest_sha256")
+    {
+        let mut lines = vec![
+            "Payload delete plan".to_owned(),
+            format!("Payload: {}", string_at(object.get("payload_id"), "?")),
+            format!(
+                "Guest root: {}",
+                string_at(object.get("expected_guest_root"), "?")
+            ),
+            format!(
+                "Guest payload present: {}",
+                bool_at(object.get("live_payload_present"))
+            ),
+            format!(
+                "Manifest: expected={} live={}",
+                string_at(object.get("expected_manifest_sha256"), "?"),
+                string_at(object.get("live_manifest_sha256"), "-")
+            ),
+        ];
+        if let Some(blockers) = object.get("blockers").and_then(Value::as_array) {
+            lines.push(format!("Blockers: {}", blockers.len()));
+            for blocker in blockers.iter().filter_map(Value::as_str) {
+                lines.push(format!("  BLOCKED: {blocker}"));
+            }
+        }
+        lines.push(format!(
+            "Confirm plan: {}",
+            string_at(object.get("plan_hash"), "?")
+        ));
+        return Some(lines.join("\n"));
+    }
+    if let (Some(plan), Some(payload)) = (
+        object.get("plan").and_then(Value::as_object),
+        object.get("payload").and_then(Value::as_object),
+    ) && object.contains_key("guest_result")
+    {
+        return Some(
+            [
+                "Payload guest content deleted".to_owned(),
+                format!("Payload: {}", string_at(payload.get("payload_id"), "?")),
+                format!("Status: {}", string_at(payload.get("status"), "?")),
+                format!(
+                    "Guest root: {}",
+                    string_at(plan.get("expected_guest_root"), "?")
+                ),
+                "SQLite payload/run/receipt history was retained.".to_owned(),
+            ]
+            .join("\n"),
+        );
+    }
+    if let Some(payload) = object.get("payload").and_then(Value::as_object)
+        && object.contains_key("transfer")
+    {
+        return Some(
+            [
+                "Payload staged".to_owned(),
+                format!("Payload: {}", string_at(payload.get("payload_id"), "?")),
+                format!("Project: {}", string_at(payload.get("project_id"), "?")),
+                format!("Branch: {}", string_at(payload.get("branch_id"), "?")),
+                format!(
+                    "Materialization: {}",
+                    string_at(payload.get("materialization_id"), "?")
+                ),
+                format!(
+                    "Entry: {}",
+                    string_at(payload.get("entry_guest_path"), "?")
+                ),
+                format!(
+                    "Manifest SHA-256: {}",
+                    string_at(payload.get("manifest_sha256"), "?")
+                ),
+                format!(
+                    "Files / bytes: {} / {}",
+                    payload.get("file_count").map_or_else(
+                        || "?".to_owned(),
+                        compact_value
+                    ),
+                    payload.get("total_size_bytes").map_or_else(
+                        || "?".to_owned(),
+                        compact_value
+                    )
+                ),
+                "Next: run `payload run <payload-id> --execution-profile <profile> --dry-run` with the same exact target."
+                    .to_owned(),
+            ]
+            .join("\n"),
+        );
+    }
+    if object.contains_key("plan_hash")
+        && object.contains_key("payload_id")
+        && object.contains_key("execution_profile")
+    {
+        let mut lines = vec![
+            "Payload run plan (no execution)".to_owned(),
+            format!("Payload: {}", string_at(object.get("payload_id"), "?")),
+            format!(
+                "Target: {}/{} instance={} materialization={}",
+                string_at(object.get("project"), "?"),
+                string_at(object.get("branch_id"), "?"),
+                string_at(object.get("branch_instance_id"), "?"),
+                string_at(object.get("materialization_id"), "?")
+            ),
+            format!(
+                "Profile: {} / identity {}",
+                string_at(object.get("execution_profile"), "?"),
+                string_at(object.get("execution_identity"), "?")
+            ),
+            format!(
+                "Timeout / argv: {} seconds / {} item(s)",
+                object
+                    .get("timeout_seconds")
+                    .map_or_else(|| "?".to_owned(), compact_value),
+                object
+                    .get("argv")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len)
+            ),
+        ];
+        if let Some(blockers) = object.get("blockers").and_then(Value::as_array) {
+            lines.push(format!("Blockers: {}", blockers.len()));
+            for blocker in blockers.iter().filter_map(Value::as_str) {
+                lines.push(format!("  BLOCKED: {blocker}"));
+            }
+        }
+        if let Some(risks) = object.get("risks").and_then(Value::as_array) {
+            for risk in risks.iter().filter_map(Value::as_str) {
+                lines.push(format!("Risk: {risk}"));
+            }
+        }
+        lines.push(format!(
+            "Confirm plan: {}",
+            string_at(object.get("plan_hash"), "?")
+        ));
+        return Some(lines.join("\n"));
+    }
+    if object.contains_key("payload_id")
+        && object.contains_key("manifest_sha256")
+        && object.contains_key("entry_guest_path")
+    {
+        return Some(
+            [
+                "Payload record".to_owned(),
+                format!("Payload: {}", string_at(object.get("payload_id"), "?")),
+                format!("Status: {}", string_at(object.get("status"), "?")),
+                format!(
+                    "Materialization: {}",
+                    string_at(object.get("materialization_id"), "?")
+                ),
+                format!("Entry: {}", string_at(object.get("entry_guest_path"), "?")),
+                format!(
+                    "Manifest SHA-256: {}",
+                    string_at(object.get("manifest_sha256"), "?")
+                ),
+            ]
+            .join("\n"),
+        );
+    }
+    if object.contains_key("payloads")
+        && object.contains_key("current_materialization_id")
+        && object.contains_key("branch_instance_id")
+    {
+        let payloads = object.get("payloads").and_then(Value::as_array)?;
+        let mut lines = vec![
+            "Payload catalog (stored state; VM not contacted)".to_owned(),
+            format!("Project: {}", string_at(object.get("project"), "?")),
+            format!("Branch: {}", string_at(object.get("branch_id"), "?")),
+            format!(
+                "Current materialization: {}",
+                string_at(object.get("current_materialization_id"), "?")
+            ),
+            format!("Payloads: {}", payloads.len()),
+        ];
+        for payload in payloads.iter().filter_map(Value::as_object) {
+            lines.push(format!(
+                "  {}  {}  materialization={}  entry={}",
+                string_at(payload.get("payload_id"), "?"),
+                string_at(payload.get("status"), "?"),
+                string_at(payload.get("materialization_id"), "?"),
+                string_at(payload.get("entry_relative_path"), "?")
+            ));
+        }
+        return Some(lines.join("\n"));
+    }
+    None
+}
+
 fn human_summary(value: &serde_json::Value) -> Option<String> {
     let object = value.as_object()?;
+    if let Some(summary) = payload_human_summary(object) {
+        return Some(summary);
+    }
     if object.contains_key("manual_host_command")
         && object.contains_key("host_debugger_management")
         && object.contains_key("named_pipe")
@@ -7113,6 +7981,190 @@ mod tests {
                 let _ = child.wait();
             }
         }
+    }
+
+    #[test]
+    fn payload_cli_requires_explicit_intent_for_stage_and_run() {
+        let stage = Cli::try_parse_from([
+            "winbranch",
+            "payload",
+            "stage",
+            "test.exe",
+            "--name",
+            "test.exe",
+            "--branch",
+            "lab",
+            "--project",
+            "project",
+            "--explicit",
+        ])
+        .unwrap();
+        assert!(enforce_payload_explicit_intent(&stage).is_ok());
+        assert!(command_uses_virtualbox(&stage.command));
+        assert!(matches!(
+            stage.command,
+            Command::Payload {
+                command: PayloadCommand::Stage { .. }
+            }
+        ));
+
+        let implicit = Cli::try_parse_from([
+            "winbranch",
+            "payload",
+            "stage",
+            "test.exe",
+            "--name",
+            "test.exe",
+            "--branch",
+            "lab",
+        ])
+        .unwrap();
+        assert!(enforce_payload_explicit_intent(&implicit).is_err());
+
+        let plan = Cli::try_parse_from([
+            "winbranch",
+            "payload",
+            "run",
+            "payload-1",
+            "--execution-profile",
+            "unrestricted-system",
+            "--arg=-leading-hyphen",
+            "--timeout-seconds",
+            "30",
+            "--dry-run",
+            "--branch",
+            "lab",
+            "--project",
+            "project",
+            "--explicit",
+        ])
+        .unwrap();
+        assert_eq!(command_read_semantics(&plan.command), "pure-state-read");
+        assert!(!command_uses_virtualbox(&plan.command));
+        assert!(enforce_payload_explicit_intent(&plan).is_ok());
+        assert!(matches!(
+            plan.command,
+            Command::Payload {
+                command: PayloadCommand::Run {
+                    argv,
+                    execution_profile: PayloadExecutionProfileArg::UnrestrictedSystem,
+                    dry_run: true,
+                    ..
+                }
+            } if argv == vec!["-leading-hyphen"]
+        ));
+
+        let recovery = Cli::try_parse_from([
+            "winbranch",
+            "payload",
+            "run-recover",
+            "payload-run-1",
+            "--dry-run",
+            "--branch",
+            "lab",
+            "--project",
+            "project",
+            "--explicit",
+        ])
+        .unwrap();
+        assert_eq!(
+            command_read_semantics(&recovery.command),
+            "live-probe-no-persist"
+        );
+        assert!(command_uses_virtualbox(&recovery.command));
+        assert!(enforce_payload_explicit_intent(&recovery).is_ok());
+
+        let snapshot_payload = Cli::try_parse_from([
+            "winbranch",
+            "snapshot",
+            "payload-test",
+            "clean",
+            "--source",
+            "test.exe",
+            "--name",
+            "test.exe",
+            "--arg=-leading",
+            "--execution-profile",
+            "unrestricted-user",
+            "--results",
+            r"C:\results",
+            "--branch",
+            "lab",
+            "--project",
+            "project",
+            "--explicit",
+        ])
+        .unwrap();
+        assert!(command_uses_virtualbox(&snapshot_payload.command));
+        assert!(enforce_payload_explicit_intent(&snapshot_payload).is_ok());
+        assert!(matches!(
+            snapshot_payload.command,
+            Command::Snapshot {
+                command: SnapshotCommand::PayloadTest {
+                    argv,
+                    execution_profile: PayloadExecutionProfileArg::UnrestrictedUser,
+                    ..
+                }
+            } if argv == vec!["-leading"]
+        ));
+    }
+
+    #[test]
+    fn payload_human_summaries_surface_ids_blockers_and_exit_without_dumping_output() {
+        let staged = json!({
+            "payload":{
+                "payload_id":"payload-1",
+                "project_id":"lab",
+                "branch_id":"branch",
+                "materialization_id":"materialization-1",
+                "entry_guest_path":r"C:\payload.exe",
+                "manifest_sha256":"abcd",
+                "file_count":1,
+                "total_size_bytes":4,
+            },
+            "transfer":{},
+        });
+        let staged_summary = human_summary(&staged).unwrap();
+        assert!(staged_summary.contains("Payload: payload-1"));
+        assert!(staged_summary.contains("Manifest SHA-256: abcd"));
+
+        let plan = json!({
+            "project":"lab",
+            "branch_id":"branch",
+            "branch_instance_id":"instance-1",
+            "materialization_id":"materialization-1",
+            "payload_id":"payload-1",
+            "execution_profile":"RESTRICTED",
+            "execution_identity":"restricted runner",
+            "timeout_seconds":30,
+            "argv":[],
+            "blockers":["PAYLOAD_RESTRICTED_RUNNER_UNAVAILABLE"],
+            "risks":[],
+            "plan_hash":"plan-hash",
+        });
+        let plan_summary = human_summary(&plan).unwrap();
+        assert!(plan_summary.contains("BLOCKED: PAYLOAD_RESTRICTED_RUNNER_UNAVAILABLE"));
+        assert!(plan_summary.contains("Confirm plan: plan-hash"));
+
+        let result = json!({
+            "plan":{
+                "payload_id":"payload-1",
+                "execution_profile":"UNRESTRICTED_USER",
+                "execution_identity":"guest",
+            },
+            "run":{
+                "run_id":"run-1",
+                "status":"EXITED",
+                "termination_kind":"EXITED",
+                "exit_code":5,
+                "result":{"stdout":"must-not-be-rendered"},
+            },
+            "stdout_artifact":{"relative_path":"payload-runs/run-1/stdout.txt"},
+            "stderr_artifact":{"relative_path":"payload-runs/run-1/stderr.txt"},
+        });
+        let result_summary = human_summary(&result).unwrap();
+        assert!(result_summary.contains("Exit code: 5"));
+        assert!(!result_summary.contains("must-not-be-rendered"));
     }
 
     #[test]
@@ -9584,7 +10636,7 @@ mod tests {
         visit(&Cli::command(), "winbranch", &mut manifest);
         assert_eq!(
             content_hash(&manifest).unwrap(),
-            "ced54bd3ddc55cc12a0b7b2f8539a9192e4318f6b74041bc8bc77e7327801565",
+            "697de6320729a011f7b7fec1734bb52f6913530e18f76adf478fced5ed4c6ab6",
             "review public command/argument/help drift and update this golden only with the docs"
         );
     }

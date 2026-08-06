@@ -13,6 +13,10 @@
 /coverage/
 /lcov.info
 
+# Generated internal deployment bundles. They contain unsigned binaries,
+# generated manifests/checksums, and copied operational documentation.
+/internal-release/
+
 # WinBranch runtime state. May contain VM identifiers, task arguments,
 # guest-control request/response/event files, local paths and SQLite history.
 /state/

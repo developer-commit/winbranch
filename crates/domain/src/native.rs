@@ -88,12 +88,12 @@ impl BaseSpec {
         if !self.vm.name.starts_with("[SEALED] ") || self.vm.name.len() <= "[SEALED] ".len() {
             return Err("vm.name must start with '[SEALED] '".to_owned());
         }
-        if !(1..=4).contains(&self.vm.cpu)
-            || !(2048..=4096).contains(&self.vm.memory_mb)
-            || self.vm.disk_gb != 32
+        if !(1..=32).contains(&self.vm.cpu)
+            || !(2048..=131_072).contains(&self.vm.memory_mb)
+            || !(32..=2_048).contains(&self.vm.disk_gb)
         {
             return Err(
-                "base VM limits are cpu 1..=4, memory_mb 2048..=4096, and disk_gb exactly 32"
+                "base VM limits are cpu 1..=32, memory_mb 2048..=131072, and disk_gb 32..=2048"
                     .to_owned(),
             );
         }
@@ -120,8 +120,8 @@ impl BaseSpec {
         if self.timeouts.install_seconds == 0 || self.timeouts.guest_control_seconds == 0 {
             return Err("timeout values must be greater than zero".to_owned());
         }
-        if self.resources.max_running_branches != 1 {
-            return Err("resources.max_running_branches must be exactly 1".to_owned());
+        if !(1..=16).contains(&self.resources.max_running_branches) {
+            return Err("resources.max_running_branches must be between 1 and 16".to_owned());
         }
         if self.resources.min_host_free_after_start_mb < 1_024 {
             return Err("resources.min_host_free_after_start_mb must be at least 1024".to_owned());
@@ -538,6 +538,25 @@ windows: { username: vmadmin, credential_id: lab-admin }
     }
 
     #[test]
+    fn research_vm_resources_and_bounded_concurrency_are_configurable() {
+        let yaml = r#"
+schema_version: 2
+project: lab
+base_id: research
+iso: { path: windows.iso }
+vm: { name: "[SEALED] research", cpu: 16, memory_mb: 32768, disk_gb: 512 }
+windows: { username: vmadmin, credential_id: lab-admin }
+resources: { max_running_branches: 4, min_host_free_after_start_mb: 1536 }
+"#;
+        let spec: BaseSpec = serde_yaml::from_str(yaml).unwrap();
+        spec.validate_contract().unwrap();
+        assert_eq!(spec.vm.cpu, 16);
+        assert_eq!(spec.vm.memory_mb, 32_768);
+        assert_eq!(spec.vm.disk_gb, 512);
+        assert_eq!(spec.resources.max_running_branches, 4);
+    }
+
+    #[test]
     fn every_sample_recipe_matches_schema_and_runtime_contract() {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
         let workspace = manifest.join("../..");
@@ -606,7 +625,7 @@ windows: { username: vmadmin, credential_id: lab-admin }
         cases.push(ambiguous_iso);
 
         let mut unsupported_concurrency = base;
-        unsupported_concurrency["resources"]["max_running_branches"] = json!(2);
+        unsupported_concurrency["resources"]["max_running_branches"] = json!(17);
         cases.push(unsupported_concurrency);
 
         for value in cases {

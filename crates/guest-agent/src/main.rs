@@ -46,6 +46,7 @@ const EXCHANGE_ROOT: &str = r"C:\ProgramData\WinBranch\exchange";
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 const MAX_EXCHANGE_FILES: usize = 10_000;
 const MAX_EXCHANGE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_PAYLOAD_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 static ACTIVE_PROCESSES: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
 static CANCELED_REQUESTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -1561,6 +1562,121 @@ fn execute(
                 emitter,
             )
         }
+        "payload.run" => {
+            let project = required_string(args, "project")?;
+            let branch = required_string(args, "branch")?;
+            let entry_relative_path = required_string(args, "entry_relative_path")?;
+            let expected_sha256 = required_string(args, "sha256")?;
+            let execution_profile = required_string(args, "execution_profile")?;
+            let timeout_seconds = required_u64(args, "timeout_seconds")?;
+            if execution_profile != "UNRESTRICTED_SYSTEM" {
+                return Err(AgentError::Argument(
+                    "payload.run execution_profile must be UNRESTRICTED_SYSTEM",
+                ));
+            }
+            if !(1..=86_400).contains(&timeout_seconds) {
+                return Err(AgentError::Argument("timeout_seconds"));
+            }
+            let argv = args
+                .get("argv")
+                .and_then(Value::as_array)
+                .ok_or(AgentError::Argument("argv"))?
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|value| value.len() <= 32_767 && !value.contains('\0'))
+                        .map(str::to_owned)
+                        .ok_or(AgentError::Argument("argv"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if argv.len() > 256 {
+                return Err(AgentError::Argument("argv"));
+            }
+            let root = ensure_exchange_root(&project, &branch, false)?;
+            let relative = exchange_relative_path(&entry_relative_path)?;
+            let entry = root.join(relative);
+            ensure_path_has_no_reparse(&entry)?;
+            let metadata = fs::symlink_metadata(&entry)?;
+            reject_reparse_metadata(&entry, &metadata)?;
+            if !metadata.is_file() {
+                return Err(AgentError::ExchangePath(
+                    "payload entry is not a regular file".to_owned(),
+                ));
+            }
+            let actual_sha256 = sha256(&entry)?;
+            if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
+                return Err(AgentError::ExchangePath(
+                    "payload entry SHA-256 mismatch".to_owned(),
+                ));
+            }
+            run_payload_with_timeout(&entry, &argv, Duration::from_secs(timeout_seconds), emitter)
+        }
+        "payload.output.delete" => {
+            let request_id = required_string(args, "request_id")?;
+            if !valid_request_id(&request_id) {
+                return Err(AgentError::Argument("request_id"));
+            }
+            let outbox = Path::new(DEFAULT_ROOT).join("outbox");
+            let stdout_path = outbox.join(format!("{request_id}.stdout.bin"));
+            let stderr_path = outbox.join(format!("{request_id}.stderr.bin"));
+            let response_path = outbox.join(format!("{request_id}.result.json"));
+            let events_path = outbox.join(format!("{request_id}.result.events.jsonl"));
+            let mut removed = Vec::new();
+            for path in [&stdout_path, &stderr_path, &response_path, &events_path] {
+                if path.is_file() {
+                    fs::remove_file(path)?;
+                    removed.push(path.to_string_lossy().into_owned());
+                }
+            }
+            let journal = Path::new(DEFAULT_ROOT).join("journal").join(&request_id);
+            if journal.is_dir()
+                && journal.join("result.json").is_file()
+                && fs::read(journal.join("request.json"))
+                    .ok()
+                    .and_then(|body| serde_json::from_slice::<AgentRequest>(&body).ok())
+                    .is_some_and(|request| request.operation == "payload.run")
+            {
+                remove_exchange_tree_verified(&journal)?;
+                removed.push(journal.to_string_lossy().into_owned());
+            }
+            Ok(OperationResult {
+                changed: !removed.is_empty(),
+                output: None,
+                reboot_required: false,
+                data: json!({"request_id":request_id,"removed":removed}),
+            })
+        }
+        "payload.delete" => {
+            let project = required_string(args, "project")?;
+            let branch = required_string(args, "branch")?;
+            let payload_id = required_string(args, "payload_id")?;
+            validate_exchange_identifier(&payload_id, "payload_id")?;
+            if !payload_id.starts_with("payload-") {
+                return Err(AgentError::Argument("payload_id"));
+            }
+            let expected_manifest = args
+                .get("manifest")
+                .cloned()
+                .ok_or(AgentError::Argument("manifest"))?;
+            let payload_relative_path = format!("payloads/{payload_id}");
+            let root = ensure_exchange_root(&project, &branch, false)?;
+            let (removed, actual_manifest) =
+                delete_payload_tree_at(&root, &payload_relative_path, &expected_manifest)?;
+            Ok(OperationResult {
+                changed: removed,
+                output: None,
+                reboot_required: false,
+                data: json!({
+                    "project":project,
+                    "branch":branch,
+                    "payload_id":payload_id,
+                    "relative_path":payload_relative_path,
+                    "manifest":actual_manifest,
+                    "removed":removed,
+                }),
+            })
+        }
         "artifact.stage" => {
             let destination = required_string(args, "destination")?;
             let profile = required_string(args, "profile")?;
@@ -1878,6 +1994,199 @@ fn read_stream(
         }
     }
     Ok(captured)
+}
+
+fn run_payload_with_timeout(
+    executable: &Path,
+    argv: &[String],
+    timeout: Duration,
+    emitter: Option<&EventEmitter>,
+) -> Result<OperationResult, AgentError> {
+    let working_directory = executable.parent().ok_or_else(|| {
+        AgentError::ExchangePath("payload entry has no working directory".to_owned())
+    })?;
+    let mut command = Command::new(executable);
+    command
+        .args(argv)
+        .current_dir(working_directory)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+    let mut child = command.spawn()?;
+    let process_id = child.id();
+    let active_request_id = emitter.map(|emitter| emitter.request_id.clone());
+    if let Some(request_id) = active_request_id.as_ref() {
+        ACTIVE_PROCESSES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .map_err(|_| io::Error::other("active process registry is poisoned"))?
+            .insert(request_id.clone(), process_id);
+    }
+    if let Some(emitter) = emitter {
+        emitter.update_job_state(
+            "RUNNING",
+            Some(process_id),
+            json!({"operation":"payload.run","executable":executable}),
+        );
+        emitter.emit(
+            "process.started",
+            format!("payload process {process_id} started"),
+            json!({"process_id":process_id,"operation":"payload.run"}),
+        );
+    }
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("payload stdout pipe is missing"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("payload stderr pipe is missing"))?;
+    let stdout_emitter = emitter.cloned();
+    let stderr_emitter = emitter.cloned();
+    let stdout_reader = thread::spawn(move || {
+        read_stream_bounded(stdout, "stdout", stdout_emitter, MAX_PAYLOAD_CAPTURE_BYTES)
+    });
+    let stderr_reader = thread::spawn(move || {
+        read_stream_bounded(stderr, "stderr", stderr_emitter, MAX_PAYLOAD_CAPTURE_BYTES)
+    });
+    let timed_out = child.wait_timeout(timeout)?.is_none();
+    if timed_out {
+        let pid = process_id.to_string();
+        let mut taskkill = Command::new("taskkill.exe");
+        taskkill
+            .args(["/PID", &pid, "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = taskkill.output();
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    if let Some(request_id) = active_request_id.as_ref()
+        && let Ok(mut active) = ACTIVE_PROCESSES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+    {
+        active.remove(request_id);
+    }
+    let (stdout, stdout_truncated) = stdout_reader
+        .join()
+        .map_err(|_| io::Error::other("payload stdout reader panicked"))??;
+    let (stderr, stderr_truncated) = stderr_reader
+        .join()
+        .map_err(|_| io::Error::other("payload stderr reader panicked"))??;
+    let canceled = active_request_id.as_ref().is_some_and(|request_id| {
+        CANCELED_REQUESTS
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .map(|mut canceled| canceled.remove(request_id))
+            .unwrap_or(false)
+    });
+    if canceled {
+        return Err(AgentError::Canceled(
+            active_request_id.unwrap_or_else(|| "unknown".to_owned()),
+        ));
+    }
+    let termination_kind = if timed_out {
+        "TIMED_OUT"
+    } else if status.code().is_some() {
+        "EXITED"
+    } else {
+        "TERMINATED"
+    };
+    let exit_code = status
+        .code()
+        .map(|code| u32::from_ne_bytes(code.to_ne_bytes()));
+    let (stdout_guest_path, stderr_guest_path) =
+        if let Some(request_id) = active_request_id.as_deref() {
+            let outbox = Path::new(DEFAULT_ROOT).join("outbox");
+            let stdout_path = outbox.join(format!("{request_id}.stdout.bin"));
+            let stderr_path = outbox.join(format!("{request_id}.stderr.bin"));
+            atomic_write_bytes(&stdout_path, &stdout)?;
+            atomic_write_bytes(&stderr_path, &stderr)?;
+            (
+                Some(stdout_path.to_string_lossy().into_owned()),
+                Some(stderr_path.to_string_lossy().into_owned()),
+            )
+        } else {
+            (None, None)
+        };
+    let data = json!({
+        "termination_kind":termination_kind,
+        "timed_out":timed_out,
+        "exit_code":exit_code,
+        "exit_code_hex":exit_code.map(|code|format!("0x{code:08X}")),
+        "process_id":process_id,
+        "execution_identity":"LocalSystem",
+        "working_directory":working_directory,
+        "stdout_truncated":stdout_truncated,
+        "stderr_truncated":stderr_truncated,
+        "capture_limit_bytes_per_stream":MAX_PAYLOAD_CAPTURE_BYTES,
+        "stdout_guest_path":stdout_guest_path,
+        "stderr_guest_path":stderr_guest_path,
+        "stdout_size_bytes":stdout.len(),
+        "stderr_size_bytes":stderr.len(),
+        "stdout_sha256":sha256_bytes(&stdout),
+        "stderr_sha256":sha256_bytes(&stderr),
+        "stdout_preview":payload_output_preview(&stdout),
+        "stderr_preview":payload_output_preview(&stderr),
+    });
+    Ok(OperationResult {
+        changed: true,
+        output: None,
+        reboot_required: false,
+        data,
+    })
+}
+
+fn payload_output_preview(value: &[u8]) -> String {
+    const PREVIEW_BYTES: usize = 4 * 1024;
+    String::from_utf8_lossy(&value[..value.len().min(PREVIEW_BYTES)]).into_owned()
+}
+
+fn read_stream_bounded(
+    mut stream: impl Read,
+    kind: &'static str,
+    emitter: Option<EventEmitter>,
+    limit: usize,
+) -> io::Result<(Vec<u8>, bool)> {
+    let mut captured = Vec::new();
+    let mut truncated = false;
+    let mut truncation_reported = false;
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let read = stream.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        let remaining = limit.saturating_sub(captured.len());
+        let captured_now = remaining.min(read);
+        captured.extend_from_slice(&buffer[..captured_now]);
+        if captured_now < read {
+            truncated = true;
+        }
+        if captured_now > 0
+            && let Some(emitter) = emitter.as_ref()
+        {
+            let message = String::from_utf8_lossy(&buffer[..captured_now])
+                .trim()
+                .to_owned();
+            if !message.is_empty() {
+                emitter.emit(kind, &message, json!({"line":message}));
+            }
+        }
+        if truncated
+            && !truncation_reported
+            && let Some(emitter) = emitter.as_ref()
+        {
+            emitter.emit(
+                "output.truncated",
+                format!("{kind} capture reached {limit} bytes"),
+                json!({"stream":kind,"capture_limit_bytes":limit}),
+            );
+            truncation_reported = true;
+        }
+    }
+    Ok((captured, truncated))
 }
 
 fn structured_powershell_output(stdout: &[u8]) -> Value {
@@ -2318,6 +2627,91 @@ fn append_exchange_file(
     Ok(())
 }
 
+fn payload_manifest_from_inspection(inspection: &ExchangeInspection) -> Result<Value, AgentError> {
+    if inspection.kind != "directory" || inspection.files.is_empty() {
+        return Err(AgentError::ExchangePath(
+            "payload root must be a non-empty directory".to_owned(),
+        ));
+    }
+    let mut files = inspection
+        .files
+        .iter()
+        .map(|file| {
+            Ok(json!({
+                "relative_path":exchange_relative_path(&file.relative_path)?
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+                "size_bytes":file.size_bytes,
+                "sha256":file.sha256.to_ascii_lowercase(),
+            }))
+        })
+        .collect::<Result<Vec<_>, AgentError>>()?;
+    files.sort_by(|left, right| {
+        left.get("relative_path")
+            .and_then(Value::as_str)
+            .cmp(&right.get("relative_path").and_then(Value::as_str))
+    });
+    Ok(json!({"schema_version":1,"files":files}))
+}
+
+fn delete_payload_tree_at(
+    exchange_root: &Path,
+    payload_relative_path: &str,
+    expected_manifest: &Value,
+) -> Result<(bool, Option<Value>), AgentError> {
+    let payload_path = exchange_root.join(exchange_relative_path(payload_relative_path)?);
+    ensure_existing_ancestors_have_no_reparse(&payload_path)?;
+    match fs::symlink_metadata(&payload_path) {
+        Ok(_) => {
+            let inspection = inspect_exchange_path_at(exchange_root, payload_relative_path)?;
+            let actual_manifest = payload_manifest_from_inspection(&inspection)?;
+            if &actual_manifest != expected_manifest {
+                return Err(AgentError::ExchangePath(
+                    "payload manifest changed; refusing deletion".to_owned(),
+                ));
+            }
+            remove_exchange_tree_verified(&payload_path)?;
+            Ok((true, Some(actual_manifest)))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((false, None)),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn remove_exchange_tree_verified(path: &Path) -> Result<(), AgentError> {
+    let metadata = fs::symlink_metadata(path)?;
+    reject_reparse_metadata(path, &metadata)?;
+    if metadata.is_file() {
+        fs::remove_file(path)?;
+        return Ok(());
+    }
+    if !metadata.is_dir() {
+        return Err(AgentError::ExchangePath(format!(
+            "payload delete target is not a regular file or directory: {}",
+            path.display()
+        )));
+    }
+    let mut children = fs::read_dir(path)?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    children.sort();
+    for child in children {
+        remove_exchange_tree_verified(&child)?;
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    reject_reparse_metadata(path, &metadata)?;
+    if !metadata.is_dir() {
+        return Err(AgentError::ExchangePath(format!(
+            "payload directory changed during deletion: {}",
+            path.display()
+        )));
+    }
+    fs::remove_dir(path)?;
+    Ok(())
+}
+
 fn ensure_exchange_root(project: &str, branch: &str, create: bool) -> Result<PathBuf, AgentError> {
     validate_exchange_identifier(project, "project")?;
     validate_exchange_identifier(branch, "branch")?;
@@ -2711,6 +3105,87 @@ fn append_log(root: &Path, message: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn payload_capture_is_bounded_while_the_stream_is_drained() {
+        let (captured, truncated) =
+            read_stream_bounded(Cursor::new(b"first\nsecond\n"), "stdout", None, 8).unwrap();
+        assert_eq!(captured, b"first\nse");
+        assert!(truncated);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn payload_direct_result_preserves_raw_hash_size_and_preview_newlines() {
+        let result = run_payload_with_timeout(
+            Path::new(r"C:\Windows\System32\cmd.exe"),
+            &[
+                "/d".to_owned(),
+                "/c".to_owned(),
+                "echo first&echo second".to_owned(),
+            ],
+            Duration::from_secs(10),
+            None,
+        )
+        .unwrap();
+        assert!(result.output.is_none());
+        assert_eq!(result.data["exit_code"], 0);
+        let stdout = result.data["stdout_preview"].as_str().unwrap();
+        assert!(stdout.contains("first\r\nsecond"));
+        assert!(stdout.ends_with("\r\n"));
+        assert_eq!(
+            result.data["stdout_size_bytes"].as_u64().unwrap(),
+            stdout.len() as u64
+        );
+        assert_eq!(
+            result.data["stdout_sha256"].as_str().unwrap(),
+            sha256_bytes(stdout.as_bytes())
+        );
+    }
+
+    #[test]
+    fn payload_run_is_a_direct_exact_file_operation_not_powershell_policy() {
+        let source = include_str!("main.rs");
+        let start = source.find("\"payload.run\" =>").unwrap();
+        let end = source[start..].find("\"artifact.stage\"").unwrap() + start;
+        let implementation = &source[start..end];
+        assert!(implementation.contains("ensure_exchange_root"));
+        assert!(implementation.contains("ensure_path_has_no_reparse"));
+        assert!(implementation.contains("payload entry SHA-256 mismatch"));
+        assert!(implementation.contains("run_payload_with_timeout"));
+        assert!(!implementation.contains("powershell_with_timeout"));
+    }
+
+    #[test]
+    fn payload_delete_is_manifest_bound_and_uses_verified_leaf_first_removal() {
+        let source = include_str!("main.rs");
+        let start = source.find("\"payload.delete\" =>").unwrap();
+        let end = source[start..].find("\"artifact.stage\"").unwrap() + start;
+        let implementation = &source[start..end];
+        assert!(implementation.contains("delete_payload_tree_at"));
+        assert!(source.contains("payload_manifest_from_inspection"));
+        assert!(source.contains("payload manifest changed; refusing deletion"));
+
+        let directory = tempfile::tempdir().unwrap();
+        let payload = directory.path().join("payloads").join("payload-test");
+        fs::create_dir_all(payload.join("nested")).unwrap();
+        fs::write(payload.join("one.bin"), b"one").unwrap();
+        fs::write(payload.join("nested").join("two.bin"), b"two").unwrap();
+        let inspection =
+            inspect_exchange_path_at(directory.path(), "payloads/payload-test").unwrap();
+        let manifest = payload_manifest_from_inspection(&inspection).unwrap();
+        let (removed, actual) =
+            delete_payload_tree_at(directory.path(), "payloads/payload-test", &manifest).unwrap();
+        assert!(removed);
+        assert_eq!(actual, Some(manifest.clone()));
+        assert!(!payload.exists());
+        let (removed, actual) =
+            delete_payload_tree_at(directory.path(), "payloads/payload-test", &manifest).unwrap();
+        assert!(!removed);
+        assert_eq!(actual, None);
+        assert!(directory.path().exists());
+    }
 
     #[test]
     fn rejects_arbitrary_operations() {

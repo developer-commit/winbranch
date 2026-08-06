@@ -2,7 +2,7 @@
 
 기준: 2026-08-06 (Asia/Seoul)
 대상: 현재 작업 트리와 VirtualBox 7.2.6 실제 fixture
-최종 판정: **PASS — snapshot 완료 계획 75/75, 장기 CLI/UX와 debugger 책임 경계 완료**
+최종 판정: **PASS — snapshot 완료 계획 75/75, 장기 CLI/UX, debugger 책임 경계와 clean snapshot payload 실행 완료**
 
 이 문서는 자동 테스트, 실제 환경 인수 절차와 최신 결과의 단일 기준이다. 사용자 명령은 [USAGE.md](USAGE.md), 구현 계약은 [IMPLEMENTATION.md](IMPLEMENTATION.md)를 참고한다.
 
@@ -11,25 +11,25 @@
 | 검증 | 결과 |
 |---|---|
 | `cargo fmt --all -- --check` | PASS |
-| `cargo check --workspace --all-targets --jobs 1` | PASS |
-| `cargo test --workspace --all-targets --jobs 1` | PASS, 168 passed / 0 failed |
-| `cargo test --release --workspace --all-targets --jobs 1` | PASS, 168 passed / 0 failed |
-| `cargo test --workspace --doc --jobs 1` | PASS |
-| `cargo clippy --workspace --all-targets --all-features --jobs 1 -- -D warnings` | PASS |
-| `cargo build --release --workspace --jobs 1` | PASS |
-| release CLI version/help와 Markdown parser/golden | PASS, `winbranch 0.1.0` |
+| `cargo check --workspace --all-targets --locked --offline --jobs 1` | PASS |
+| `cargo test --workspace --all-targets --locked --offline --jobs 1` | PASS, 185 passed / 0 failed |
+| `cargo test --release --workspace --all-targets --locked --offline --jobs 1` | PASS, 185 passed / 0 failed |
+| `cargo test --workspace --doc --locked --offline --jobs 1` | PASS |
+| `cargo clippy --workspace --all-targets --all-features --locked --offline --jobs 1 -- -D warnings` | PASS |
+| `cargo build --release --workspace --locked --offline --jobs 1` | PASS |
+| release CLI version/help, payload help와 Markdown parser/golden | PASS, `winbranch 0.1.0` |
 | `git diff --check` | PASS |
 
 재현 명령:
 
 ```powershell
 cargo fmt --all -- --check
-cargo check --workspace --all-targets --jobs 1
-cargo test --workspace --all-targets --jobs 1
-cargo test --release --workspace --all-targets --jobs 1
-cargo test --workspace --doc --jobs 1
-cargo clippy --workspace --all-targets --all-features --jobs 1 -- -D warnings
-cargo build --release --workspace --jobs 1
+cargo check --workspace --all-targets --locked --offline --jobs 1
+cargo test --workspace --all-targets --locked --offline --jobs 1
+cargo test --release --workspace --all-targets --locked --offline --jobs 1
+cargo test --workspace --doc --locked --offline --jobs 1
+cargo clippy --workspace --all-targets --all-features --locked --offline --jobs 1 -- -D warnings
+cargo build --release --workspace --locked --offline --jobs 1
 git diff --check
 ```
 
@@ -124,6 +124,8 @@ Preflight 종료 조건:
 - read semantics 분류
 - destructive plan/receipt renderer
 - snapshot topology/materialization/assurance renderer
+- payload stage/run parser, mandatory explicit intent, profile와 pure dry-run semantics
+- payload manifest root binding, sorting/hash stability와 unsigned Windows exit code
 - Markdown의 모든 `winbranch` 예제 parser 검증
 - README 소개 전용과 `docs/USAGE.md`, `IMPLEMENTATION.md`, `TESTING.md` 단일 문서 구조 검증
 
@@ -134,6 +136,8 @@ Preflight 종료 조건:
 - update progress, timeout, journal replay와 cancel
 - mTLS token/certificate/firewall/NAT ownership
 - safe exchange path와 overwrite content evidence
+- direct payload operation이 PowerShell AST 경로를 사용하지 않는지 검증
+- payload output의 stream별 8 MiB bounded capture와 drain/truncation evidence
 - VirtualBox NAT parsing, HRESULT와 C API version gate
 - BSTR/SAFEARRAY/interface/progress resource lifecycle
 
@@ -156,6 +160,7 @@ Preflight 종료 조건:
 | backup | user path failure domain, full clone, re-hash, isolated restore drill |
 | external mutation | foreign/orphaned/managed drift/external checkout을 자동 소유·삭제하지 않음 |
 | debug | guest/UART/connection guidance와 external host-process 책임 경계 |
+| payload | stage manifest가 instance/materialization에 묶이고 explicit unrestricted run이 exact hash/argv/identity/plan으로 실행되며 control loss도 run/receipt를 남김 |
 | artifact | immutable instance/materialization provenance, verify/export/prune 안전성 |
 | 자동화 | explicit target, JSON-only stdout, JSONL stderr, stable exit/error contract |
 
@@ -354,6 +359,38 @@ winbranch debug host status
 - Fault clone 5개에서 4,916,391,936 bytes, metrics clone에서 2,162,835,456 bytes 회수
 - Snapshot UX overwrite 인수의 disposable VM/media 3,625,983,776 bytes 회수
 
+### 7.4 Payload 정책 구현 검증
+
+2026-08-06에는 자동 판정과 함께 clean snapshot에서 host executable을 stage·실행·수집·회수하는 실제 VirtualBox 수용 경로를 최소 1회 검증했다.
+
+자동 판정:
+
+- v17 DB fixture가 additive v19 payload schema로 migration되고 complete plan, stable agent request ID, process ID와 `CANCELED` terminal 상태를 보존함
+- payload가 branch instance/materialization에 고정되고 `RUNNING`에서 terminal 상태로 한 번만 전이됨
+- CLI가 `--explicit --project --branch`와 dry-run/confirm을 강제하며 `runs`, `run-show`, plan-bound `run-recover`, idempotent exact-root `delete`를 공개함
+- guest agent가 PowerShell AST 우회 없이 exact exchange path, no-reparse, full manifest/SHA-256을 검증하고 stream별 8 MiB bounded capture를 EOF까지 drain함
+- raw stdout/stderr를 immutable `.bin` artifact로 보존하고 termination evidence가 `EXITED`, `TIMED_OUT`, `CONTROL_LOST`를 혼동하지 않음
+
+실환경 수용:
+
+| 항목 | 결과 |
+|---|---|
+| source | `payload-acceptance-20260806-v19`의 cold snapshot `PayloadAcceptance` |
+| workload | host `C:\Windows\System32\whoami.exe`, `unrestricted-system`, timeout 120초 |
+| operation/test | `op-fe1f1da6b69147f58d4be13fe227ce5a`, `snapshot-test-run-4eeb4083-05a0-4cde-9c90-2d7e9b6b97ff` |
+| process result | `EXITED`, exit code 0, identity `LocalSystem`, stdout `nt authority\system\r\n` |
+| raw stdout | 21 bytes, SHA-256 `1d11fe0d35f45662cdc2e6237b8a12d402752770ca2f76c2ac3ef54f0b006fb6` |
+| raw stderr | 0 bytes, SHA-256 `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| result | atomic JSON SHA-256 `a26cb4e8740f4c94acc64b4d6b53eba90b61a12053276f61950c7d10f7bff9bd` |
+| clean-state/cleanup | `CLEAN_EPHEMERAL_SNAPSHOT_CLONE_SINGLE_WORKLOAD`; disposable branch 자동 destroy, 871,575,770 bytes 회수 |
+| memory | 모든 VM start에 `--safe 1536`; 실행 중 관측 최저 available memory 약 3,229 MiB |
+
+첫 시도는 disposable clone의 자체 `PENDING` materialization을 일반 `VERIFIED` 시작 gate가 거부해 `MATERIALIZATION_PENDING`으로 종료됐다. 해당 clone을 exact destroy plan으로 회수하고 test recovery를 terminalize한 뒤, snapshot-test가 만든 정확한 pending target에만 적용되는 start/identity helper를 추가했다. `snapshot_test_clean_verification_uses_pending_scoped_guest_helpers` 회귀 테스트와 위 재실행이 모두 통과했다.
+
+수용용 disposable branch, source branch와 sealed base는 각각 dry-run/confirm hash를 거쳐 모두 회수했다. 총 logical 회수량은 20,021,141,406 bytes이며, 최종 상태는 실행 VM 0, active lock 0, WinBranch 테스트 VM 0이다. 기존 외부 `kali-linux-2026.1-virtualbox-amd64` VM은 변경하지 않았다.
+
+실제 VM에서는 제품 핵심 happy path인 clean snapshot `unrestricted-system` 실행을 검증했다. `unrestricted-user`, 의도적 timeout, crash/reboot/control-loss는 실행 중인 연구 VM을 추가로 교란하지 않도록 자동 회귀 테스트로만 검증했으며 실제 VM 성공을 주장하지 않는다.
+
 ## 8. 최종 완료 기준
 
 다음 조건이 모두 충족돼야 PASS다.
@@ -366,5 +403,6 @@ winbranch debug host status
 6. Leaf delete, linked depth, process-kill, 외부 mutation과 user-path backup/restore drill 실제 인수를 통과한다.
 7. 실험용 VM/media/path/lock을 회수하고 canonical, unrelated VM, ISO, backup과 audit를 보존한다.
 8. Host debugger process를 제품이 실행·관찰·종료하지 않고 connection guidance만 정확히 제공한다.
+9. 명시적 payload가 exact hash/argv/identity에 묶여 실행되고 raw 결과를 외부에 보존하며 clean snapshot test의 disposable VM을 회수한다.
 
 현재 작업 트리는 이 완료 기준을 충족한다.

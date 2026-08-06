@@ -225,8 +225,10 @@ pub struct GuestProcessRequest<'a> {
     pub domain: &'a str,
     pub session_name: &'a str,
     pub executable: &'a str,
+    pub working_directory: &'a str,
     pub arguments: &'a [&'a str],
     pub environment_changes: &'a [&'a str],
+    pub cancel_requested: Option<&'a dyn Fn() -> bool>,
     pub timeout: Duration,
 }
 
@@ -238,6 +240,10 @@ pub struct GuestProcessReport {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+    pub stdout_bytes: Vec<u8>,
+    pub stderr_bytes: Vec<u8>,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
 }
 
 /// Guest credentials are borrowed and this request intentionally implements

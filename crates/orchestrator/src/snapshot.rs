@@ -1,4 +1,6 @@
-use crate::{NativeOrchestrator, WindowsIdentityProfile, wait_for_powered_off};
+use crate::{
+    NativeOrchestrator, PayloadExecutionProfile, WindowsIdentityProfile, wait_for_powered_off,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -351,6 +353,21 @@ pub struct SnapshotTestRecoveryReport {
     pub test_run: SnapshotTestRunRecord,
     pub ephemeral_instance: BranchInstanceRecord,
     pub receipt: OperationReceiptRecord,
+}
+
+#[derive(Debug, Clone)]
+enum SnapshotTestWorkload {
+    PowerShell {
+        profile: PathBuf,
+    },
+    Payload {
+        source: PathBuf,
+        name: String,
+        entry: Option<String>,
+        argv: Vec<String>,
+        timeout_seconds: u64,
+        execution_profile: PayloadExecutionProfile,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2721,6 +2738,55 @@ impl NativeOrchestrator {
         profile: &Path,
         results_root: &Path,
     ) -> Result<SnapshotTestReport> {
+        self.snapshot_test_workload(
+            project,
+            requested_branch,
+            reference,
+            SnapshotTestWorkload::PowerShell {
+                profile: profile.to_path_buf(),
+            },
+            results_root,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn snapshot_payload_test(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        reference: &str,
+        source: &Path,
+        name: &str,
+        entry: Option<&str>,
+        argv: &[String],
+        timeout_seconds: u64,
+        execution_profile: PayloadExecutionProfile,
+        results_root: &Path,
+    ) -> Result<SnapshotTestReport> {
+        self.snapshot_test_workload(
+            project,
+            requested_branch,
+            reference,
+            SnapshotTestWorkload::Payload {
+                source: source.to_path_buf(),
+                name: name.to_owned(),
+                entry: entry.map(str::to_owned),
+                argv: argv.to_vec(),
+                timeout_seconds,
+                execution_profile,
+            },
+            results_root,
+        )
+    }
+
+    fn snapshot_test_workload(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        reference: &str,
+        workload: SnapshotTestWorkload,
+        results_root: &Path,
+    ) -> Result<SnapshotTestReport> {
         let operation_id = self.active_operation_id()?;
         let source = self.snapshot_context(project, requested_branch)?;
         self.ensure_snapshot_mutation_allowed(&source)?;
@@ -2733,12 +2799,61 @@ impl NativeOrchestrator {
         if !results_root.is_absolute() {
             bail!("snapshot test --results must be an absolute external path");
         }
-        let profile = fs::canonicalize(profile)
-            .with_context(|| format!("failed to resolve test profile {}", profile.display()))?;
-        if !profile.is_file() {
-            bail!("snapshot test profile {} is not a file", profile.display());
-        }
-        let profile_sha256 = sha256_file(&profile)?;
+        let (workload, workload_spec) = match workload {
+            SnapshotTestWorkload::PowerShell { profile } => {
+                let profile = fs::canonicalize(&profile).with_context(|| {
+                    format!("failed to resolve test profile {}", profile.display())
+                })?;
+                if !profile.is_file() {
+                    bail!("snapshot test profile {} is not a file", profile.display());
+                }
+                let profile_sha256 = sha256_file(&profile)?;
+                (
+                    SnapshotTestWorkload::PowerShell {
+                        profile: profile.clone(),
+                    },
+                    json!({
+                        "kind":"restricted_powershell",
+                        "profile":profile,
+                        "profile_sha256":profile_sha256,
+                    }),
+                )
+            }
+            SnapshotTestWorkload::Payload {
+                source,
+                name,
+                entry,
+                argv,
+                timeout_seconds,
+                execution_profile,
+            } => {
+                let workload_spec = self.snapshot_payload_workload_spec(
+                    &source,
+                    &name,
+                    entry.as_deref(),
+                    &argv,
+                    timeout_seconds,
+                    execution_profile,
+                )?;
+                let source = workload_spec
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+                    .ok_or_else(|| anyhow!("payload workload specification omitted source"))?;
+                (
+                    SnapshotTestWorkload::Payload {
+                        source,
+                        name,
+                        entry,
+                        argv,
+                        timeout_seconds,
+                        execution_profile,
+                    },
+                    workload_spec,
+                )
+            }
+        };
+        let workload_hash = content_hash(&workload_spec)?;
         fs::create_dir_all(results_root)?;
         let results_root = fs::canonicalize(results_root)?;
         let backend = self.connect_backend()?;
@@ -2781,8 +2896,8 @@ impl NativeOrchestrator {
             "source_snapshot_uuid":source_snapshot.snapshot_uuid,
             "source_fingerprint":source_fingerprints.working,
             "target_branch":target_branch,
-            "profile":profile,
-            "profile_sha256":profile_sha256,
+            "workload":workload_spec,
+            "workload_hash":workload_hash,
             "results_root":results_root,
             "source_disk":source_disk,
             "target_disk":target_disk,
@@ -3008,15 +3123,50 @@ impl NativeOrchestrator {
             false,
         )?;
         self.start_branch(project, Some(&target_branch))?;
-        let test_execution = self.branch_powershell(
-            project,
-            Some(&target_branch),
-            &profile,
-            Duration::from_secs(900),
-        );
+        let test_execution = match &workload {
+            SnapshotTestWorkload::PowerShell { profile } => self
+                .branch_powershell(
+                    project,
+                    Some(&target_branch),
+                    profile,
+                    Duration::from_secs(900),
+                )
+                .map(|report| {
+                    json!({
+                        "passed":report.exit_code == Some(0),
+                        "kind":"restricted_powershell",
+                        "report":report,
+                    })
+                }),
+            SnapshotTestWorkload::Payload {
+                source,
+                name,
+                entry,
+                argv,
+                timeout_seconds,
+                execution_profile,
+            } => self.snapshot_payload_execute(
+                project,
+                &target_branch,
+                source,
+                name,
+                entry.as_deref(),
+                argv,
+                *timeout_seconds,
+                *execution_profile,
+                &results_root,
+                &test_run.test_run_id,
+            ),
+        };
         let stop = self.stop_branch(project, Some(&target_branch), false);
         let (test_passed, test_result) = match test_execution {
-            Ok(report) => (report.exit_code == Some(0), serde_json::to_value(report)?),
+            Ok(report) => (
+                report
+                    .get("passed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                report,
+            ),
             Err(error) => (false, json!({"error":format!("{error:#}")})),
         };
         if let Err(error) = stop {
@@ -3044,8 +3194,8 @@ impl NativeOrchestrator {
             "source_snapshot_uuid":source_snapshot.snapshot_uuid,
             "ephemeral_branch_id":target_branch,
             "ephemeral_vm_uuid":target.vm_uuid,
-            "profile":profile,
-            "profile_sha256":profile_sha256,
+            "workload":workload_spec,
+            "workload_hash":workload_hash,
             "passed":test_passed,
             "test":test_result,
             "clean_verify":clean_verify,
@@ -3206,7 +3356,7 @@ impl NativeOrchestrator {
             subject_status: terminal_status,
             request_hash: &content_hash(&json!({
                 "source_snapshot_uuid":source_snapshot.snapshot_uuid,
-                "profile_sha256":profile_sha256,
+                "workload_hash":workload_hash,
                 "results_root":results_root,
             }))?,
             plan_hash: Some(&plan_hash),
@@ -6094,8 +6244,10 @@ impl NativeOrchestrator {
                 materialization.materialization_id
             )),
         )?;
-        let start = self.start_branch_with_backend(backend, project, Some(branch_id))?;
-        let identity = self.branch_identity_with_backend(backend, project, Some(branch_id))?;
+        let start =
+            self.start_pending_snapshot_test_branch_with_backend(backend, project, branch_id)?;
+        let identity =
+            self.pending_snapshot_test_branch_identity_with_backend(backend, project, branch_id)?;
         let serial_running = backend.serial_port_state(&context.vm_uuid)?;
         let redirects_running = backend.nat_redirects(&context.vm_uuid)?;
         let shutdown_request = backend.request_guest_shutdown(&context.vm_uuid)?;
@@ -8697,5 +8849,65 @@ mod tests {
             );
         }
         assert!(!source.contains(concat!("set_native_branch_", "host_debugger")));
+    }
+
+    #[test]
+    fn snapshot_payload_test_reuses_clean_revert_destroy_lifecycle() {
+        let source = include_str!("snapshot.rs");
+        let start = source.find("fn snapshot_test_workload").unwrap();
+        let end = source[start..]
+            .find("pub fn snapshot_test_recover")
+            .map(|offset| start + offset)
+            .unwrap();
+        let implementation = &source[start..end];
+        let return_point = implementation
+            .find("\"test-return-point\"")
+            .expect("clean return point");
+        let branch_start = implementation
+            .find("self.start_branch")
+            .expect("disposable branch start");
+        let payload = implementation
+            .find("self.snapshot_payload_execute")
+            .expect("payload workload");
+        let branch_stop = implementation
+            .find("self.stop_branch")
+            .expect("disposable branch stop");
+        let external_result = implementation
+            .find("write_external_json_atomic")
+            .expect("external result commit");
+        let revert = implementation
+            .find("restore_branch_snapshot")
+            .expect("return-point revert");
+        let destroy = implementation
+            .find("self.destroy_branch")
+            .expect("disposable branch destroy");
+        assert!(
+            return_point < branch_start
+                && branch_start < payload
+                && payload < branch_stop
+                && branch_stop < external_result
+                && external_result < revert
+                && revert < destroy
+        );
+        assert!(implementation.contains("\"workload_hash\""));
+        assert!(
+            include_str!("native.rs")
+                .contains("\"CLEAN_EPHEMERAL_SNAPSHOT_CLONE_SINGLE_WORKLOAD\"")
+        );
+    }
+
+    #[test]
+    fn snapshot_test_clean_verification_uses_pending_scoped_guest_helpers() {
+        let source = include_str!("snapshot.rs");
+        let start = source.find("fn verify_snapshot_test_target").unwrap();
+        let end = source[start..]
+            .find("fn snapshot_fingerprints")
+            .map(|offset| start + offset)
+            .unwrap();
+        let implementation = &source[start..end];
+        assert!(implementation.contains("start_pending_snapshot_test_branch_with_backend"));
+        assert!(implementation.contains("pending_snapshot_test_branch_identity_with_backend"));
+        assert!(!implementation.contains("self.start_branch_with_backend("));
+        assert!(!implementation.contains("self.branch_identity_with_backend("));
     }
 }

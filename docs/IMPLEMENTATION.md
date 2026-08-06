@@ -72,7 +72,7 @@ Heartbeat는 별도 DB connection으로 갱신한다. Stale recovery는 PID와 c
 
 ### 3.2 Snapshot과 provenance
 
-현재 active schema는 v15 snapshot 모델을 포함한다.
+현재 active schema는 v19이며 v15 snapshot 모델, v18 payload 기본 모델과 v19 payload 실행 복구 metadata를 포함한다.
 
 - durable `branch_instance_id`
 - case-insensitive managed snapshot name과 삭제 tombstone
@@ -80,6 +80,7 @@ Heartbeat는 별도 DB connection으로 갱신한다. Stale recovery는 PID와 c
 - operation event와 checkpoint-bound receipt
 - clone dependency, protection reason, test run과 backup manifest
 - immutable artifact namespace
+- branch instance/materialization-bound payload manifest, terminal payload run과 stable recovery identity
 
 Snapshot topology의 물리적 진실은 VirtualBox UUID, parent/current pointer, modified bit, controller/attachment와 complete medium chain이다. DB는 ownership, logical name, captured lifecycle, materialization, dependency와 감사 이력을 소유한다.
 
@@ -102,6 +103,8 @@ provenance_namespace
 - 과거 KDNET/network state table은 migration의 `DROP TABLE IF EXISTS`와 migration test에만 남는다.
 - 과거 `host_debugger_state`, `windbg_pid` column은 destructive migration을 피하기 위한 inert compatibility data다. 현재 판단·출력·mutation·snapshot/destroy gate에 사용하지 않는다.
 - 숨김 CLI alias는 기존 input을 parse할 수 있지만 canonical command로 안내하거나 안전한 structured error를 반환한다.
+- v18은 `payloads`, `payload_runs`를 additive migration으로 만들며 payload ID를 project/branch/active instance/current materialization과 분리할 수 없게 FK와 record binding을 둔다.
+- v19는 기존 `payload_runs`를 transaction 안에서 rebuild하여 complete run plan, stable agent request ID와 guest process ID를 보존하고 `CANCELED` terminal status를 추가한다. v18 row는 기존 argv/timeout/profile/plan hash와 result/receipt를 손실 없이 이관한다.
 
 ## 4. Provisioning, update와 guest control
 
@@ -122,6 +125,22 @@ KB selector는 Windows 10, Windows 11과 연도별 Windows Server family, releas
 `kb select|reject`는 requested KB, recipe hash, guest identity와 정렬된 catalog candidate set의 approval fingerprint에 결정을 저장할 뿐 package side effect를 수행하지 않는다. `branch resume`이 installed state, prerequisite, live identity와 catalog를 다시 읽어 fingerprint를 재계산한다. Required prerequisite는 main KB decision 소비 전에 별도 결정적 선택, download/install, 선택적 reboot와 verify를 수행할 수 있다. 같은 fingerprint의 select는 persisted GUID를 operator override로 사용하고, reject는 해당 GUID를 제외한 뒤 결정적 필터를 다시 적용한다. Main candidate가 확정된 경우에만 download → single-MSU/size/SHA-256 검증 → install → 선택적 reboot → HotFix/package verify를 수행한다. Fingerprint가 변하면 과거 결정을 사용하지 않고 fresh deterministic selection 또는 새 `NEEDS_USER_ACTION`으로 전환한다.
 
 Guest agent는 LocalSystem allowlist operation만 수행한다. 제한된 branch PowerShell은 AST를 검사해 power/service control, nested shell, dynamic invocation과 WinBranch/Guest Additions control resource 변경을 차단한다.
+
+Payload 실행은 이 PowerShell policy를 전역 완화하지 않는 별도 allowlisted operation이다.
+
+1. `payload stage`가 bounded exchange의 고유 `payloads/<payload-id>` root에 host file tree를 atomic copy/hash-verify한다.
+2. State는 full manifest/hash, exact entry/hash, source path, active branch instance와 current VERIFIED materialization을 기록한다.
+3. `payload run --dry-run`은 state만 읽어 exact argv, timeout, VM/materialization, execution profile, recipe/credential/agent identity, working directory/fingerprint, risks/blockers를 `plan_hash`에 묶는다. 일반 run의 assurance는 clean-state 주장이 아닌 `MUTABLE_WORKING_STATE_BOUND_TO_MATERIALIZATION_ORIGIN`이다.
+4. Confirm은 plan을 새로 계산하고 guest manifest 전체를 live re-hash한다. VM start는 숨겨서 수행하지 않는다.
+5. `UNRESTRICTED_USER`는 recipe guest credential로 VirtualBox Guest Control direct process를 만들고, `UNRESTRICTED_SYSTEM`은 agent가 LocalSystem direct process를 만든다. Shell이나 PowerShell을 중간 command interpreter로 사용하지 않는다.
+6. 두 unrestricted profile은 executable 내용을 검사하지 않는다. Exact path/hash와 scope를 벗어나지 않는 한 service/reboot/crash/control-resource 영향도 명시적 사용자 의도로 허용한다.
+7. Agent와 VirtualBox capture는 stdout/stderr 각각 8 MiB로 제한하면서 pipe를 끝까지 drain한다. System timeout/cancel은 stable request cancel과 `taskkill /T /F`, user timeout/cancel은 VirtualBox `IGuestProcess::Terminate`를 요청하며 control loss도 terminal run/receipt를 먼저 보존한다.
+8. JSON/SQLite에는 captured size, SHA-256, 4 KiB lossy preview와 truncation만 저장한다. Exact captured bytes는 immutable `payload-runs/<run-id>/stdout.bin|stderr.bin` artifact에 필수로 기록하며 binary output을 text로 변환하지 않는다.
+9. Artifact persist 실패는 warning-success가 아니라 `FAILED/EVIDENCE_PERSIST_FAILED`다. System guest raw output은 host artifact와 terminal run/receipt가 durable해진 뒤 지우고 cleanup 실패는 payload delete에서 재시도한다.
+10. `payload runs|run-show`는 VM을 접촉하지 않는 durable 조회다. Orphan `RUNNING`은 plan-bound `run-recover`만 terminalize한다. Recovery는 payload를 재실행하지 않고 powered-off VM의 `CONTROL_LOST` 또는 동일 stable agent request의 terminal response만 사용하며 evidence 복원 실패는 `EVIDENCE_RECOVERY_FAILED`다.
+11. Plan-bound `payload delete`는 VM running, terminal run set과 exact live presence/manifest를 재확인한 뒤 exact guest payload root만 verified leaf-first로 제거한다. Guest side effect 뒤 host 중단으로 root가 이미 없는 경우에는 fresh absence-bound plan이 durable tombstone/receipt를 idempotent하게 완료한다. DB payload/run/receipt와 immutable host artifact는 history로 보존한다.
+
+`RESTRICTED` profile은 향후 낮은 권한 runner를 위한 예약 계약이다. 현재 안전하게 증명할 runner가 없으므로 plan blocker를 반환한다. 사용자가 권한을 이해하고 unrestricted profile을 명시한 경우에는 이 blocker를 적용하지 않는다.
 
 ## 5. Debug 구현과 책임 경계
 
@@ -187,6 +206,7 @@ Snapshot 완료 계획의 R1~R5 75개 항목은 모두 구현됐다.
 ### R5 — test, backup과 release
 
 - snapshot-derived disposable test와 외부 result atomic commit
+- host executable을 disposable branch에만 stage하는 `snapshot payload-test`, exact raw output 외부 commit과 `CLEAN_EPHEMERAL_SNAPSHOT_CLONE_SINGLE_WORKLOAD` assurance
 - return-point restore/verify와 quarantined recovery
 - 사용자 지정 absolute path의 cold full backup
 - 독립 re-hash와 isolated restore drill
@@ -208,6 +228,12 @@ Snapshot 완료 계획의 R1~R5 75개 항목은 모두 구현됐다.
 9. Host artifact와 receipt는 guest snapshot과 함께 되감거나 암묵적으로 삭제하지 않는다.
 10. 사용자 backup path와 실제 physical volume 분리를 별도 표시해 보장 범위를 과장하지 않는다.
 11. Host debugger process state는 제품 진실이나 mutation gate로 사용하지 않는다.
+12. Payload stage/run mutation은 cursor fallback을 허용하지 않고 exact explicit project/branch를 요구한다.
+13. Payload는 생성 당시 active branch instance와 VERIFIED materialization에서만 실행하며 checkout 뒤 과거 ID를 재사용하지 않는다.
+14. 명시적 unrestricted payload의 내용은 정책으로 거부하지 않되 exact entry/full manifest hash, argv, timeout, identity와 fresh plan을 완화하지 않는다.
+15. 일반 payload run은 mutable working guest를 clean하다고 주장하지 않는다. Clean-state 재현은 snapshot-derived disposable clone에서 한 workload만 실행하고 evidence export 뒤 revert/destroy하는 `snapshot payload-test`로 제공한다.
+16. Payload recovery는 stable terminal evidence 없이 process 결과를 추정하거나 executable을 다시 실행하지 않는다.
+17. Guest payload delete는 exact stored/live manifest가 일치하는 owned root만 제거하며 audit DB와 host evidence를 삭제하지 않는다.
 
 ## 8. 출력과 UX 구현
 

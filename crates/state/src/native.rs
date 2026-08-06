@@ -295,6 +295,114 @@ CREATE TABLE IF NOT EXISTS workspace_settings (
 PRAGMA user_version = 16;
 "#;
 
+pub(crate) const MIGRATION_18: &str = r#"
+CREATE TABLE IF NOT EXISTS payloads (
+    payload_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
+    branch_instance_id TEXT NOT NULL REFERENCES branch_instances(branch_instance_id) ON DELETE RESTRICT,
+    materialization_id TEXT NOT NULL REFERENCES branch_materializations(materialization_id) ON DELETE RESTRICT,
+    display_name TEXT NOT NULL,
+    host_source_path TEXT NOT NULL,
+    guest_root TEXT NOT NULL,
+    entry_relative_path TEXT NOT NULL,
+    entry_guest_path TEXT NOT NULL,
+    entry_sha256 TEXT NOT NULL,
+    manifest_json TEXT NOT NULL,
+    manifest_sha256 TEXT NOT NULL,
+    total_size_bytes INTEGER NOT NULL CHECK(total_size_bytes >= 0),
+    file_count INTEGER NOT NULL CHECK(file_count >= 1),
+    status TEXT NOT NULL CHECK(status IN ('STAGED','STALE','DELETED')),
+    created_operation_id TEXT NOT NULL UNIQUE REFERENCES tasks(task_id) ON DELETE RESTRICT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_payloads_instance_created
+ON payloads(branch_instance_id, created_at DESC, payload_id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_payloads_materialization
+ON payloads(materialization_id, status);
+
+CREATE TABLE IF NOT EXISTS payload_runs (
+    run_id TEXT PRIMARY KEY,
+    payload_id TEXT NOT NULL REFERENCES payloads(payload_id) ON DELETE RESTRICT,
+    project_id TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
+    branch_instance_id TEXT NOT NULL REFERENCES branch_instances(branch_instance_id) ON DELETE RESTRICT,
+    materialization_id TEXT NOT NULL REFERENCES branch_materializations(materialization_id) ON DELETE RESTRICT,
+    execution_profile TEXT NOT NULL CHECK(execution_profile IN ('RESTRICTED','UNRESTRICTED_USER','UNRESTRICTED_SYSTEM')),
+    argv_json TEXT NOT NULL,
+    timeout_seconds INTEGER NOT NULL CHECK(timeout_seconds BETWEEN 1 AND 86400),
+    plan_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('RUNNING','EXITED','TIMED_OUT','CONTROL_LOST','FAILED')),
+    termination_kind TEXT,
+    exit_code INTEGER,
+    result_json TEXT,
+    receipt_id TEXT,
+    created_operation_id TEXT NOT NULL UNIQUE REFERENCES tasks(task_id) ON DELETE RESTRICT,
+    created_at TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_payload_runs_payload_created
+ON payload_runs(payload_id, created_at DESC, run_id DESC);
+
+PRAGMA user_version = 18;
+"#;
+
+pub(crate) const MIGRATION_19: &str = r#"
+CREATE TABLE payload_runs_v19 (
+    run_id TEXT PRIMARY KEY,
+    payload_id TEXT NOT NULL REFERENCES payloads(payload_id) ON DELETE RESTRICT,
+    project_id TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
+    branch_instance_id TEXT NOT NULL REFERENCES branch_instances(branch_instance_id) ON DELETE RESTRICT,
+    materialization_id TEXT NOT NULL REFERENCES branch_materializations(materialization_id) ON DELETE RESTRICT,
+    execution_profile TEXT NOT NULL CHECK(execution_profile IN ('RESTRICTED','UNRESTRICTED_USER','UNRESTRICTED_SYSTEM')),
+    argv_json TEXT NOT NULL,
+    timeout_seconds INTEGER NOT NULL CHECK(timeout_seconds BETWEEN 1 AND 86400),
+    plan_hash TEXT NOT NULL,
+    plan_json TEXT NOT NULL,
+    agent_request_id TEXT,
+    process_id INTEGER,
+    status TEXT NOT NULL CHECK(status IN ('RUNNING','EXITED','TIMED_OUT','CONTROL_LOST','CANCELED','FAILED')),
+    termination_kind TEXT,
+    exit_code INTEGER,
+    result_json TEXT,
+    receipt_id TEXT,
+    created_operation_id TEXT NOT NULL UNIQUE REFERENCES tasks(task_id) ON DELETE RESTRICT,
+    created_at TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+INSERT INTO payload_runs_v19(
+    run_id,payload_id,project_id,branch_id,branch_instance_id,materialization_id,
+    execution_profile,argv_json,timeout_seconds,plan_hash,plan_json,agent_request_id,
+    process_id,status,termination_kind,exit_code,result_json,receipt_id,
+    created_operation_id,created_at,started_at,finished_at
+)
+SELECT
+    run_id,payload_id,project_id,branch_id,branch_instance_id,materialization_id,
+    execution_profile,argv_json,timeout_seconds,plan_hash,'{}',NULL,NULL,status,
+    termination_kind,exit_code,result_json,receipt_id,created_operation_id,
+    created_at,started_at,finished_at
+FROM payload_runs;
+
+DROP TABLE payload_runs;
+ALTER TABLE payload_runs_v19 RENAME TO payload_runs;
+
+CREATE INDEX idx_payload_runs_payload_created
+ON payload_runs(payload_id, created_at DESC, run_id DESC);
+
+CREATE INDEX idx_payload_runs_operation
+ON payload_runs(created_operation_id);
+
+PRAGMA user_version = 19;
+"#;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum OperationStatus {
@@ -549,6 +657,92 @@ pub struct HostExecutionContextRecord {
     pub last_seen_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PayloadRecord {
+    pub payload_id: String,
+    pub project_id: String,
+    pub branch_id: String,
+    pub branch_instance_id: String,
+    pub materialization_id: String,
+    pub display_name: String,
+    pub host_source_path: PathBuf,
+    pub guest_root: String,
+    pub entry_relative_path: String,
+    pub entry_guest_path: String,
+    pub entry_sha256: String,
+    pub manifest: Value,
+    pub manifest_sha256: String,
+    pub total_size_bytes: u64,
+    pub file_count: u64,
+    pub status: String,
+    pub created_operation_id: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewPayload<'a> {
+    pub payload_id: &'a str,
+    pub project_id: &'a str,
+    pub branch_id: &'a str,
+    pub branch_instance_id: &'a str,
+    pub materialization_id: &'a str,
+    pub display_name: &'a str,
+    pub host_source_path: &'a str,
+    pub guest_root: &'a str,
+    pub entry_relative_path: &'a str,
+    pub entry_guest_path: &'a str,
+    pub entry_sha256: &'a str,
+    pub manifest: &'a Value,
+    pub manifest_sha256: &'a str,
+    pub total_size_bytes: u64,
+    pub file_count: u64,
+    pub created_operation_id: &'a str,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PayloadRunRecord {
+    pub run_id: String,
+    pub payload_id: String,
+    pub project_id: String,
+    pub branch_id: String,
+    pub branch_instance_id: String,
+    pub materialization_id: String,
+    pub execution_profile: String,
+    pub argv: Value,
+    pub timeout_seconds: u64,
+    pub plan_hash: String,
+    pub plan: Value,
+    pub agent_request_id: Option<String>,
+    pub process_id: Option<u32>,
+    pub status: String,
+    pub termination_kind: Option<String>,
+    pub exit_code: Option<u32>,
+    pub result: Option<Value>,
+    pub receipt_id: Option<String>,
+    pub created_operation_id: String,
+    pub created_at: DateTime<Utc>,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewPayloadRun<'a> {
+    pub run_id: &'a str,
+    pub payload_id: &'a str,
+    pub project_id: &'a str,
+    pub branch_id: &'a str,
+    pub branch_instance_id: &'a str,
+    pub materialization_id: &'a str,
+    pub execution_profile: &'a str,
+    pub argv: &'a Value,
+    pub timeout_seconds: u64,
+    pub plan_hash: &'a str,
+    pub plan: &'a Value,
+    pub agent_request_id: Option<&'a str>,
+    pub created_operation_id: &'a str,
+}
+
 impl StateStore {
     pub(crate) fn migrate_native(&self) -> Result<(), StateError> {
         self.connection.execute_batch(MIGRATION_2)?;
@@ -612,6 +806,16 @@ impl StateStore {
 
     pub(crate) fn migrate_native_v16(&self) -> Result<(), StateError> {
         self.connection.execute_batch(MIGRATION_16)?;
+        Ok(())
+    }
+
+    pub(crate) fn migrate_native_v18(&self) -> Result<(), StateError> {
+        self.connection.execute_batch(MIGRATION_18)?;
+        Ok(())
+    }
+
+    pub(crate) fn migrate_native_v19(&self) -> Result<(), StateError> {
+        self.connection.execute_batch(MIGRATION_19)?;
         Ok(())
     }
 
@@ -1682,6 +1886,204 @@ impl StateStore {
         )
     }
 
+    pub fn create_payload(&self, payload: NewPayload<'_>) -> Result<PayloadRecord, StateError> {
+        let now = Utc::now().to_rfc3339();
+        self.connection.execute(
+            "INSERT INTO payloads(payload_id,project_id,branch_id,branch_instance_id,materialization_id,display_name,host_source_path,guest_root,entry_relative_path,entry_guest_path,entry_sha256,manifest_json,manifest_sha256,total_size_bytes,file_count,status,created_operation_id,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,'STAGED',?16,?17,?17)",
+            params![
+                payload.payload_id,
+                payload.project_id,
+                payload.branch_id,
+                payload.branch_instance_id,
+                payload.materialization_id,
+                payload.display_name,
+                payload.host_source_path,
+                payload.guest_root,
+                payload.entry_relative_path,
+                payload.entry_guest_path,
+                payload.entry_sha256,
+                serde_json::to_string(payload.manifest)?,
+                payload.manifest_sha256,
+                payload.total_size_bytes,
+                payload.file_count,
+                payload.created_operation_id,
+                now,
+            ],
+        )?;
+        self.payload(payload.payload_id)?
+            .ok_or_else(|| StateError::Invariant("payload disappeared after insert".to_owned()))
+    }
+
+    pub fn payload(&self, payload_id: &str) -> Result<Option<PayloadRecord>, StateError> {
+        self.connection
+            .query_row(PAYLOAD_SELECT, [payload_id], map_payload)
+            .optional()
+            .map_err(StateError::from)
+    }
+
+    pub fn payloads_for_instance(
+        &self,
+        branch_instance_id: &str,
+    ) -> Result<Vec<PayloadRecord>, StateError> {
+        let mut statement = self.connection.prepare(
+            "SELECT payload_id,project_id,branch_id,branch_instance_id,materialization_id,display_name,host_source_path,guest_root,entry_relative_path,entry_guest_path,entry_sha256,manifest_json,manifest_sha256,total_size_bytes,file_count,status,created_operation_id,created_at,updated_at FROM payloads WHERE branch_instance_id=?1 ORDER BY created_at DESC,payload_id DESC",
+        )?;
+        statement
+            .query_map([branch_instance_id], map_payload)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(StateError::from)
+    }
+
+    pub fn update_payload_status(
+        &self,
+        payload_id: &str,
+        expected_status: &str,
+        status: &str,
+    ) -> Result<PayloadRecord, StateError> {
+        let updated = self.connection.execute(
+            "UPDATE payloads SET status=?3,updated_at=?4 WHERE payload_id=?1 AND status=?2",
+            params![payload_id, expected_status, status, Utc::now().to_rfc3339()],
+        )?;
+        if updated != 1 {
+            return Err(StateError::Invariant(format!(
+                "payload {payload_id:?} is not in expected status {expected_status:?}"
+            )));
+        }
+        self.payload(payload_id)?
+            .ok_or_else(|| StateError::Invariant("payload disappeared after update".to_owned()))
+    }
+
+    pub fn create_payload_run(
+        &self,
+        run: NewPayloadRun<'_>,
+    ) -> Result<PayloadRunRecord, StateError> {
+        let now = Utc::now().to_rfc3339();
+        self.connection.execute(
+            "INSERT INTO payload_runs(run_id,payload_id,project_id,branch_id,branch_instance_id,materialization_id,execution_profile,argv_json,timeout_seconds,plan_hash,plan_json,agent_request_id,status,created_operation_id,created_at,started_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'RUNNING',?13,?14,?14)",
+            params![
+                run.run_id,
+                run.payload_id,
+                run.project_id,
+                run.branch_id,
+                run.branch_instance_id,
+                run.materialization_id,
+                run.execution_profile,
+                serde_json::to_string(run.argv)?,
+                run.timeout_seconds,
+                run.plan_hash,
+                serde_json::to_string(run.plan)?,
+                run.agent_request_id,
+                run.created_operation_id,
+                now,
+            ],
+        )?;
+        self.payload_run(run.run_id)?
+            .ok_or_else(|| StateError::Invariant("payload run disappeared after insert".to_owned()))
+    }
+
+    pub fn payload_run(&self, run_id: &str) -> Result<Option<PayloadRunRecord>, StateError> {
+        self.connection
+            .query_row(PAYLOAD_RUN_SELECT, [run_id], map_payload_run)
+            .optional()
+            .map_err(StateError::from)
+    }
+
+    pub fn payload_runs_for_payload(
+        &self,
+        payload_id: &str,
+    ) -> Result<Vec<PayloadRunRecord>, StateError> {
+        let mut statement = self.connection.prepare(
+            "SELECT run_id,payload_id,project_id,branch_id,branch_instance_id,materialization_id,execution_profile,argv_json,timeout_seconds,plan_hash,plan_json,agent_request_id,process_id,status,termination_kind,exit_code,result_json,receipt_id,created_operation_id,created_at,started_at,finished_at FROM payload_runs WHERE payload_id=?1 ORDER BY created_at DESC,run_id DESC",
+        )?;
+        statement
+            .query_map([payload_id], map_payload_run)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(StateError::from)
+    }
+
+    pub fn payload_run_for_operation(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<PayloadRunRecord>, StateError> {
+        self.connection
+            .query_row(
+                "SELECT run_id,payload_id,project_id,branch_id,branch_instance_id,materialization_id,execution_profile,argv_json,timeout_seconds,plan_hash,plan_json,agent_request_id,process_id,status,termination_kind,exit_code,result_json,receipt_id,created_operation_id,created_at,started_at,finished_at FROM payload_runs WHERE created_operation_id=?1",
+                [operation_id],
+                map_payload_run,
+            )
+            .optional()
+            .map_err(StateError::from)
+    }
+
+    pub fn set_payload_run_process_id(
+        &self,
+        run_id: &str,
+        process_id: u32,
+    ) -> Result<PayloadRunRecord, StateError> {
+        let updated = self.connection.execute(
+            "UPDATE payload_runs SET process_id=?2 WHERE run_id=?1 AND status='RUNNING' AND process_id IS NULL",
+            params![run_id, process_id],
+        )?;
+        if updated != 1 {
+            return Err(StateError::Invariant(format!(
+                "payload run {run_id:?} cannot bind process ID"
+            )));
+        }
+        self.payload_run(run_id)?.ok_or_else(|| {
+            StateError::Invariant("payload run disappeared after process binding".to_owned())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_payload_run(
+        &self,
+        run_id: &str,
+        status: &str,
+        termination_kind: &str,
+        exit_code: Option<u32>,
+        result: &Value,
+        receipt_id: Option<&str>,
+    ) -> Result<PayloadRunRecord, StateError> {
+        let updated = self.connection.execute(
+            "UPDATE payload_runs SET status=?2,termination_kind=?3,exit_code=?4,result_json=?5,receipt_id=?6,finished_at=?7 WHERE run_id=?1 AND status='RUNNING'",
+            params![
+                run_id,
+                status,
+                termination_kind,
+                exit_code,
+                serde_json::to_string(result)?,
+                receipt_id,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        if updated != 1 {
+            return Err(StateError::Invariant(format!(
+                "payload run {run_id:?} is not running"
+            )));
+        }
+        self.payload_run(run_id)?
+            .ok_or_else(|| StateError::Invariant("payload run disappeared after update".to_owned()))
+    }
+
+    pub fn attach_payload_run_receipt(
+        &self,
+        run_id: &str,
+        receipt_id: &str,
+    ) -> Result<PayloadRunRecord, StateError> {
+        let updated = self.connection.execute(
+            "UPDATE payload_runs SET receipt_id=?2 WHERE run_id=?1 AND receipt_id IS NULL",
+            params![run_id, receipt_id],
+        )?;
+        if updated != 1 {
+            return Err(StateError::Invariant(format!(
+                "payload run {run_id:?} cannot attach receipt"
+            )));
+        }
+        self.payload_run(run_id)?.ok_or_else(|| {
+            StateError::Invariant("payload run disappeared after receipt update".to_owned())
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish_operation(
         &self,
@@ -1795,6 +2197,94 @@ const OPERATION_SELECT: &str = "SELECT task_id,project_id,branch_id,operation,st
 const OPERATION_SELECT_BY_PROJECT: &str = "SELECT task_id,project_id,branch_id,operation,status,attempt,request_json,response_json,error_code,retryable,started_at,finished_at,previous_lifecycle,checkpoint,heartbeat_at,owner_pid,safe_state,cancellable,error_message,next_actions_json,updated_at,owner_process_started_at,owner_user_sid FROM tasks WHERE project_id=?1 ORDER BY started_at DESC,task_id DESC";
 const OPERATION_SELECT_BY_PROJECT_BRANCH: &str = "SELECT task_id,project_id,branch_id,operation,status,attempt,request_json,response_json,error_code,retryable,started_at,finished_at,previous_lifecycle,checkpoint,heartbeat_at,owner_pid,safe_state,cancellable,error_message,next_actions_json,updated_at,owner_process_started_at,owner_user_sid FROM tasks WHERE project_id=?1 AND branch_id=?2 ORDER BY started_at DESC,task_id DESC";
 const OPERATION_SELECT_RECENT: &str = "SELECT task_id,project_id,branch_id,operation,status,attempt,request_json,response_json,error_code,retryable,started_at,finished_at,previous_lifecycle,checkpoint,heartbeat_at,owner_pid,safe_state,cancellable,error_message,next_actions_json,updated_at,owner_process_started_at,owner_user_sid FROM tasks WHERE project_id=?1 ORDER BY started_at DESC,task_id DESC LIMIT ?2";
+const PAYLOAD_SELECT: &str = "SELECT payload_id,project_id,branch_id,branch_instance_id,materialization_id,display_name,host_source_path,guest_root,entry_relative_path,entry_guest_path,entry_sha256,manifest_json,manifest_sha256,total_size_bytes,file_count,status,created_operation_id,created_at,updated_at FROM payloads WHERE payload_id=?1";
+const PAYLOAD_RUN_SELECT: &str = "SELECT run_id,payload_id,project_id,branch_id,branch_instance_id,materialization_id,execution_profile,argv_json,timeout_seconds,plan_hash,plan_json,agent_request_id,process_id,status,termination_kind,exit_code,result_json,receipt_id,created_operation_id,created_at,started_at,finished_at FROM payload_runs WHERE run_id=?1";
+
+fn map_payload(row: &rusqlite::Row<'_>) -> rusqlite::Result<PayloadRecord> {
+    let manifest: String = row.get(11)?;
+    Ok(PayloadRecord {
+        payload_id: row.get(0)?,
+        project_id: row.get(1)?,
+        branch_id: row.get(2)?,
+        branch_instance_id: row.get(3)?,
+        materialization_id: row.get(4)?,
+        display_name: row.get(5)?,
+        host_source_path: PathBuf::from(row.get::<_, String>(6)?),
+        guest_root: row.get(7)?,
+        entry_relative_path: row.get(8)?,
+        entry_guest_path: row.get(9)?,
+        entry_sha256: row.get(10)?,
+        manifest: serde_json::from_str(&manifest).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                11,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?,
+        manifest_sha256: row.get(12)?,
+        total_size_bytes: row.get(13)?,
+        file_count: row.get(14)?,
+        status: row.get(15)?,
+        created_operation_id: row.get(16)?,
+        created_at: parse_date(row.get::<_, String>(17)?)?,
+        updated_at: parse_date(row.get::<_, String>(18)?)?,
+    })
+}
+
+fn map_payload_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<PayloadRunRecord> {
+    let argv: String = row.get(7)?;
+    let plan: String = row.get(10)?;
+    let result: Option<String> = row.get(16)?;
+    Ok(PayloadRunRecord {
+        run_id: row.get(0)?,
+        payload_id: row.get(1)?,
+        project_id: row.get(2)?,
+        branch_id: row.get(3)?,
+        branch_instance_id: row.get(4)?,
+        materialization_id: row.get(5)?,
+        execution_profile: row.get(6)?,
+        argv: serde_json::from_str(&argv).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                7,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?,
+        timeout_seconds: row.get(8)?,
+        plan_hash: row.get(9)?,
+        plan: serde_json::from_str(&plan).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                10,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?,
+        agent_request_id: row.get(11)?,
+        process_id: row.get(12)?,
+        status: row.get(13)?,
+        termination_kind: row.get(14)?,
+        exit_code: row.get(15)?,
+        result: result
+            .map(|value| {
+                serde_json::from_str(&value).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        16,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            })
+            .transpose()?,
+        receipt_id: row.get(17)?,
+        created_operation_id: row.get(18)?,
+        created_at: parse_date(row.get::<_, String>(19)?)?,
+        started_at: parse_date(row.get::<_, String>(20)?)?,
+        finished_at: row
+            .get::<_, Option<String>>(21)?
+            .map(parse_date)
+            .transpose()?,
+    })
+}
 
 impl<'a> OperationSession<'a> {
     pub fn record(&self) -> &OperationRecord {
@@ -2152,7 +2642,7 @@ mod tests {
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 17);
+        assert_eq!(version, 19);
         let context = store
             .claim_host_execution_context(
                 "virtualbox-control",
@@ -2572,5 +3062,167 @@ mod tests {
             )
             .unwrap();
         assert_eq!(second.status, OperationStatus::Running);
+    }
+
+    #[test]
+    fn payload_records_are_materialization_bound_and_runs_are_terminally_updated() {
+        let store = StateStore::open_memory().unwrap();
+        let request = serde_json::json!({"payload":"stage"});
+        let stage_operation = store
+            .begin_operation(
+                NewOperation {
+                    project_id: "lab",
+                    branch_id: Some("branch"),
+                    operation: "payload.stage",
+                    request: &request,
+                    previous_lifecycle: Some("READY"),
+                    checkpoint: "accepted",
+                    owner_pid: 1,
+                    owner_process_started_at: Some(1),
+                    owner_user_sid: Some("S-1-5-21-test"),
+                    safe_state: "NO_SIDE_EFFECTS_STARTED",
+                    cancellable: true,
+                },
+                &["payload-stage".to_owned()],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO branch_instances(branch_instance_id,project_id,branch_id,base_id,vm_uuid,source_base_snapshot_uuid,recipe_hash,status,created_operation_id,created_at) VALUES('instance','lab','branch','base','vm','snapshot','recipe','ACTIVE',?1,?2)",
+                params![stage_operation.operation_id,Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO branch_materializations(materialization_id,branch_instance_id,origin,initial_verification_state,working_fingerprint,created_at) VALUES('materialization','instance','CAPTURE','VERIFIED','fingerprint',?1)",
+                [Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+        let manifest = serde_json::json!({
+            "schema_version":1,
+            "files":[{"relative_path":"test.exe","size_bytes":4,"sha256":"abcd"}]
+        });
+        let payload = store
+            .create_payload(NewPayload {
+                payload_id: "payload-1",
+                project_id: "lab",
+                branch_id: "branch",
+                branch_instance_id: "instance",
+                materialization_id: "materialization",
+                display_name: "test.exe",
+                host_source_path: "C:\\test.exe",
+                guest_root: "C:\\ProgramData\\WinBranch\\exchange\\lab\\branch\\payloads\\payload-1",
+                entry_relative_path: "test.exe",
+                entry_guest_path: "C:\\ProgramData\\WinBranch\\exchange\\lab\\branch\\payloads\\payload-1\\test.exe",
+                entry_sha256: "abcd",
+                manifest: &manifest,
+                manifest_sha256: "manifest-hash",
+                total_size_bytes: 4,
+                file_count: 1,
+                created_operation_id: &stage_operation.operation_id,
+            })
+            .unwrap();
+        assert_eq!(payload.materialization_id, "materialization");
+        assert_eq!(
+            store.payloads_for_instance("instance").unwrap(),
+            vec![payload.clone()]
+        );
+
+        let run_request = serde_json::json!({"payload":"run"});
+        let run_operation = store
+            .begin_operation(
+                NewOperation {
+                    project_id: "lab",
+                    branch_id: Some("branch"),
+                    operation: "payload.run",
+                    request: &run_request,
+                    previous_lifecycle: Some("READY"),
+                    checkpoint: "accepted",
+                    owner_pid: 1,
+                    owner_process_started_at: Some(1),
+                    owner_user_sid: Some("S-1-5-21-test"),
+                    safe_state: "NO_SIDE_EFFECTS_STARTED",
+                    cancellable: true,
+                },
+                &["payload-run".to_owned()],
+            )
+            .unwrap();
+        let argv = serde_json::json!(["one", "--two"]);
+        let plan = serde_json::json!({"profile":"UNRESTRICTED_USER"});
+        let run = store
+            .create_payload_run(NewPayloadRun {
+                run_id: "run-1",
+                payload_id: "payload-1",
+                project_id: "lab",
+                branch_id: "branch",
+                branch_instance_id: "instance",
+                materialization_id: "materialization",
+                execution_profile: "UNRESTRICTED_USER",
+                argv: &argv,
+                timeout_seconds: 30,
+                plan_hash: "plan-hash",
+                plan: &plan,
+                agent_request_id: None,
+                created_operation_id: &run_operation.operation_id,
+            })
+            .unwrap();
+        assert_eq!(run.status, "RUNNING");
+        assert_eq!(run.plan, plan);
+        assert_eq!(run.agent_request_id, None);
+        assert_eq!(
+            store
+                .payload_run_for_operation(&run_operation.operation_id)
+                .unwrap()
+                .unwrap()
+                .run_id,
+            "run-1"
+        );
+        let run = store.set_payload_run_process_id("run-1", 4242).unwrap();
+        assert_eq!(run.process_id, Some(4242));
+        assert_eq!(
+            store.payload_runs_for_payload("payload-1").unwrap(),
+            vec![run]
+        );
+        let result = serde_json::json!({"stdout":"ok","stderr":""});
+        let run = store
+            .finish_payload_run("run-1", "EXITED", "EXITED", Some(0), &result, None)
+            .unwrap();
+        assert_eq!(run.exit_code, Some(0));
+        assert_eq!(run.result, Some(result));
+        assert!(run.finished_at.is_some());
+    }
+
+    #[test]
+    fn schema_v17_is_additively_migrated_to_payload_schema_v19() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.db");
+        {
+            let store = StateStore::open(&database).unwrap();
+            store
+                .connection
+                .execute_batch(
+                    "DROP TABLE payload_runs; DROP TABLE payloads; PRAGMA user_version=17;",
+                )
+                .unwrap();
+        }
+        let migrated = StateStore::open(&database).unwrap();
+        let version: u32 = migrated
+            .connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 19);
+        for table in ["payloads", "payload_runs"] {
+            let present: bool = migrated
+                .connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(present, "{table} was not recreated by migration v18");
+        }
     }
 }

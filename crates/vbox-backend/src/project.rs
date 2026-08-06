@@ -131,8 +131,10 @@ impl h::HypervisorBackend for ProjectVBoxBackend {
                 domain: request.domain,
                 session_name: request.session_name,
                 executable: request.executable,
+                working_directory: request.working_directory,
                 arguments: request.arguments,
                 environment_changes: request.environment_changes,
+                cancel_requested: request.cancel_requested,
                 timeout: request.timeout,
             },
         )?)

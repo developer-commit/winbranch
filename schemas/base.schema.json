@@ -35,9 +35,9 @@
       "required": ["name"],
       "properties": {
         "name": { "type": "string", "pattern": "^\\[SEALED\\] .+" },
-        "cpu": { "type": "integer", "minimum": 1, "maximum": 4, "default": 1 },
-        "memory_mb": { "type": "integer", "minimum": 2048, "maximum": 4096, "default": 2048 },
-        "disk_gb": { "type": "integer", "minimum": 32, "maximum": 32, "default": 32 },
+        "cpu": { "type": "integer", "minimum": 1, "maximum": 32, "default": 1 },
+        "memory_mb": { "type": "integer", "minimum": 2048, "maximum": 131072, "default": 2048 },
+        "disk_gb": { "type": "integer", "minimum": 32, "maximum": 2048, "default": 32 },
         "firmware": { "enum": ["bios", "efi"], "default": "bios" },
         "group": { "const": "/WinBranch/Templates" }
       }
@@ -81,7 +81,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "max_running_branches": { "const": 1, "default": 1 },
+        "max_running_branches": { "type": "integer", "minimum": 1, "maximum": 16, "default": 1 },
         "min_host_free_after_start_mb": { "type": "integer", "minimum": 1024, "default": 4096 }
       }
     }

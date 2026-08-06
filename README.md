@@ -14,4 +14,4 @@ Guest BCD와 UART/named pipe 구성, 상태 조회, 복사 가능한 KD/WinDbg �
 - [구현 문서](docs/IMPLEMENTATION.md): 아키텍처, 상태 모델, 안전 불변식, 구현 완료 범위와 의도적 비범위
 - [테스트 문서](docs/TESTING.md): 자동·실환경 검증 절차, release gate, fixture와 최신 판정
 
-현재 branch snapshot 구현 계획은 75/75 완료됐으며, 장기 CLI/UX 계획과 호스트 디버거 책임 경계까지 구현·검증된 상태입니다. 최신 수치와 실제 환경 증거는 테스트 문서를 단일 기준으로 사용합니다.
+현재 branch snapshot 구현 계획은 75/75 완료됐으며, 장기 CLI/UX, 호스트 디버거 책임 경계와 clean snapshot payload 실행까지 구현·검증된 상태입니다. 최신 수치와 실제 환경 증거는 테스트 문서를 단일 기준으로 사용합니다.

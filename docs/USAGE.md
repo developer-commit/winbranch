@@ -20,6 +20,9 @@ WinBranch를 실행하는 agent는 다음 규칙을 예외 없이 적용해야 �
 8. snapshot, VM, medium, artifact, backup을 SQLite 행이나 filesystem 조작으로 직접 회수하지 않는다. 공개 plan/confirm 명령만 사용한다.
 9. 첫 번째 `Ctrl+C`는 cooperative cancellation 요청이다. 즉시 성공으로 간주하지 말고 operation terminal 상태를 기다린다. 두 번째 중단 뒤에는 stale 조건을 검증한 `operation recover`가 필요할 수 있다.
 10. WinBranch는 host KD/WinDbg 프로세스를 실행·감시·종료하지 않는다. `debug connection`이 출력한 명령을 실행하고 실제 연결을 확인하는 책임은 사용자 또는 상위 자동화에 있다.
+11. Host 제공 executable은 `payload stage`로 hash/materialization binding을 만든 뒤 `payload run`으로 실행한다. `file put`이나 제한된 PowerShell을 payload 실행 우회 수단으로 사용하지 않는다.
+12. 명시적 `unrestricted-user` 또는 `unrestricted-system` 실행은 내용을 이유로 차단하지 않는다. 대신 exact project, branch, branch instance, materialization, payload ID, entry SHA-256, argv, timeout, identity와 plan hash가 모두 일치해야 한다.
+13. 동일한 clean snapshot 상태에서 한 번만 실행하고 자동 revert·destroy해야 하는 재현 테스트는 일반 `payload run`이 아니라 `snapshot payload-test`를 사용한다. 일반 run의 materialization binding은 실행 전 origin을 식별할 뿐, 이미 변경된 working guest를 clean하다고 보증하지 않는다.
 
 ### 1.1 AI agent의 표준 실행 루프
 
@@ -166,13 +169,14 @@ VirtualBox 제어 명령은 관리자 elevation을 거부한다. 이는 관리�
 - `base create|resume|destroy` — dry-run 포함
 - `branch create|clone|resume|abandon|stop|start|identity|screenshot|powershell|destroy`
 - `status`
-- `snapshot create|checkout|verify|reconcile|delete|test`
+- `snapshot create|checkout|verify|reconcile|delete|test|payload-test`
 - `snapshot list|tree|current|show --live`
 - `snapshot backup create|verify|delete` — backup delete dry-run 포함
 - 모든 `agent` 명령
 - `debug guest enable|disable|status`, 공개 `debug status`
 - 모든 `driver`, `collect`
 - `file put|get` — overwrite dry-run 포함
+- `payload stage`; confirm된 `payload run|run-recover|delete`
 - `operation resume`
 - top-level compatibility `destroy`
 
@@ -190,6 +194,7 @@ VirtualBox 제어 명령은 관리자 elevation을 거부한다. 이는 관리�
 - `snapshot backup unbind`, `snapshot test-recover`
 - `debug prepare|connection`
 - `file root`
+- `payload list|show|runs|run-show`; `payload run --dry-run`
 
 Agent가 privilege 오류를 만났을 때 elevation을 추가하는 방식으로 해결하면 안 된다. 일반 PowerShell을 새로 열고 같은 사용자, workspace와 DB를 명시해 재실행한다. 반대로 host debugger가 elevation을 필요로 하면 WinBranch가 아니라 사용자가 `debug connection` 출력 명령을 적절한 별도 host shell에서 실행한다.
 
@@ -226,6 +231,8 @@ Human mode는 간결한 summary를 출력한다. `--verbose`는 같은 summary �
 | `mutation` | DB, VM, guest, cursor 또는 host filesystem 상태를 변경할 수 있음 |
 
 `branch identity`는 실행 중 guest를 조회하면 identity를 DB에 저장하고 `branch.identity.refresh` operation을 남기므로 `refresh-and-persist`다. PoweredOff일 때 stored identity를 반환하더라도 명령 계약은 동일하다.
+
+`payload list|show|runs|run-show`와 `payload run --dry-run`은 VM에 접속하지 않는 pure state read다. `payload run-recover|delete --dry-run`은 liveness·manifest를 확인하는 live probe이고 DB를 변경하지 않는다. `payload stage`, confirm된 `payload run|run-recover|delete`, `snapshot payload-test`가 VirtualBox/guest side effect를 수행한다.
 
 ### 5.2 progress stream
 
@@ -287,7 +294,7 @@ Human 오류는 stderr로 출력된다. Machine 판단은 `code`, `category`, `r
 
 | 분류 | 명령 |
 |---|---|
-| `pure-state-read` | `privilege status`; `project list|current`; `credential status|reveal`; `iso list|inspect`; `base status`; `operation list|show|watch`; `kb candidates|status`; `current`; `branch history`; `artifact list`; `snapshot list|tree|current|show` without `--live`; `snapshot protections`; `debug prepare|connection`; `file root` |
+| `pure-state-read` | `privilege status`; `project list|current`; `credential status|reveal`; `iso list|inspect`; `base status`; `operation list|show|watch`; `kb candidates|status`; `current`; `branch history`; `artifact list`; `snapshot list|tree|current|show` without `--live`; `snapshot protections`; `debug prepare|connection`; `file root`; `payload list|show|runs|run-show`; `payload run --dry-run` |
 | `live-probe-no-persist` | `doctor`; `status`; snapshot views with `--live`; `agent tcp status|active|journal`; `agent diagnostics`; `debug guest status`; `debug status`; `artifact verify`; `artifact prune --dry-run`; `base destroy --dry-run`; `branch abandon --dry-run`; `branch stop --force --dry-run`; overwrite `file put|get --dry-run`; `snapshot checkout|delete|unprotect --dry-run`; `snapshot backup unbind|delete --dry-run` |
 | `refresh-and-persist` | `iso register|scan`; `branch identity`; `snapshot reconcile` |
 | `mutation` | 위 표의 나머지 공개 명령 및 confirm 실행 |
@@ -349,9 +356,9 @@ stdout이 interactive terminal이 아니면 `SECRET_REDIRECT_BLOCKED`가 발생�
 | `snapshot_name` | `frozen-base`만 허용, 기본값 동일 |
 | `iso` | `id` 또는 `path` 중 정확히 하나 |
 | `vm.name` | `[SEALED] ` prefix 필수 |
-| `vm.cpu` | 1–4, 기본 1 |
-| `vm.memory_mb` | 2048–4096, 기본 2048 |
-| `vm.disk_gb` | 정확히 32 |
+| `vm.cpu` | 1–32, 기본 1 |
+| `vm.memory_mb` | 2048–131072, 기본 2048 |
+| `vm.disk_gb` | 32–2048, 기본 32 |
 | `vm.firmware` | `bios` 또는 `efi`, 기본 `bios` |
 | `vm.group` | `/WinBranch/Templates` |
 | `windows.username`, `windows.credential_id` | 필수 |
@@ -360,7 +367,7 @@ stdout이 interactive terminal이 아니면 `SECRET_REDIRECT_BLOCKED`가 발생�
 | `guest_agent.service_name` | `WinBranchAgent` |
 | `timeouts.install_seconds` | 양수, 기본 7200 |
 | `timeouts.guest_control_seconds` | 양수, 기본 900 |
-| `resources.max_running_branches` | 정확히 1 |
+| `resources.max_running_branches` | 1–16, 기본 1; project 안에서 동시에 Running인 branch 상한 |
 | `resources.min_host_free_after_start_mb` | 최소 1024, 기본 4096 |
 
 Unknown field는 거부된다. `edition`, `image_index`, locale/language/country/keyboard/time zone, product key는 필요할 때 명시한다. Product key가 포함된 recipe 역시 secret material로 취급한다.
@@ -761,13 +768,48 @@ Delete blocker에는 다음 종류가 있다.
 
 ## 13. Snapshot test
 
+### 13.1 제한된 PowerShell profile test
+
 ```powershell
 & $wb snapshot test <snapshot> --branch <branch> `
   --profile <test-profile.ps1> --results C:\absolute\results-root `
   --explicit --project <project> --json --events jsonl
 ```
 
-Test는 source VM에서 in-place로 실행하지 않는다. Snapshot-derived disposable branch를 만들고 allowlisted profile을 실행한 뒤 결과를 외부 absolute root에 atomic commit하고, source return point를 확인하고, disposable VM을 파기한다.
+Test는 source VM에서 in-place로 실행하지 않는다. Snapshot-derived disposable branch를 만들고 allowlisted profile을 실행한 뒤 결과를 외부 absolute root에 atomic commit한다. 이어서 disposable branch 내부의 test return point로 복원·검증한 뒤 disposable VM을 파기한다. Source branch와 source snapshot은 시작하거나 변경하지 않는다.
+
+### 13.2 Clean snapshot payload test
+
+같은 immutable snapshot에서 매번 새 guest를 만들고 host executable을 한 번만 실행하려면 다음 명령을 사용한다.
+
+```powershell
+& $wb snapshot payload-test <snapshot> `
+  --source C:\tests\afd-race-review.exe `
+  --name afd-race-review.exe `
+  --arg 4444 --arg 1000 `
+  --timeout-seconds 900 `
+  --execution-profile unrestricted-system `
+  --results C:\absolute\results-root `
+  --branch <branch> --explicit --project <project> `
+  --safe 1536 --json --events jsonl
+```
+
+Directory payload에는 `--entry <root-relative-executable>`을 추가한다. `restricted` profile은 낮은 권한 runner가 아직 없으므로 사용할 수 없다. `unrestricted-user`와 `unrestricted-system`의 권한·content policy는 일반 `payload run`과 동일하다.
+
+이 명령은 한 operation 안에서 다음 순서를 수행한다.
+
+1. Host source의 전체 regular-file manifest와 SHA-256을 고정한다.
+2. Source snapshot에서 고유 linked disposable branch를 만들고 `VERIFIED` 상태까지 검증한다.
+3. Disposable branch에 test return point를 만든 뒤 VM을 memory admission을 거쳐 시작한다.
+4. Payload를 disposable exchange에만 stage하고 guest에서 manifest와 entry hash를 다시 확인한다.
+5. Exact argv, working directory, identity와 timeout으로 한 번 실행한다.
+6. Captured stdout/stderr bytes를 `<test-run-id>.stdout.bin`과 `<test-run-id>.stderr.bin`으로 `--results` 아래에 atomic write한다.
+7. Result bundle/manifest를 외부 root에 commit한 뒤 VM을 정상 정지하고 test return point로 복원·검증한다.
+8. Disposable branch/VM/media를 파기하고 receipt를 남긴다.
+
+`plan.state_assurance`는 `CLEAN_EPHEMERAL_SNAPSHOT_CLONE_SINGLE_WORKLOAD`이다. 이것은 source snapshot으로부터 생성된 disposable guest에서 WinBranch가 stage한 payload를 한 번 실행했다는 보증이다. Payload가 background child를 남기거나 guest를 crash/reboot/disconnect하면 완전한 output을 얻지 못할 수 있으며, cleanup은 revert/destroy 경계로 회수된다.
+
+정상 process exit와 exit code 0일 때 test가 `SUCCEEDED`다. Non-zero exit는 payload process 결과로는 정상 종료지만 snapshot test 판정은 `TEST_FAILED`이며, 외부 result evidence와 cleanup 결과를 남긴 뒤 오류를 반환한다.
 
 실패 시 result export, revert 또는 cleanup 상태에 따라 run이 quarantined될 수 있다. Error envelope의 `details.run`, disposable branch/instance, result/recovery 경로와 `next_actions`를 보존한다.
 
@@ -987,7 +1029,139 @@ Source/destination의 guest 인수는 이 root 아래의 상대 경로여야 한
 
 `file get` overwrite도 같은 구조다. Overwrite dry-run은 VM을 start하거나 agent를 upgrade하지 않으므로 branch가 이미 Running이어야 한다. Directory transfer는 manifest와 각 file SHA-256을 확인한다.
 
-### 16.3 제한된 PowerShell
+### 16.3 Host payload staging과 명시적 실행
+
+테스트 executable 실행에는 `payload` namespace를 사용한다. 이 경로는 PowerShell AST policy를 느슨하게 만들지 않는다. Host source를 bounded exchange data plane 아래의 고유 directory에 stage하고, 그 payload에 기록된 정확한 entry만 직접 실행한다.
+
+Single-file payload:
+
+```powershell
+$staged = & $wb payload stage C:\tests\afd-race-review.exe `
+  --name afd-race-review.exe --branch <branch> `
+  --explicit --project <project> --json | ConvertFrom-Json
+$payloadId = $staged.payload.payload_id
+```
+
+Directory payload는 entry를 반드시 명시한다. Entry는 directory root 기준 상대 경로이며 traversal, absolute path와 reparse point는 허용하지 않는다.
+
+```powershell
+$staged = & $wb payload stage C:\tests\afd-race-suite `
+  --name afd-race-suite --entry bin\afd-race-review.exe `
+  --branch <branch> --explicit --project <project> --json |
+  ConvertFrom-Json
+$payloadId = $staged.payload.payload_id
+```
+
+`payload stage`는 다음을 수행한다.
+
+1. Host source의 regular file tree를 reparse point 없이 열거하고 각 file의 SHA-256과 크기를 계산한다.
+2. `C:\ProgramData\WinBranch\exchange\<project>\<branch>\payloads\<payload-id>\` 아래로 복사하고 guest에서 다시 hash한다.
+3. active `branch_instance_id`와 현재 `VERIFIED materialization_id`에 payload를 영속적으로 묶는다.
+4. Exact entry path/hash, 전체 manifest/hash, host source, byte/file count, operation과 receipt를 기록한다.
+
+Stage는 mutation이며 powered-off branch를 시작할 수 있고 agent를 현재 binary로 준비할 수 있다. 빈 directory는 payload가 될 수 없다. Single file의 `--name`은 실제 staged filename이고, directory의 `--name`은 표시 이름이다.
+
+먼저 실행 계획만 계산한다. Dry-run은 VM에 접속하거나 run row를 만들지 않는다. 계획은 현재 recipe hash, credential identity/update 시각, WinBranch Agent binary hash, exact working directory, working fingerprint도 포함한다.
+
+```powershell
+$plan = & $wb payload run $payloadId `
+  --execution-profile unrestricted-user `
+  --arg 4444 --arg 1000 --timeout-seconds 900 --dry-run `
+  --branch <branch> --explicit --project <project> --json |
+  ConvertFrom-Json
+
+$plan.blockers
+$plan.risks
+$plan.plan_hash
+```
+
+`--arg` 하나가 argv element 하나다. 공백이 든 값은 PowerShell에서 하나의 quoted argument로 전달한다. Leading hyphen 값은 `--arg=-value` 형태를 사용할 수 있다. WinBranch는 `cmd.exe` 또는 PowerShell command line으로 합치지 않고 배열 그대로 entry process에 전달한다. 최대 256개, 각 32,767 bytes, timeout은 1~86,400초다.
+
+계획의 `payload_id`, `payload_manifest_sha256`, `entry_guest_path`, `entry_sha256`, `argv`, `timeout_seconds`, `execution_profile`, recipe/credential/agent identity, working directory, branch instance/materialization/VM identity와 전체 risk/blocker가 의도와 일치할 때만 같은 명령을 confirm한다. 일반 run의 `state_assurance`는 `MUTABLE_WORKING_STATE_BOUND_TO_MATERIALIZATION_ORIGIN`이다. Materialization binding은 payload가 어느 verified origin에서 stage됐는지를 증명하지만 실행 시점의 working guest가 clean하다는 뜻은 아니다.
+
+```powershell
+& $wb payload run $payloadId `
+  --execution-profile unrestricted-user `
+  --arg 4444 --arg 1000 --timeout-seconds 900 `
+  --confirm-plan $plan.plan_hash `
+  --branch <branch> --explicit --project <project> `
+  --json --events jsonl
+```
+
+Stage와 confirm run은 convenience/cursor mode를 지원하지 않는다. `--explicit`, `--project`, `--branch`가 모두 필수다. Confirm run은 VM을 암묵적으로 start/resume하지 않으므로 이미 Running이어야 한다. 시작이 필요하면 별도로 다음을 실행하고 새 dry-run부터 반복한다.
+
+```powershell
+& $wb branch start --branch <branch> --explicit --project <project> --json
+```
+
+Execution profile의 의미는 다음과 같다.
+
+| profile | identity와 policy |
+|---|---|
+| `restricted` | 낮은 권한의 제한 runner가 설치된 경우를 위한 예약 profile이다. 현재 build에는 그런 runner가 없으므로 plan에 `PAYLOAD_RESTRICTED_RUNNER_UNAVAILABLE` blocker가 생기고 confirm은 `PAYLOAD_RUN_BLOCKED`로 거부된다. |
+| `unrestricted-user` | Recipe가 참조하는 guest credential로 exact file을 VirtualBox Guest Control에서 직접 실행한다. Executable 내용, command, service/reboot 행위를 검사하거나 차단하지 않는다. 이 credential이 administrator이면 payload도 그 권한을 가진다. |
+| `unrestricted-system` | WinBranch Agent가 exact file/hash를 다시 검증한 뒤 LocalSystem으로 직접 실행한다. AST/content allowlist가 없으며 guest 전체를 변경할 수 있다. |
+
+따라서 사용자가 exact unrestricted profile과 plan hash를 명시하면 `exit`, service control, reboot, crash test, WinBranch data-plane file 읽기 같은 payload 동작을 사전 내용 검사로 막지 않는다. 그러나 parent traversal, symlink/reparse escape, manifest/hash drift, 과거 materialization의 payload ID 재사용, 다른 branch instance/VM으로의 재지정과 stale plan은 계속 차단한다.
+
+Confirm 직전에 전체 guest manifest를 다시 hash한다. Snapshot checkout/reconcile로 current materialization이 바뀌거나 staged file이 변하면 이전 payload/plan을 실행하지 않는다. 새 materialization에서는 새 `payload stage`가 필요하다.
+
+정상 응답은 `run.status`, `termination_kind`, unsigned `exit_code`, `exit_code_hex`, stdout/stderr metadata, process/transport evidence와 receipt를 포함한다. Payload의 non-zero return code도 “요청한 process가 종료되어 결과를 수집함”이라는 WinBranch operation 관점에서는 성공 응답이며 실제 테스트 판정은 `exit_code`로 한다.
+
+Stdout/stderr 계약은 다음과 같다.
+
+- 각 stream은 최대 8 MiB를 capture하되 pipe는 EOF까지 drain한다. 초과분은 저장하지 않고 `truncated=true`로 표시한다.
+- `run.result_json.stdout|stderr`에는 `artifact_id`, captured `size_bytes`, SHA-256, 최대 4 KiB의 `preview_utf8_lossy`, `truncated`만 저장한다. 전체 output text를 SQLite나 JSON 응답에 중복 저장하지 않는다.
+- Captured bytes는 성공 조건의 일부로 immutable `payload-runs/<run-id>/stdout.bin`과 `stderr.bin` artifact에 정확히 저장된다. Binary/NUL/invalid UTF-8도 변환하지 않는다.
+- Exact artifact 저장에 실패하면 process가 종료됐더라도 run은 `FAILED/EVIDENCE_PERSIST_FAILED`가 된다. Hash, size와 짧은 preview만 receipt에 남을 수 있으므로 성공으로 간주하지 않는다.
+- `unrestricted-system`의 guest 임시 output과 terminal journal은 host artifact와 terminal run/receipt가 먼저 durable해진 뒤 삭제한다. Cleanup 실패는 warning으로 남고 `payload delete`가 다시 시도한다.
+
+Timeout, guest crash/reboot, agent/Guest Control 단절에서는 완전한 return code나 output을 얻지 못할 수 있다. `unrestricted-system`은 `taskkill /T /F`로 process tree 종료를 시도하고, `unrestricted-user`는 VirtualBox `IGuestProcess::Terminate`로 직접 process 종료를 요청한다. Child process까지 종료됐다고 추정하지 않는다. WinBranch는 `TIMED_OUT` 또는 `CONTROL_LOST` run과 실패 receipt를 먼저 기록한다. 이런 경우 동일 payload를 즉시 반복하지 말고 `operation show`, `status`, guest 상태를 확인한다. Payload가 WinBranch Agent나 Guest Additions를 중단·변경한 결과 자체는 unrestricted 실행의 허용된 결과일 수 있다.
+
+`operation cancel <operation-id>`은 cooperative cancellation을 요청한다. System profile은 agent cancel token과 process-tree terminate를, user profile은 `IGuestProcess::Terminate`를 사용한다. 결과가 확인되면 run은 `CANCELED`; transport가 먼저 끊기면 `CONTROL_LOST`일 수 있다.
+
+Payload와 실행 조회는 VM에 접속하지 않는다.
+
+```powershell
+& $wb payload list --branch <branch> --explicit --project <project> --json
+& $wb payload show $payloadId --branch <branch> `
+  --explicit --project <project> --json
+& $wb payload runs $payloadId --branch <branch> `
+  --explicit --project <project> --json
+& $wb payload run-show <payload-run-id> --branch <branch> `
+  --explicit --project <project> --json
+```
+
+`run-show`는 stored plan/result뿐 아니라 source operation과 receipt도 함께 반환한다.
+
+Host process가 terminal response 저장 전에 종료되어 run만 `RUNNING`으로 남았다면 blind retry하거나 DB를 직접 수정하지 않는다. 먼저 liveness/result recovery plan을 만든다.
+
+```powershell
+$recovery = & $wb payload run-recover <payload-run-id> --dry-run `
+  --branch <branch> --explicit --project <project> --json |
+  ConvertFrom-Json
+
+& $wb payload run-recover <payload-run-id> `
+  --confirm-plan $recovery.plan_hash `
+  --branch <branch> --explicit --project <project> --json
+```
+
+Recovery는 source operation이 terminal이고 run이 정확히 `RUNNING`일 때만 허용한다. Powered-off VM은 재실행 없이 `CONTROL_LOST`로 terminalize할 수 있다. Running system-profile run은 같은 stable agent request ID의 terminal response/journal이 있을 때만 raw output을 회수한다. Running user-profile process는 VirtualBox process liveness를 안전하게 증명할 durable request contract가 없으므로 recovery가 차단된다. 어떤 경우에도 recovery가 payload를 다시 실행하지 않는다. Raw evidence 복원에 실패하면 `EVIDENCE_RECOVERY_FAILED`다.
+
+Guest stage resource를 회수하려면 history를 지우지 않는 plan-bound delete를 사용한다.
+
+```powershell
+$delete = & $wb payload delete $payloadId --dry-run `
+  --branch <branch> --explicit --project <project> --json |
+  ConvertFrom-Json
+
+& $wb payload delete $payloadId --confirm-plan $delete.plan_hash `
+  --branch <branch> --explicit --project <project> --json
+```
+
+Delete dry-run은 VM power state와 exact live presence/manifest를 확인하므로 pure state read가 아닌 live probe다. Payload가 이미 `DELETED`, VM이 Running이 아님, manifest가 drift됨, 또는 `RUNNING` run이 하나라도 있으면 차단한다. Confirm은 plan을 재계산하고 exact `payloads/<payload-id>` tree만 no-reparse/leaf-first 방식으로 삭제한다. 이전 confirm이 guest delete 직후 중단되어 exact root가 이미 없다면 `live_payload_present=false` plan으로 DB tombstone/receipt만 idempotent하게 완료한다. 모든 payload/run/receipt/artifact history는 보존하며 status만 `DELETED` tombstone으로 바뀐다. Host source와 immutable host output artifact는 삭제하지 않는다.
+
+### 16.4 제한된 PowerShell
 
 ```powershell
 & $wb branch powershell --script <script.ps1> --timeout-seconds 900 `
@@ -996,7 +1170,7 @@ Source/destination의 guest 인수는 이 root 아래의 상대 경로여야 한
 
 Script는 host에서 읽어 SHA-256 evidence와 함께 guest로 stage되고 LocalSystem allowlist 경로에서 실행된다. AST policy는 power/reboot/shutdown, service control, nested shell, dynamic invocation, 임의 `bcdedit`, WinBranch/Guest Additions control resource 변경 등을 차단한다. 이것은 unrestricted remote shell이 아니다. Timeout 기본값은 900초다.
 
-### 16.4 Driver와 system artifact
+### 16.5 Driver와 system artifact
 
 ```powershell
 & $wb driver inventory --branch <branch> --explicit --project <project> --json
@@ -1007,7 +1181,7 @@ Script는 host에서 읽어 SHA-256 evidence와 함께 guest로 stage되고 Loca
 
 Driver inventory는 installed driver evidence를 immutable provenance로 기록한다. Collect는 exact Windows service name과 상관된 active driver binary/package만 수집한다. Top-level `collect`는 allowlisted system profile을 수집한다. 이 작업들의 성공은 branch lifecycle을 `READY`로 승격하지 않는다.
 
-### 16.5 Screenshot과 artifact
+### 16.6 Screenshot과 artifact
 
 ```powershell
 & $wb branch screenshot --branch <branch> `
@@ -1155,13 +1329,14 @@ Branch/base destroy는 immutable host artifact와 user-selected backup을 자동
 | snapshot protections | `snapshot protections <ref> [--branch <id>]` |
 | snapshot unprotect | `snapshot unprotect <ref> [--branch <id>] (--dry-run | --confirm-plan HASH)` |
 | snapshot test | `snapshot test <ref> [--branch <id>] --profile <ps1> --results <absolute-path>` |
+| snapshot payload-test | `snapshot payload-test <ref> --source <host-path> --name <name> [--entry <relative-path>] [--arg <value>] --timeout-seconds 900 --execution-profile unrestricted-user\|unrestricted-system --results <absolute-path> --branch <id> --explicit` |
 | snapshot test-recover | `snapshot test-recover <test-run-id>` |
 | snapshot backup create | `snapshot backup create <ref> [--branch <id>] --destination <absolute-root>` |
 | snapshot backup verify | `snapshot backup verify <backup-id> [--restore-drill]` |
 | snapshot backup unbind | `snapshot backup unbind <backup-id> (--dry-run | --confirm-plan HASH)` |
 | snapshot backup delete | `snapshot backup delete <backup-id> (--dry-run | --confirm-plan HASH)` |
 
-### 18.6 Debug, agent, file, driver와 artifact
+### 18.6 Debug, agent, file, payload, driver와 artifact
 
 | 명령 | 구문/목적 |
 |---|---|
@@ -1181,6 +1356,14 @@ Branch/base destroy는 immutable host artifact와 user-selected backup을 자동
 | file root | `file root [--branch <id>]` |
 | file put | `file put <host-source> <guest-relative-destination> [--branch <id>] [--create-dirs] [--overwrite [--dry-run | --confirm-plan HASH]]` |
 | file get | `file get <guest-relative-source> <host-destination> [--branch <id>] [--create-dirs] [--overwrite [--dry-run | --confirm-plan HASH]]` |
+| payload stage | `payload stage <host-source> --name <name> [--entry <relative-path>] --branch <id> --explicit` |
+| payload list | `payload list [--branch <id>]` |
+| payload show | `payload show <payload-id> [--branch <id>]` |
+| payload runs | `payload runs <payload-id> [--branch <id>]` |
+| payload run-show | `payload run-show <run-id> [--branch <id>]` |
+| payload run | `payload run <payload-id> [--arg <value>] [--timeout-seconds 900] --execution-profile restricted\|unrestricted-user\|unrestricted-system (--dry-run \| --confirm-plan HASH) --branch <id> --explicit` |
+| payload run-recover | `payload run-recover <run-id> (--dry-run \| --confirm-plan HASH) --branch <id> --explicit` |
+| payload delete | `payload delete <payload-id> (--dry-run \| --confirm-plan HASH) --branch <id> --explicit` |
 | branch powershell | `branch powershell --script <path> [--branch <id>] [--timeout-seconds 900]` |
 | driver inventory | `driver inventory [--branch <id>]` |
 | driver collect | `driver collect --service <name> [--branch <id>]` |
@@ -1193,6 +1376,34 @@ Branch/base destroy는 immutable host artifact와 user-selected backup을 자동
 CLI help가 이 표보다 우선하는 임시 source가 되어서는 안 된다. Release 시 공개 help와 이 문서의 shell 예제는 parser test로 함께 검증된다. 다만 binary와 문서 version이 다를 수 있으므로 agent는 실행 중인 binary의 `--version`과 `<command> --help`도 기록한다.
 
 ## 19. 오류별 runbook
+
+### `PAYLOAD_RUN_BLOCKED`
+
+`restricted` profile의 blocker를 confirm으로 우회하지 않는다. Executable의 실제 권한을 명시적으로 수용한다면 `unrestricted-user` 또는 `unrestricted-system`을 지정해 새 dry-run을 만들고 risk, identity와 exact argv를 다시 검토한다.
+
+### `PAYLOAD_MATERIALIZATION_STALE`, `PAYLOAD_CONTENT_DRIFT`
+
+과거 plan hash나 payload ID를 재사용하지 않는다. 현재 materialization을 verify한 뒤 host source를 새 payload로 stage한다. Guest exchange path를 수동 수정하여 stored manifest에 맞추려고 하지 않는다.
+
+### `PAYLOAD_VM_NOT_RUNNING`
+
+Confirm run은 숨은 VM start를 하지 않는다. Exact branch를 `branch start --explicit`로 시작한 뒤 payload dry-run부터 다시 수행한다.
+
+### `PAYLOAD_EXECUTION_FAILED`
+
+Run ID와 실패 receipt가 생성되어 있다. Payload가 guest를 재부팅·crash·disconnect했을 수 있으므로 `operation show`, `status`, 필요하면 `agent diagnostics`를 먼저 수행한다. Guest 상태를 판정하기 전 같은 payload를 blind retry하지 않는다.
+
+### `PAYLOAD_EVIDENCE_PERSIST_FAILED`, `EVIDENCE_RECOVERY_FAILED`
+
+Process 실행 자체와 evidence 보존을 분리해서 판단한다. 이 상태는 exact raw stdout/stderr artifact가 durable하지 않으므로 테스트 성공이 아니다. `payload run-show`에서 hash/size/preview와 source receipt를 보존하고 host workspace 여유 공간·권한을 점검한다. Run이 이미 terminal이면 `run-recover`로 성공 상태로 바꾸지 않는다.
+
+### `PAYLOAD_RUN_RECOVERY_BLOCKED`
+
+Plan의 `blockers`, VM state, execution profile과 source operation status를 확인한다. 살아 있을 수 있는 user-profile process를 추정 terminalize하지 않는다. System profile도 stable terminal agent response가 없으면 재실행하지 않는다. Guest가 확실히 종료된 뒤 새 dry-run으로 `CONTROL_LOST` terminalization이 가능한지 다시 확인한다.
+
+### `PAYLOAD_DELETE_BLOCKED`, `PAYLOAD_CONTENT_DRIFT`
+
+`payload delete --dry-run`의 `running_run_ids`, `machine_state`, expected/live manifest를 확인한다. Orphan `RUNNING`은 먼저 `run-recover`로 terminalize하고 powered-off branch는 명시적으로 start한 뒤 새 delete plan을 만든다. Guest path를 수동 수정하거나 parent directory를 통째로 삭제하지 않는다.
 
 ### `PLAN_STALE`
 

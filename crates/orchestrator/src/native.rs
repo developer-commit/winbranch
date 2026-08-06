@@ -38,7 +38,8 @@ use winbranch_hypervisor::{
 use winbranch_state::{
     ArtifactRecord, BranchDestroyAudit, BranchInstanceRecord, IsoFingerprint, IsoResource,
     ManagedSnapshotRecord, MaterializationOrigin, MaterializationRecord, NewNativeBase,
-    NewNativeBranch, NewOperationReceipt, OperationReceiptRecord, StateStore, VerificationState,
+    NewNativeBranch, NewOperationReceipt, NewPayload, NewPayloadRun, OperationReceiptRecord,
+    PayloadRecord, PayloadRunRecord, StateStore, VerificationState,
 };
 
 const GUEST_CREDENTIAL_KIND: &str = "guest-admin";
@@ -48,6 +49,7 @@ const WINDOWS_10_2004_STANDALONE_SSU: &str = "KB5005260";
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 const MAX_EXCHANGE_FILES: usize = 10_000;
 const MAX_EXCHANGE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_PAYLOAD_CAPTURE_BYTES: u64 = 8 * 1024 * 1024;
 const BRANCH_DESTROY_POLICY_VERSION: &str = "branch-destroy-v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -315,6 +317,163 @@ pub struct BranchFileTransferReport {
     pub file_count: usize,
     pub total_size_bytes: u64,
     pub files: Vec<BranchFileTransferEntry>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PayloadExecutionProfile {
+    Restricted,
+    UnrestrictedUser,
+    UnrestrictedSystem,
+}
+
+impl PayloadExecutionProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Restricted => "RESTRICTED",
+            Self::UnrestrictedUser => "UNRESTRICTED_USER",
+            Self::UnrestrictedSystem => "UNRESTRICTED_SYSTEM",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PayloadStageReport {
+    pub schema_version: u32,
+    pub payload: PayloadRecord,
+    pub transfer: BranchFileTransferReport,
+    pub receipt: OperationReceiptRecord,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PayloadCatalogReport {
+    pub schema_version: u32,
+    pub project: String,
+    pub branch_id: String,
+    pub branch_instance_id: String,
+    pub current_materialization_id: String,
+    pub payloads: Vec<PayloadRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PayloadRunPlan {
+    pub schema_version: u32,
+    pub project: String,
+    pub branch_id: String,
+    pub branch_instance_id: String,
+    pub materialization_id: String,
+    pub vm_uuid: String,
+    pub recipe_hash: String,
+    pub payload_id: String,
+    pub payload_manifest_sha256: String,
+    pub entry_guest_path: String,
+    pub entry_sha256: String,
+    pub argv: Vec<String>,
+    pub timeout_seconds: u64,
+    pub execution_profile: PayloadExecutionProfile,
+    pub execution_identity: String,
+    pub credential_id: String,
+    pub credential_updated_at: Option<String>,
+    pub agent_binary_sha256: String,
+    pub working_directory: String,
+    pub environment_changes: Vec<String>,
+    pub captured_working_fingerprint: String,
+    pub state_assurance: String,
+    pub requires_running_vm: bool,
+    pub content_policy: String,
+    pub risks: Vec<String>,
+    pub blockers: Vec<String>,
+    pub plan_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PayloadRunReport {
+    pub schema_version: u32,
+    pub plan: PayloadRunPlan,
+    pub run: PayloadRunRecord,
+    pub stdout_artifact: Option<ArtifactRecord>,
+    pub stderr_artifact: Option<ArtifactRecord>,
+    pub receipt: OperationReceiptRecord,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PayloadRunCatalogReport {
+    pub schema_version: u32,
+    pub project: String,
+    pub branch_id: String,
+    pub payload_id: String,
+    pub runs: Vec<PayloadRunRecord>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PayloadRunView {
+    pub schema_version: u32,
+    pub run: PayloadRunRecord,
+    pub source_operation: Option<winbranch_state::OperationRecord>,
+    pub receipt: Option<OperationReceiptRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PayloadDeletePlan {
+    pub schema_version: u32,
+    pub project: String,
+    pub branch_id: String,
+    pub branch_instance_id: String,
+    pub payload_id: String,
+    pub payload_status: String,
+    pub payload_materialization_id: String,
+    pub current_materialization_id: String,
+    pub vm_uuid: String,
+    pub machine_state: MachineStateInfo,
+    pub expected_guest_root: String,
+    pub expected_manifest_sha256: String,
+    pub live_payload_present: Option<bool>,
+    pub live_manifest_sha256: Option<String>,
+    pub running_run_ids: Vec<String>,
+    pub consequences: Vec<String>,
+    pub blockers: Vec<String>,
+    pub plan_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PayloadDeleteReport {
+    pub schema_version: u32,
+    pub plan: PayloadDeletePlan,
+    pub payload: PayloadRecord,
+    pub guest_result: Value,
+    pub receipt: OperationReceiptRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PayloadRunRecoveryPlan {
+    pub schema_version: u32,
+    pub project: String,
+    pub branch_id: String,
+    pub branch_instance_id: String,
+    pub run_id: String,
+    pub payload_id: String,
+    pub run_status: String,
+    pub source_operation_id: String,
+    pub source_operation_status: String,
+    pub execution_profile: String,
+    pub agent_request_id: Option<String>,
+    pub vm_uuid: String,
+    pub machine_state: MachineStateInfo,
+    pub resolution: String,
+    pub terminal_agent_response: Option<Value>,
+    pub consequences: Vec<String>,
+    pub blockers: Vec<String>,
+    pub plan_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PayloadRunRecoveryReport {
+    pub schema_version: u32,
+    pub plan: PayloadRunRecoveryPlan,
+    pub run: PayloadRunRecord,
+    pub stdout_artifact: Option<ArtifactRecord>,
+    pub stderr_artifact: Option<ArtifactRecord>,
+    pub receipt: OperationReceiptRecord,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -697,7 +856,7 @@ pub struct AgentDiagnosticsReport {
     pub data: Value,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct AgentResponse {
     schema_version: u32,
     request_id: String,
@@ -2346,9 +2505,64 @@ impl NativeOrchestrator {
         project: &str,
         requested_branch: Option<&str>,
     ) -> Result<BranchStartReport> {
+        self.start_branch_with_backend_materialization_policy(
+            backend,
+            project,
+            requested_branch,
+            false,
+        )
+    }
+
+    pub(crate) fn start_pending_snapshot_test_branch_with_backend(
+        &self,
+        backend: &dyn HypervisorBackend,
+        project: &str,
+        branch_id: &str,
+    ) -> Result<BranchStartReport> {
+        self.start_branch_with_backend_materialization_policy(
+            backend,
+            project,
+            Some(branch_id),
+            true,
+        )
+    }
+
+    fn ensure_snapshot_test_materialization_pending(
+        &self,
+        project: &str,
+        branch_id: &str,
+    ) -> Result<()> {
+        let instance = self
+            .store
+            .active_branch_instance(project, branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} has no active instance"))?;
+        let materialization = self
+            .store
+            .current_materialization(&instance.branch_instance_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} has no materialization"))?;
+        if materialization.verification_state != VerificationState::Pending {
+            bail!(
+                "SNAPSHOT_TEST_VERIFICATION_SCOPE_MISMATCH: expected PENDING materialization, got {}",
+                materialization.verification_state
+            );
+        }
+        Ok(())
+    }
+
+    fn start_branch_with_backend_materialization_policy(
+        &self,
+        backend: &dyn HypervisorBackend,
+        project: &str,
+        requested_branch: Option<&str>,
+        allow_snapshot_test_pending: bool,
+    ) -> Result<BranchStartReport> {
         self.operation_checkpoint("branch_start_preflight")?;
         let branch_id = self.resolve_branch_id(project, requested_branch)?;
-        self.ensure_branch_materialization_verified(project, &branch_id)?;
+        if allow_snapshot_test_pending {
+            self.ensure_snapshot_test_materialization_pending(project, &branch_id)?;
+        } else {
+            self.ensure_branch_materialization_verified(project, &branch_id)?;
+        }
         let branch = self.native_branch_with_project_hint(project, &branch_id)?;
         if branch.state == NativeBranchState::Drifted {
             bail!("DRIFTED: refusing to start branch {branch_id}");
@@ -2547,9 +2761,42 @@ impl NativeOrchestrator {
         project: &str,
         requested_branch: Option<&str>,
     ) -> Result<BranchIdentityReport> {
+        self.branch_identity_with_backend_materialization_policy(
+            backend,
+            project,
+            requested_branch,
+            false,
+        )
+    }
+
+    pub(crate) fn pending_snapshot_test_branch_identity_with_backend(
+        &self,
+        backend: &dyn HypervisorBackend,
+        project: &str,
+        branch_id: &str,
+    ) -> Result<BranchIdentityReport> {
+        self.branch_identity_with_backend_materialization_policy(
+            backend,
+            project,
+            Some(branch_id),
+            true,
+        )
+    }
+
+    fn branch_identity_with_backend_materialization_policy(
+        &self,
+        backend: &dyn HypervisorBackend,
+        project: &str,
+        requested_branch: Option<&str>,
+        allow_snapshot_test_pending: bool,
+    ) -> Result<BranchIdentityReport> {
         self.operation_checkpoint("branch_identity_preflight")?;
         let branch_id = self.resolve_branch_id(project, requested_branch)?;
-        self.ensure_branch_materialization_verified(project, &branch_id)?;
+        if allow_snapshot_test_pending {
+            self.ensure_snapshot_test_materialization_pending(project, &branch_id)?;
+        } else {
+            self.ensure_branch_materialization_verified(project, &branch_id)?;
+        }
         let branch = self.native_branch_with_project_hint(project, &branch_id)?;
         let vm_uuid = branch
             .vm_uuid
@@ -3506,6 +3753,2120 @@ impl NativeOrchestrator {
         })
     }
 
+    pub fn payload_stage(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        host_source: &Path,
+        name: &str,
+        entry: Option<&str>,
+    ) -> Result<PayloadStageReport> {
+        self.operation_checkpoint("payload_stage_preflight")?;
+        let operation_id = self.active_operation_id()?;
+        let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        let name = normalize_payload_name(name)?;
+        let source_plan = build_host_source_plan(&self.workspace, host_source)?;
+        if source_plan.files.is_empty() {
+            bail!("PAYLOAD_EMPTY: a payload must contain at least one regular file");
+        }
+        let payload_id = format!("payload-{}", uuid::Uuid::new_v4());
+        let payload_root_relative = format!("payloads/{payload_id}");
+        let entry_relative_path = if source_plan.kind == "file" {
+            if let Some(entry) = entry {
+                let entry = normalize_exchange_relative(entry)?;
+                if entry != name {
+                    bail!("USAGE_ERROR: a single-file payload entry must equal --name {name:?}");
+                }
+            }
+            name.clone()
+        } else {
+            normalize_exchange_relative(entry.ok_or_else(|| {
+                anyhow!("USAGE_ERROR: directory payload staging requires --entry RELATIVE_PATH")
+            })?)?
+        };
+        if source_plan.kind == "directory"
+            && !source_plan
+                .files
+                .iter()
+                .any(|file| file.relative_path == entry_relative_path)
+        {
+            bail!(
+                "PAYLOAD_ENTRY_MISSING: entry {entry_relative_path:?} is not a regular file in the selected host directory"
+            );
+        }
+        let instance = self
+            .store
+            .active_branch_instance(project, &branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} has no active instance"))?;
+        let materialization = self
+            .store
+            .current_materialization(&instance.branch_instance_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} has no materialization"))?;
+        if materialization.verification_state != VerificationState::Verified {
+            bail!("MATERIALIZATION_PENDING: payload staging requires a VERIFIED materialization");
+        }
+        let destination = if source_plan.kind == "file" {
+            join_exchange_relative(&payload_root_relative, &name)?
+        } else {
+            payload_root_relative.clone()
+        };
+        let transfer = self.branch_file_put(
+            project,
+            Some(&branch_id),
+            host_source,
+            &destination,
+            true,
+            false,
+        )?;
+        let manifest = payload_manifest_from_transfer(&payload_root_relative, &transfer)?;
+        let manifest_sha256 = content_hash(&manifest)?;
+        let entry = manifest
+            .get("files")
+            .and_then(Value::as_array)
+            .and_then(|files| {
+                files.iter().find(|file| {
+                    file.get("relative_path").and_then(Value::as_str)
+                        == Some(entry_relative_path.as_str())
+                })
+            })
+            .ok_or_else(|| {
+                anyhow!(
+                    "PAYLOAD_ENTRY_MISSING: entry {entry_relative_path:?} is not a regular file in the staged payload"
+                )
+            })?;
+        let entry_sha256 = entry
+            .get("sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("payload manifest entry omitted sha256"))?
+            .to_owned();
+        let guest_root = exchange_guest_path(project, &branch_id, &payload_root_relative)?;
+        let entry_guest_path = exchange_guest_path(
+            project,
+            &branch_id,
+            &join_exchange_relative(&payload_root_relative, &entry_relative_path)?,
+        )?;
+        let host_source_path = transfer.host_path.to_string_lossy().into_owned();
+        let payload = self.store.create_payload(NewPayload {
+            payload_id: &payload_id,
+            project_id: project,
+            branch_id: &branch_id,
+            branch_instance_id: &instance.branch_instance_id,
+            materialization_id: &materialization.materialization_id,
+            display_name: &name,
+            host_source_path: &host_source_path,
+            guest_root: &guest_root,
+            entry_relative_path: &entry_relative_path,
+            entry_guest_path: &entry_guest_path,
+            entry_sha256: &entry_sha256,
+            manifest: &manifest,
+            manifest_sha256: &manifest_sha256,
+            total_size_bytes: transfer.total_size_bytes,
+            file_count: transfer.file_count as u64,
+            created_operation_id: &operation_id,
+        })?;
+        let request_hash = self.active_operation_request_hash()?;
+        let after = serde_json::to_value(&payload)?;
+        let receipt = self.store.create_operation_receipt(NewOperationReceipt {
+            operation_id: &operation_id,
+            outcome: "SUCCEEDED",
+            subject_status: "STAGED",
+            request_hash: &request_hash,
+            plan_hash: None,
+            before: &json!({}),
+            after: &after,
+            changes: &json!({
+                "payload_id":payload.payload_id,
+                "guest_root":payload.guest_root,
+                "entry_guest_path":payload.entry_guest_path,
+                "manifest_sha256":payload.manifest_sha256,
+            }),
+            warnings: &json!([
+                "Payload content is not inspected or trusted by WinBranch; execution requires a separate explicit profile and confirmation plan."
+            ]),
+            next_actions: &json!([
+                format!("winbranch payload show {} --branch {} --explicit --project {}",payload.payload_id,branch_id,project),
+                format!("winbranch payload run {} --execution-profile unrestricted-user --dry-run --branch {} --explicit --project {}",payload.payload_id,branch_id,project),
+            ]),
+        })?;
+        Ok(PayloadStageReport {
+            schema_version: 1,
+            payload,
+            transfer,
+            receipt,
+        })
+    }
+
+    pub fn payload_list(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+    ) -> Result<PayloadCatalogReport> {
+        let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        let instance = self
+            .store
+            .active_branch_instance(project, &branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} has no active instance"))?;
+        let materialization = self
+            .store
+            .current_materialization(&instance.branch_instance_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} has no materialization"))?;
+        Ok(PayloadCatalogReport {
+            schema_version: 1,
+            project: project.to_owned(),
+            branch_id,
+            branch_instance_id: instance.branch_instance_id.clone(),
+            current_materialization_id: materialization.materialization_id,
+            payloads: self
+                .store
+                .payloads_for_instance(&instance.branch_instance_id)?,
+        })
+    }
+
+    pub fn payload_show(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        payload_id: &str,
+    ) -> Result<PayloadRecord> {
+        let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        let instance = self
+            .store
+            .active_branch_instance(project, &branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} has no active instance"))?;
+        let payload = self
+            .store
+            .payload(payload_id)?
+            .ok_or_else(|| anyhow!("PAYLOAD_NOT_FOUND: payload {payload_id:?} does not exist"))?;
+        if payload.project_id != project
+            || payload.branch_id != branch_id
+            || payload.branch_instance_id != instance.branch_instance_id
+        {
+            bail!(
+                "PAYLOAD_SCOPE_MISMATCH: payload {payload_id:?} is not bound to active branch {project}/{branch_id}"
+            );
+        }
+        Ok(payload)
+    }
+
+    pub fn payload_runs(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        payload_id: &str,
+    ) -> Result<PayloadRunCatalogReport> {
+        let payload = self.payload_show(project, requested_branch, payload_id)?;
+        Ok(PayloadRunCatalogReport {
+            schema_version: 1,
+            project: project.to_owned(),
+            branch_id: payload.branch_id.clone(),
+            payload_id: payload.payload_id.clone(),
+            runs: self.store.payload_runs_for_payload(&payload.payload_id)?,
+        })
+    }
+
+    pub fn payload_run_show(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        run_id: &str,
+    ) -> Result<PayloadRunView> {
+        let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        let instance = self
+            .store
+            .active_branch_instance(project, &branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} has no active instance"))?;
+        let run = self.store.payload_run(run_id)?.ok_or_else(|| {
+            anyhow!("PAYLOAD_RUN_NOT_FOUND: payload run {run_id:?} does not exist")
+        })?;
+        if run.project_id != project
+            || run.branch_id != branch_id
+            || run.branch_instance_id != instance.branch_instance_id
+        {
+            bail!(
+                "PAYLOAD_RUN_SCOPE_MISMATCH: payload run {run_id:?} is not bound to active branch {project}/{branch_id}"
+            );
+        }
+        let source_operation = self.store.operation(&run.created_operation_id)?;
+        let receipt = run
+            .receipt_id
+            .as_deref()
+            .map(|receipt_id| self.store.operation_receipt_by_id(receipt_id))
+            .transpose()?
+            .flatten();
+        Ok(PayloadRunView {
+            schema_version: 1,
+            run,
+            source_operation,
+            receipt,
+        })
+    }
+
+    pub fn payload_delete_plan(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        payload_id: &str,
+    ) -> Result<PayloadDeletePlan> {
+        let payload = self.payload_show(project, requested_branch, payload_id)?;
+        let branch_id = payload.branch_id.clone();
+        let branch = self
+            .store
+            .native_branch(project, &branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} does not exist"))?;
+        let instance = self
+            .store
+            .active_branch_instance(project, &branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} has no active instance"))?;
+        let materialization = self
+            .store
+            .current_materialization(&instance.branch_instance_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} has no materialization"))?;
+        let vm_uuid = instance
+            .vm_uuid
+            .clone()
+            .or(branch.vm_uuid.clone())
+            .ok_or_else(|| anyhow!("branch VM UUID is missing"))?;
+        let backend = (self.backend_factory)()?;
+        let machine_state = backend.machine_state(&vm_uuid)?;
+        let running_run_ids = self
+            .store
+            .payload_runs_for_payload(payload_id)?
+            .into_iter()
+            .filter(|run| run.status == "RUNNING")
+            .map(|run| run.run_id)
+            .collect::<Vec<_>>();
+        let mut blockers = Vec::new();
+        if payload.status != "STAGED" {
+            blockers.push(format!(
+                "PAYLOAD_NOT_STAGED: payload status is {}; only STAGED payloads can be deleted",
+                payload.status
+            ));
+        }
+        if !running_run_ids.is_empty() {
+            blockers.push(format!(
+                "PAYLOAD_RUN_ACTIVE: terminalize running payload runs first: {}",
+                running_run_ids.join(", ")
+            ));
+        }
+        if !machine_state.running {
+            blockers.push(format!(
+                "PAYLOAD_VM_NOT_RUNNING: start branch {branch_id} explicitly before planning deletion"
+            ));
+        }
+        let mut live_payload_present = None;
+        let mut live_manifest_sha256 = None;
+        if blockers.is_empty() {
+            let base = self
+                .store
+                .native_base(project, &branch.base_id)?
+                .ok_or_else(|| {
+                    anyhow!("branch base {project}/{} does not exist", branch.base_id)
+                })?;
+            let base_spec: BaseSpec = serde_json::from_value(base.spec)
+                .context("stored base specification is invalid")?;
+            let credential = self
+                .store
+                .plaintext_credential(GUEST_CREDENTIAL_KIND, &base_spec.windows.credential_id)?;
+            if let Some(credential) = credential {
+                match self.credential_password(&base_spec.windows.credential_id) {
+                    Ok(password) => {
+                        let authentication = GuestAuthentication {
+                            machine_id: &vm_uuid,
+                            user: credential
+                                .username
+                                .as_deref()
+                                .unwrap_or(&base_spec.windows.username),
+                            password: &password,
+                        };
+                        let payload_root_relative = format!("payloads/{}", payload.payload_id);
+                        match self.agent_service_call(
+                            backend.as_ref(),
+                            &authentication,
+                            "file.exchange.evidence",
+                            json!({
+                                "project":project,
+                                "branch":branch_id,
+                                "relative_paths":[&payload_root_relative],
+                            }),
+                            Duration::from_secs(300),
+                        ) {
+                            Ok(response) => {
+                                let evidence = response
+                                    .data
+                                    .get("paths")
+                                    .and_then(Value::as_array)
+                                    .and_then(|paths| (paths.len() == 1).then(|| paths[0].clone()));
+                                match evidence {
+                                    Some(evidence) => {
+                                        let expected_root =
+                                            exchange_guest_root(project, &branch_id)?;
+                                        let actual_root = evidence
+                                            .get("exchange_root")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default();
+                                        let actual_path = evidence
+                                            .get("guest_path")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default();
+                                        let echoed = evidence
+                                            .get("requested_relative_path")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default();
+                                        if !actual_root.eq_ignore_ascii_case(&expected_root)
+                                            || !actual_path
+                                                .eq_ignore_ascii_case(&payload.guest_root)
+                                            || echoed != payload_root_relative
+                                        {
+                                            blockers.push(
+                                                "PAYLOAD_LIVE_INSPECTION_FAILED: guest evidence scope drifted"
+                                                    .to_owned(),
+                                            );
+                                        } else {
+                                            live_payload_present =
+                                                evidence.get("exists").and_then(Value::as_bool);
+                                            if live_payload_present.is_none() {
+                                                blockers.push(
+                                                    "PAYLOAD_LIVE_INSPECTION_FAILED: guest evidence omitted exists"
+                                                        .to_owned(),
+                                                );
+                                            } else if live_payload_present == Some(true) {
+                                                match evidence
+                                                    .get("inspection")
+                                                    .cloned()
+                                                    .ok_or_else(|| {
+                                                        anyhow!(
+                                                            "PAYLOAD_LIVE_INSPECTION_FAILED: existing payload omitted inspection"
+                                                        )
+                                                    })
+                                                    .and_then(|value| {
+                                                        serde_json::from_value::<
+                                                            ExchangeInspection,
+                                                        >(value)
+                                                        .context(
+                                                            "PAYLOAD_LIVE_INSPECTION_FAILED: invalid inspection",
+                                                        )
+                                                    })
+                                                    .and_then(|inspection| {
+                                                        validate_exchange_inspection(
+                                                            project,
+                                                            &branch_id,
+                                                            &payload_root_relative,
+                                                            &inspection,
+                                                        )?;
+                                                        let manifest =
+                                                            payload_manifest_from_inspection(
+                                                                &inspection,
+                                                            )?;
+                                                        let hash = content_hash(&manifest)?;
+                                                        if manifest != payload.manifest
+                                                            || hash != payload.manifest_sha256
+                                                        {
+                                                            bail!(
+                                                                "PAYLOAD_CONTENT_DRIFT: live content differs from the staged manifest"
+                                                            );
+                                                        }
+                                                        Ok(hash)
+                                                    }) {
+                                                    Ok(hash) => {
+                                                        live_manifest_sha256 = Some(hash)
+                                                    }
+                                                    Err(error) => {
+                                                        blockers.push(format!("{error:#}"))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    None => blockers.push(
+                                        "PAYLOAD_LIVE_INSPECTION_FAILED: guest evidence response omitted the exact payload path"
+                                            .to_owned(),
+                                    ),
+                                }
+                            }
+                            Err(error) => {
+                                blockers.push(format!("PAYLOAD_LIVE_INSPECTION_FAILED: {error:#}"))
+                            }
+                        }
+                        drop(password);
+                    }
+                    Err(error) => {
+                        blockers.push(format!("PAYLOAD_CREDENTIAL_UNAVAILABLE: {error:#}"))
+                    }
+                }
+            } else {
+                blockers.push(format!(
+                    "PAYLOAD_CREDENTIAL_MISSING: credential {} is not present",
+                    base_spec.windows.credential_id
+                ));
+            }
+        }
+        let mut consequences = vec![
+            format!(
+                "Delete exactly {} and retain the payload/run/receipt history in SQLite.",
+                payload.guest_root
+            ),
+            "The host source and immutable host artifacts are not deleted.".to_owned(),
+        ];
+        if blockers.is_empty() && live_payload_present == Some(false) {
+            consequences.push(
+                "The exact guest payload root is already absent; confirmation only finalizes the durable DELETED tombstone and receipt."
+                    .to_owned(),
+            );
+        }
+        if payload.materialization_id != materialization.materialization_id {
+            consequences.push(format!(
+                "The payload was staged on materialization {}; the current materialization is {}.",
+                payload.materialization_id, materialization.materialization_id
+            ));
+        }
+        let mut plan = PayloadDeletePlan {
+            schema_version: 1,
+            project: project.to_owned(),
+            branch_id,
+            branch_instance_id: instance.branch_instance_id,
+            payload_id: payload.payload_id,
+            payload_status: payload.status,
+            payload_materialization_id: payload.materialization_id,
+            current_materialization_id: materialization.materialization_id,
+            vm_uuid,
+            machine_state,
+            expected_guest_root: payload.guest_root,
+            expected_manifest_sha256: payload.manifest_sha256,
+            live_payload_present,
+            live_manifest_sha256,
+            running_run_ids,
+            consequences,
+            blockers,
+            plan_hash: String::new(),
+        };
+        plan.plan_hash = content_hash(&plan)?;
+        Ok(plan)
+    }
+
+    pub fn payload_delete_with_plan(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        payload_id: &str,
+        confirm_plan: &str,
+    ) -> Result<PayloadDeleteReport> {
+        self.operation_checkpoint("payload_delete_preflight")?;
+        let operation_id = self.active_operation_id()?;
+        let plan = self.payload_delete_plan(project, requested_branch, payload_id)?;
+        if plan.plan_hash != confirm_plan {
+            bail!(
+                "PLAN_STALE: expected --confirm-plan {} for the fresh payload delete plan",
+                plan.plan_hash
+            );
+        }
+        if !plan.blockers.is_empty() {
+            bail!("PAYLOAD_DELETE_BLOCKED: {}", plan.blockers.join("; "));
+        }
+        let before = self.payload_show(project, Some(&plan.branch_id), payload_id)?;
+        let branch = self
+            .store
+            .native_branch(project, &plan.branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{} does not exist", plan.branch_id))?;
+        let base = self
+            .store
+            .native_base(project, &branch.base_id)?
+            .ok_or_else(|| anyhow!("branch base {project}/{} does not exist", branch.base_id))?;
+        let base_spec: BaseSpec =
+            serde_json::from_value(base.spec).context("stored base specification is invalid")?;
+        let credential = self
+            .store
+            .plaintext_credential(GUEST_CREDENTIAL_KIND, &base_spec.windows.credential_id)?
+            .ok_or_else(|| {
+                anyhow!(
+                    "PAYLOAD_CREDENTIAL_MISSING: credential {} disappeared after planning",
+                    base_spec.windows.credential_id
+                )
+            })?;
+        let password = self.credential_password(&base_spec.windows.credential_id)?;
+        let authentication = GuestAuthentication {
+            machine_id: &plan.vm_uuid,
+            user: credential
+                .username
+                .as_deref()
+                .unwrap_or(&base_spec.windows.username),
+            password: &password,
+        };
+        self.operation_checkpoint("payload_delete_guest_commit")?;
+        let backend = (self.backend_factory)()?;
+        let payload_delete = self
+            .agent_service_call(
+                backend.as_ref(),
+                &authentication,
+                "payload.delete",
+                json!({
+                    "project":project,
+                    "branch":plan.branch_id,
+                    "payload_id":payload_id,
+                    "manifest":before.manifest,
+                }),
+                Duration::from_secs(300),
+            )?
+            .data;
+        let mut output_cleanup = Vec::new();
+        for run in self.store.payload_runs_for_payload(payload_id)? {
+            if let Some(request_id) = run.agent_request_id {
+                let result = self
+                    .agent_service_call(
+                        backend.as_ref(),
+                        &authentication,
+                        "payload.output.delete",
+                        json!({"request_id":request_id}),
+                        Duration::from_secs(60),
+                    )
+                    .map(|response| response.data)
+                    .unwrap_or_else(|error| {
+                        json!({"request_id":request_id,"cleanup_failed":true,"error":format!("{error:#}")})
+                    });
+                output_cleanup.push(result);
+            }
+        }
+        let guest_result = json!({
+            "payload_delete":payload_delete,
+            "output_cleanup":output_cleanup,
+        });
+        let payload = self
+            .store
+            .update_payload_status(payload_id, "STAGED", "DELETED")?;
+        let request_hash = self.active_operation_request_hash()?;
+        let receipt = self.store.create_operation_receipt(NewOperationReceipt {
+            operation_id: &operation_id,
+            outcome: "SUCCEEDED",
+            subject_status: "DELETED",
+            request_hash: &request_hash,
+            plan_hash: Some(&plan.plan_hash),
+            before: &serde_json::to_value(&before)?,
+            after: &serde_json::to_value(&payload)?,
+            changes: &guest_result,
+            warnings: &json!([]),
+            next_actions: &json!([
+                format!("winbranch payload show {payload_id} --branch {} --explicit --project {project}", plan.branch_id),
+                "The payload record and all payload run receipts remain available for audit.".to_owned(),
+            ]),
+        })?;
+        drop(password);
+        Ok(PayloadDeleteReport {
+            schema_version: 1,
+            plan,
+            payload,
+            guest_result,
+            receipt,
+        })
+    }
+
+    pub fn payload_run_recovery_plan(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        run_id: &str,
+    ) -> Result<PayloadRunRecoveryPlan> {
+        let view = self.payload_run_show(project, requested_branch, run_id)?;
+        let run = view.run;
+        let branch = self
+            .store
+            .native_branch(project, &run.branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{} does not exist", run.branch_id))?;
+        let instance = self
+            .store
+            .active_branch_instance(project, &run.branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{} has no active instance", run.branch_id))?;
+        let vm_uuid = instance
+            .vm_uuid
+            .clone()
+            .or(branch.vm_uuid.clone())
+            .ok_or_else(|| anyhow!("branch VM UUID is missing"))?;
+        let backend = (self.backend_factory)()?;
+        let machine_state = backend.machine_state(&vm_uuid)?;
+        let source = self
+            .store
+            .operation(&run.created_operation_id)?
+            .ok_or_else(|| {
+                anyhow!(
+                    "payload run source operation {} is missing",
+                    run.created_operation_id
+                )
+            })?;
+        let mut blockers = Vec::new();
+        if run.status != "RUNNING" {
+            blockers.push(format!(
+                "PAYLOAD_RUN_TERMINAL: run status is {}; recovery applies only to RUNNING records",
+                run.status
+            ));
+        }
+        if matches!(
+            source.status,
+            winbranch_state::OperationStatus::Pending
+                | winbranch_state::OperationStatus::Running
+                | winbranch_state::OperationStatus::CancelRequested
+        ) {
+            blockers.push(format!(
+                "SOURCE_OPERATION_NOT_TERMINAL: recover or wait for source operation {} first (status {})",
+                source.operation_id, source.status
+            ));
+        }
+        let mut resolution = "BLOCKED".to_owned();
+        let mut terminal_agent_response = None;
+        let mut consequences = Vec::new();
+        if blockers.is_empty() && !machine_state.running {
+            resolution = "TERMINALIZE_CONTROL_LOST".to_owned();
+            consequences.push(
+                "The VM is not running, so no guest process can remain active; preserve the uncertain prior outcome as CONTROL_LOST."
+                    .to_owned(),
+            );
+        } else if blockers.is_empty()
+            && run.execution_profile == PayloadExecutionProfile::UnrestrictedSystem.as_str()
+        {
+            let request_id = run.agent_request_id.as_deref().ok_or_else(|| {
+                anyhow!("SYSTEM_PAYLOAD_REQUEST_ID_MISSING: stable agent request ID is absent")
+            })?;
+            let base = self
+                .store
+                .native_base(project, &branch.base_id)?
+                .ok_or_else(|| {
+                    anyhow!("branch base {project}/{} does not exist", branch.base_id)
+                })?;
+            let base_spec: BaseSpec = serde_json::from_value(base.spec)
+                .context("stored base specification is invalid")?;
+            let credential = self
+                .store
+                .plaintext_credential(GUEST_CREDENTIAL_KIND, &base_spec.windows.credential_id)?;
+            if let Some(credential) = credential {
+                match self.credential_password(&base_spec.windows.credential_id) {
+                    Ok(password) => {
+                        let authentication = GuestAuthentication {
+                            machine_id: &vm_uuid,
+                            user: credential
+                                .username
+                                .as_deref()
+                                .unwrap_or(&base_spec.windows.username),
+                            password: &password,
+                        };
+                        match self.existing_agent_response(
+                            backend.as_ref(),
+                            &authentication,
+                            request_id,
+                        ) {
+                            Ok(Some(response)) => {
+                                resolution = "REPLAY_TERMINAL_AGENT_RESPONSE".to_owned();
+                                terminal_agent_response = Some(serde_json::to_value(response)?);
+                                consequences.push(
+                                    "Reuse the terminal response for the stable request ID; the payload is not executed again."
+                                        .to_owned(),
+                                );
+                            }
+                            Ok(None) => blockers.push(format!(
+                                "PAYLOAD_RESULT_PENDING_OR_MISSING: no terminal response exists for stable request {request_id}; cancel/inspect the guest or power it off before recovery"
+                            )),
+                            Err(error) => blockers.push(format!(
+                                "PAYLOAD_RESULT_INSPECTION_FAILED: {error:#}"
+                            )),
+                        }
+                        drop(password);
+                    }
+                    Err(error) => {
+                        blockers.push(format!("PAYLOAD_CREDENTIAL_UNAVAILABLE: {error:#}"))
+                    }
+                }
+            } else {
+                blockers.push(format!(
+                    "PAYLOAD_CREDENTIAL_MISSING: credential {} is not present",
+                    base_spec.windows.credential_id
+                ));
+            }
+        } else if blockers.is_empty() {
+            blockers.push(
+                "USER_PAYLOAD_LIVENESS_UNKNOWN: Guest Control cannot prove that an unrestricted-user process has terminated while the VM is running; stop the VM or resolve it inside the guest first."
+                    .to_owned(),
+            );
+        }
+        if !blockers.is_empty() {
+            resolution = "BLOCKED".to_owned();
+        }
+        let mut plan = PayloadRunRecoveryPlan {
+            schema_version: 1,
+            project: project.to_owned(),
+            branch_id: run.branch_id.clone(),
+            branch_instance_id: run.branch_instance_id.clone(),
+            run_id: run.run_id,
+            payload_id: run.payload_id,
+            run_status: run.status,
+            source_operation_id: source.operation_id,
+            source_operation_status: source.status.to_string(),
+            execution_profile: run.execution_profile,
+            agent_request_id: run.agent_request_id,
+            vm_uuid,
+            machine_state,
+            resolution,
+            terminal_agent_response,
+            consequences,
+            blockers,
+            plan_hash: String::new(),
+        };
+        plan.plan_hash = content_hash(&plan)?;
+        Ok(plan)
+    }
+
+    pub fn payload_run_recover_with_plan(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        run_id: &str,
+        confirm_plan: &str,
+    ) -> Result<PayloadRunRecoveryReport> {
+        self.operation_checkpoint("payload_run_recovery_preflight")?;
+        let operation_id = self.active_operation_id()?;
+        let plan = self.payload_run_recovery_plan(project, requested_branch, run_id)?;
+        if plan.plan_hash != confirm_plan {
+            bail!(
+                "PLAN_STALE: expected --confirm-plan {} for the fresh payload run recovery plan",
+                plan.plan_hash
+            );
+        }
+        if !plan.blockers.is_empty() {
+            bail!("PAYLOAD_RUN_RECOVERY_BLOCKED: {}", plan.blockers.join("; "));
+        }
+        let before = self
+            .store
+            .payload_run(run_id)?
+            .ok_or_else(|| anyhow!("payload run {run_id:?} disappeared"))?;
+        self.store
+            .payload(&plan.payload_id)?
+            .ok_or_else(|| anyhow!("payload {:?} disappeared", plan.payload_id))?;
+        let branch = self
+            .store
+            .native_branch(project, &plan.branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{} does not exist", plan.branch_id))?;
+        let outcome = if plan.resolution == "TERMINALIZE_CONTROL_LOST" {
+            PayloadRecoveryOutcome {
+                status: "CONTROL_LOST".to_owned(),
+                termination_kind: "CONTROL_LOST".to_owned(),
+                exit_code: None,
+                result: json!({
+                    "run_id":run_id,
+                    "status":"CONTROL_LOST",
+                    "termination_kind":"CONTROL_LOST",
+                    "recovery_reason":"The VM was not running, proving that no prior guest process remained active while leaving its outcome unknown.",
+                }),
+                warnings: vec![
+                    "The prior process result and output could not be recovered.".to_owned(),
+                ],
+                stdout_artifact: None,
+                stderr_artifact: None,
+            }
+        } else {
+            match self.recover_terminal_payload_response(project, run_id, &plan, &branch) {
+                Ok(outcome) => outcome,
+                Err(error) => PayloadRecoveryOutcome {
+                    status: "FAILED".to_owned(),
+                    termination_kind: "EVIDENCE_RECOVERY_FAILED".to_owned(),
+                    exit_code: None,
+                    result: json!({
+                        "run_id":run_id,
+                        "status":"FAILED",
+                        "termination_kind":"EVIDENCE_RECOVERY_FAILED",
+                        "error":format!("{error:#}"),
+                        "terminal_agent_response_preserved":plan.terminal_agent_response,
+                    }),
+                    warnings: vec![
+                        "A terminal agent response existed, but exact output evidence could not be recovered; the run was terminalized instead of remaining RUNNING.".to_owned(),
+                    ],
+                    stdout_artifact: None,
+                    stderr_artifact: None,
+                },
+            }
+        };
+        let status = outcome.status;
+        let termination_kind = outcome.termination_kind;
+        let exit_code = outcome.exit_code;
+        let result = outcome.result;
+        let warnings = outcome.warnings;
+        let stdout_artifact = outcome.stdout_artifact;
+        let stderr_artifact = outcome.stderr_artifact;
+        let run = self.store.finish_payload_run(
+            run_id,
+            &status,
+            &termination_kind,
+            exit_code,
+            &result,
+            None,
+        )?;
+        let request_hash = self.active_operation_request_hash()?;
+        let receipt = self.store.create_operation_receipt(NewOperationReceipt {
+            operation_id: &operation_id,
+            outcome: if status == "EXITED" {
+                "SUCCEEDED"
+            } else {
+                "FAILED"
+            },
+            subject_status: &status,
+            request_hash: &request_hash,
+            plan_hash: Some(&plan.plan_hash),
+            before: &serde_json::to_value(&before)?,
+            after: &serde_json::to_value(&run)?,
+            changes: &result,
+            warnings: &json!(warnings),
+            next_actions: &json!([
+                format!("winbranch payload run-show {run_id} --branch {} --explicit --project {project}", plan.branch_id),
+                format!("winbranch operation show {operation_id} --project {project}"),
+            ]),
+        })?;
+        let run = self
+            .store
+            .attach_payload_run_receipt(run_id, &receipt.receipt_id)?;
+        Ok(PayloadRunRecoveryReport {
+            schema_version: 1,
+            plan,
+            run,
+            stdout_artifact,
+            stderr_artifact,
+            receipt,
+        })
+    }
+
+    fn recover_terminal_payload_response(
+        &self,
+        project: &str,
+        run_id: &str,
+        plan: &PayloadRunRecoveryPlan,
+        branch: &winbranch_state::NativeBranchRecord,
+    ) -> Result<PayloadRecoveryOutcome> {
+        let response: AgentResponse = serde_json::from_value(
+            plan.terminal_agent_response
+                .clone()
+                .ok_or_else(|| anyhow!("recovery plan omitted terminal response"))?,
+        )?;
+        let request_id = plan
+            .agent_request_id
+            .as_deref()
+            .ok_or_else(|| anyhow!("recovery plan omitted stable agent request ID"))?;
+        if response.schema_version != 1 || response.request_id != request_id {
+            bail!("PLAN_STALE: terminal agent response identity changed");
+        }
+        if response.status != "success" {
+            let error_text = format!(
+                "agent payload response failed: error={:?}, exit_code={:?}, stdout={:?}, stderr={:?}",
+                response.error, response.exit_code, response.stdout, response.stderr
+            );
+            let canceled = error_text.to_ascii_lowercase().contains("canceled")
+                || error_text.to_ascii_lowercase().contains("cancelled");
+            let status = if canceled { "CANCELED" } else { "FAILED" };
+            return Ok(PayloadRecoveryOutcome {
+                status: status.to_owned(),
+                termination_kind: status.to_owned(),
+                exit_code: response
+                    .exit_code
+                    .map(|code| u32::from_ne_bytes(code.to_ne_bytes())),
+                result: json!({
+                    "run_id":run_id,
+                    "status":status,
+                    "termination_kind":status,
+                    "recovered_agent_response":response,
+                }),
+                warnings: vec![
+                    "The terminal guest-agent failure response was recovered without re-executing the payload.".to_owned(),
+                ],
+                stdout_artifact: None,
+                stderr_artifact: None,
+            });
+        }
+        let base = self
+            .store
+            .native_base(project, &branch.base_id)?
+            .ok_or_else(|| anyhow!("branch base {project}/{} does not exist", branch.base_id))?;
+        let base_spec: BaseSpec =
+            serde_json::from_value(base.spec).context("stored base specification is invalid")?;
+        let credential = self
+            .store
+            .plaintext_credential(GUEST_CREDENTIAL_KIND, &base_spec.windows.credential_id)?
+            .ok_or_else(|| {
+                anyhow!(
+                    "PAYLOAD_CREDENTIAL_MISSING: credential {} disappeared after planning",
+                    base_spec.windows.credential_id
+                )
+            })?;
+        let password = self.credential_password(&base_spec.windows.credential_id)?;
+        let authentication = GuestAuthentication {
+            machine_id: &plan.vm_uuid,
+            user: credential
+                .username
+                .as_deref()
+                .unwrap_or(&base_spec.windows.username),
+            password: &password,
+        };
+        let backend = (self.backend_factory)()?;
+        let data = response.data;
+        let stdout = copy_guest_payload_output(
+            &self.workspace,
+            backend.as_ref(),
+            &authentication,
+            request_id,
+            "stdout",
+            &data,
+        )?;
+        let stderr = copy_guest_payload_output(
+            &self.workspace,
+            backend.as_ref(),
+            &authentication,
+            request_id,
+            "stderr",
+            &data,
+        )?;
+        drop(password);
+        let (stdout_artifact, stderr_artifact) = self
+            .persist_payload_output_artifacts(
+                project,
+                &plan.branch_id,
+                branch,
+                run_id,
+                &stdout,
+                &stderr,
+            )
+            .context("PAYLOAD_EVIDENCE_PERSIST_FAILED")?;
+        let (status, termination_kind) = payload_agent_termination(&data)?;
+        let exit_code = data
+            .get("exit_code")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok());
+        Ok(PayloadRecoveryOutcome {
+            status: status.to_owned(),
+            termination_kind: termination_kind.to_owned(),
+            exit_code,
+            result: json!({
+                "run_id":run_id,
+                "status":status,
+                "termination_kind":status,
+                "exit_code":exit_code,
+                "stdout":{
+                    "artifact_id":stdout_artifact.as_ref().map(|artifact|artifact.artifact_id.as_str()),
+                    "size_bytes":stdout.len(),
+                    "sha256":hex::encode(Sha256::digest(&stdout)),
+                    "preview_utf8_lossy":payload_output_preview(&stdout),
+                    "truncated":data.get("stdout_truncated").and_then(Value::as_bool).unwrap_or(false),
+                },
+                "stderr":{
+                    "artifact_id":stderr_artifact.as_ref().map(|artifact|artifact.artifact_id.as_str()),
+                    "size_bytes":stderr.len(),
+                    "sha256":hex::encode(Sha256::digest(&stderr)),
+                    "preview_utf8_lossy":payload_output_preview(&stderr),
+                    "truncated":data.get("stderr_truncated").and_then(Value::as_bool).unwrap_or(false),
+                },
+                "execution_identity":"LocalSystem",
+                "process_id":data.get("process_id"),
+                "guest_output_cleanup":"DEFERRED_UNTIL_PAYLOAD_DELETE",
+                "recovered_without_reexecution":true,
+            }),
+            warnings: vec![
+                "The stable guest-agent response and exact raw output artifacts were recovered without re-executing the payload.".to_owned(),
+            ],
+            stdout_artifact,
+            stderr_artifact,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn snapshot_payload_workload_spec(
+        &self,
+        host_source: &Path,
+        name: &str,
+        entry: Option<&str>,
+        argv: &[String],
+        timeout_seconds: u64,
+        execution_profile: PayloadExecutionProfile,
+    ) -> Result<Value> {
+        if execution_profile == PayloadExecutionProfile::Restricted {
+            bail!("PAYLOAD_RESTRICTED_RUNNER_UNAVAILABLE");
+        }
+        if !(1..=86_400).contains(&timeout_seconds) {
+            bail!("USAGE_ERROR: --timeout-seconds must be between 1 and 86400");
+        }
+        validate_payload_argv(argv)?;
+        let name = normalize_payload_name(name)?;
+        let plan = build_host_source_plan(&self.workspace, host_source)?;
+        if plan.files.is_empty() {
+            bail!("PAYLOAD_EMPTY: a payload must contain at least one regular file");
+        }
+        let entry = if plan.kind == "file" {
+            if let Some(entry) = entry
+                && normalize_exchange_relative(entry)? != name
+            {
+                bail!("USAGE_ERROR: a single-file payload entry must equal --name {name:?}");
+            }
+            name.clone()
+        } else {
+            normalize_exchange_relative(entry.ok_or_else(|| {
+                anyhow!("USAGE_ERROR: directory payload staging requires --entry RELATIVE_PATH")
+            })?)?
+        };
+        let mut files = plan
+            .files
+            .iter()
+            .map(|file| {
+                json!({
+                    "relative_path":if plan.kind == "file" { name.clone() } else { file.relative_path.clone() },
+                    "size_bytes":file.size_bytes,
+                    "sha256":file.sha256,
+                })
+            })
+            .collect::<Vec<_>>();
+        files.sort_by(|left, right| {
+            left.get("relative_path")
+                .and_then(Value::as_str)
+                .cmp(&right.get("relative_path").and_then(Value::as_str))
+        });
+        if !files
+            .iter()
+            .any(|file| file.get("relative_path").and_then(Value::as_str) == Some(entry.as_str()))
+        {
+            bail!("PAYLOAD_ENTRY_MISSING: entry {entry:?} is not a regular file");
+        }
+        Ok(json!({
+            "kind":"payload",
+            "source":plan.root,
+            "source_kind":plan.kind,
+            "name":name,
+            "entry":entry,
+            "files":files,
+            "argv":argv,
+            "timeout_seconds":timeout_seconds,
+            "execution_profile":execution_profile,
+            "content_policy":"exact hash-bound file; no content filter under explicit unrestricted profile",
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn snapshot_payload_execute(
+        &self,
+        project: &str,
+        branch_id: &str,
+        host_source: &Path,
+        name: &str,
+        entry: Option<&str>,
+        argv: &[String],
+        timeout_seconds: u64,
+        execution_profile: PayloadExecutionProfile,
+        results_root: &Path,
+        result_stem: &str,
+    ) -> Result<Value> {
+        self.operation_checkpoint("snapshot_payload_stage_preflight")?;
+        if execution_profile == PayloadExecutionProfile::Restricted {
+            bail!(
+                "PAYLOAD_RESTRICTED_RUNNER_UNAVAILABLE: snapshot payload-test requires an explicit unrestricted-user or unrestricted-system profile"
+            );
+        }
+        if !(1..=86_400).contains(&timeout_seconds) {
+            bail!("USAGE_ERROR: --timeout-seconds must be between 1 and 86400");
+        }
+        validate_payload_argv(argv)?;
+        let operation_id = self.active_operation_id()?;
+        let name = normalize_payload_name(name)?;
+        let source_plan = build_host_source_plan(&self.workspace, host_source)?;
+        if source_plan.files.is_empty() {
+            bail!("PAYLOAD_EMPTY: a payload must contain at least one regular file");
+        }
+        let payload_id = format!("payload-snapshot-{}", uuid::Uuid::new_v4());
+        let payload_root_relative = format!("payloads/{payload_id}");
+        let entry_relative_path = if source_plan.kind == "file" {
+            if let Some(entry) = entry {
+                let entry = normalize_exchange_relative(entry)?;
+                if entry != name {
+                    bail!("USAGE_ERROR: a single-file payload entry must equal --name {name:?}");
+                }
+            }
+            name.clone()
+        } else {
+            normalize_exchange_relative(entry.ok_or_else(|| {
+                anyhow!("USAGE_ERROR: directory payload staging requires --entry RELATIVE_PATH")
+            })?)?
+        };
+        let destination = if source_plan.kind == "file" {
+            join_exchange_relative(&payload_root_relative, &name)?
+        } else {
+            payload_root_relative.clone()
+        };
+        let transfer = self.branch_file_put(
+            project,
+            Some(branch_id),
+            host_source,
+            &destination,
+            true,
+            false,
+        )?;
+        let manifest = payload_manifest_from_transfer(&payload_root_relative, &transfer)?;
+        let manifest_sha256 = content_hash(&manifest)?;
+        let entry_manifest = manifest
+            .get("files")
+            .and_then(Value::as_array)
+            .and_then(|files| {
+                files.iter().find(|file| {
+                    file.get("relative_path").and_then(Value::as_str)
+                        == Some(entry_relative_path.as_str())
+                })
+            })
+            .ok_or_else(|| {
+                anyhow!(
+                    "PAYLOAD_ENTRY_MISSING: entry {entry_relative_path:?} is not a regular file"
+                )
+            })?;
+        let entry_sha256 = entry_manifest
+            .get("sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("payload manifest entry omitted SHA-256"))?
+            .to_owned();
+        let branch = self
+            .store
+            .native_branch(project, branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} does not exist"))?;
+        let base = self
+            .store
+            .native_base(project, &branch.base_id)?
+            .ok_or_else(|| anyhow!("branch base {project}/{} does not exist", branch.base_id))?;
+        let base_spec: BaseSpec = serde_json::from_value(base.spec.clone())
+            .context("stored base specification is invalid")?;
+        let instance = self
+            .store
+            .active_branch_instance(project, branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} has no active instance"))?;
+        let materialization = self
+            .store
+            .current_materialization(&instance.branch_instance_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} has no materialization"))?;
+        if materialization.verification_state != VerificationState::Verified {
+            bail!("MATERIALIZATION_PENDING: snapshot payload-test target is not VERIFIED");
+        }
+        let vm_uuid = instance
+            .vm_uuid
+            .clone()
+            .or(branch.vm_uuid.clone())
+            .ok_or_else(|| anyhow!("branch VM UUID is missing"))?;
+        let credential = self
+            .store
+            .plaintext_credential(GUEST_CREDENTIAL_KIND, &base_spec.windows.credential_id)?
+            .ok_or_else(|| {
+                anyhow!(
+                    "PAYLOAD_CREDENTIAL_MISSING: credential {} is not present",
+                    base_spec.windows.credential_id
+                )
+            })?;
+        let username = credential
+            .username
+            .as_deref()
+            .unwrap_or(&base_spec.windows.username)
+            .to_owned();
+        let credential_updated_at = credential.updated_at.to_rfc3339();
+        let current_agent = resolve_agent_binary_from_spec(
+            &self.workspace,
+            &base_spec,
+            base.spec_source_path.as_deref(),
+        )?;
+        let agent_binary_sha256 = sha256_file(&current_agent)?;
+        let guest_root = exchange_guest_path(project, branch_id, &payload_root_relative)?;
+        let entry_guest_path = exchange_guest_path(
+            project,
+            branch_id,
+            &join_exchange_relative(&payload_root_relative, &entry_relative_path)?,
+        )?;
+        let working_directory = payload_entry_working_directory(&guest_root, &entry_relative_path)?;
+        let execution_identity = match execution_profile {
+            PayloadExecutionProfile::UnrestrictedUser => username.clone(),
+            PayloadExecutionProfile::UnrestrictedSystem => {
+                "LocalSystem through WinBranch Agent".to_owned()
+            }
+            PayloadExecutionProfile::Restricted => unreachable!(),
+        };
+        let mut plan = PayloadRunPlan {
+            schema_version: 1,
+            project: project.to_owned(),
+            branch_id: branch_id.to_owned(),
+            branch_instance_id: instance.branch_instance_id,
+            materialization_id: materialization.materialization_id,
+            vm_uuid: vm_uuid.clone(),
+            recipe_hash: branch.recipe_hash,
+            payload_id: payload_id.clone(),
+            payload_manifest_sha256: manifest_sha256.clone(),
+            entry_guest_path,
+            entry_sha256,
+            argv: argv.to_vec(),
+            timeout_seconds,
+            execution_profile,
+            execution_identity,
+            credential_id: base_spec.windows.credential_id.clone(),
+            credential_updated_at: Some(credential_updated_at),
+            agent_binary_sha256,
+            working_directory,
+            environment_changes: Vec::new(),
+            captured_working_fingerprint: materialization.working_fingerprint,
+            state_assurance: "CLEAN_EPHEMERAL_SNAPSHOT_CLONE_SINGLE_WORKLOAD".to_owned(),
+            requires_running_vm: true,
+            content_policy: "no AST, command, or content allowlist; exact staged file only"
+                .to_owned(),
+            risks: vec![
+                "The executable can fully mutate or crash the disposable guest; WinBranch reverts and destroys that guest after evidence export.".to_owned(),
+            ],
+            blockers: Vec::new(),
+            plan_hash: String::new(),
+        };
+        plan.plan_hash = content_hash(&plan)?;
+        let backend = (self.backend_factory)()?;
+        if !backend.machine_state(&vm_uuid)?.running {
+            bail!("PAYLOAD_VM_NOT_RUNNING: disposable snapshot test VM is not running");
+        }
+        wait_for_guest_additions(
+            backend.as_ref(),
+            &vm_uuid,
+            Duration::from_secs(base_spec.timeouts.guest_control_seconds),
+        )?;
+        let password = self.credential_password(&base_spec.windows.credential_id)?;
+        let authentication = GuestAuthentication {
+            machine_id: &vm_uuid,
+            user: &username,
+            password: &password,
+        };
+        let (one_shot_agent, staged_agent_hash) = self.stage_current_agent(
+            backend.as_ref(),
+            &authentication,
+            &base_spec,
+            base.spec_source_path.as_deref(),
+            Duration::from_secs(300),
+        )?;
+        if staged_agent_hash != plan.agent_binary_sha256 {
+            bail!("PLAN_STALE: guest agent binary changed during snapshot payload-test");
+        }
+        self.ensure_current_agent_service(
+            backend.as_ref(),
+            &authentication,
+            &vm_uuid,
+            &base_spec.guest_agent.service_name,
+            &one_shot_agent,
+            &staged_agent_hash,
+        )?;
+        let inspection = self.inspect_exchange_item(
+            backend.as_ref(),
+            &authentication,
+            project,
+            branch_id,
+            &payload_root_relative,
+        )?;
+        validate_exchange_inspection(project, branch_id, &payload_root_relative, &inspection)?;
+        let live_manifest = payload_manifest_from_inspection(&inspection)?;
+        if live_manifest != manifest || content_hash(&live_manifest)? != manifest_sha256 {
+            bail!("PAYLOAD_CONTENT_DRIFT: snapshot payload changed before execution");
+        }
+        self.operation_checkpoint("snapshot_payload_process_start")?;
+        let agent_request_id = (execution_profile == PayloadExecutionProfile::UnrestrictedSystem)
+            .then(|| format!("snapshot-payload-{}", uuid::Uuid::new_v4().simple()));
+        let execution = self.execute_payload_process(PayloadProcessRequest {
+            backend: backend.as_ref(),
+            authentication: &authentication,
+            plan: &plan,
+            payload_root_relative: &payload_root_relative,
+            entry_relative_path: &entry_relative_path,
+            operation_id: &operation_id,
+            agent_request_id: agent_request_id.as_deref(),
+        });
+        let guest_cleanup = self
+            .agent_service_call(
+                backend.as_ref(),
+                &authentication,
+                "payload.delete",
+                json!({
+                    "project":project,
+                    "branch":branch_id,
+                    "payload_id":payload_id,
+                    "manifest":manifest,
+                }),
+                Duration::from_secs(300),
+            )
+            .map(|response| response.data)
+            .unwrap_or_else(|error| {
+                json!({"cleanup_failed":true,"error":format!("{error:#}"),"disposable_guest_will_be_reverted":true})
+            });
+        let execution = execution?;
+        let stdout_path = write_external_bytes_atomic(
+            results_root,
+            &format!("{result_stem}.stdout.bin"),
+            &execution.stdout,
+        )?;
+        let stderr_path = write_external_bytes_atomic(
+            results_root,
+            &format!("{result_stem}.stderr.bin"),
+            &execution.stderr,
+        )?;
+        let guest_output_cleanup = if let Some(request_id) = agent_request_id.as_deref() {
+            self.agent_service_call(
+                backend.as_ref(),
+                &authentication,
+                "payload.output.delete",
+                json!({"request_id":request_id}),
+                Duration::from_secs(60),
+            )
+            .map(|response| response.data)
+            .unwrap_or_else(|error| {
+                json!({"cleanup_failed":true,"error":format!("{error:#}"),"disposable_guest_will_be_reverted":true})
+            })
+        } else {
+            json!({"not_applicable":true})
+        };
+        drop(password);
+        Ok(json!({
+            "schema_version":1,
+            "passed":execution.status == "EXITED" && execution.exit_code == Some(0),
+            "plan":plan,
+            "transfer":transfer,
+            "manifest":manifest,
+            "status":execution.status,
+            "termination_kind":execution.termination_kind,
+            "exit_code":execution.exit_code,
+            "execution_identity":execution.execution_identity,
+            "process_id":execution.process_id,
+            "stdout":{
+                "path":stdout_path,
+                "size_bytes":execution.stdout.len(),
+                "sha256":hex::encode(Sha256::digest(&execution.stdout)),
+                "preview_utf8_lossy":payload_output_preview(&execution.stdout),
+                "truncated":execution.stdout_truncated,
+            },
+            "stderr":{
+                "path":stderr_path,
+                "size_bytes":execution.stderr.len(),
+                "sha256":hex::encode(Sha256::digest(&execution.stderr)),
+                "preview_utf8_lossy":payload_output_preview(&execution.stderr),
+                "truncated":execution.stderr_truncated,
+            },
+            "transport_evidence":execution.transport_evidence,
+            "guest_payload_cleanup":guest_cleanup,
+            "guest_output_cleanup":guest_output_cleanup,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn payload_run_plan(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        payload_id: &str,
+        argv: &[String],
+        timeout_seconds: u64,
+        execution_profile: PayloadExecutionProfile,
+    ) -> Result<PayloadRunPlan> {
+        if !(1..=86_400).contains(&timeout_seconds) {
+            bail!("USAGE_ERROR: --timeout-seconds must be between 1 and 86400");
+        }
+        validate_payload_argv(argv)?;
+        let branch_id = self.resolve_branch_id(project, requested_branch)?;
+        let branch = self
+            .store
+            .native_branch(project, &branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} does not exist"))?;
+        ensure_file_exchange_branch_state(branch.state)?;
+        let base = self
+            .store
+            .native_base(project, &branch.base_id)?
+            .ok_or_else(|| anyhow!("branch base {project}/{} does not exist", branch.base_id))?;
+        let base_spec: BaseSpec =
+            serde_json::from_value(base.spec).context("stored base specification is invalid")?;
+        let credential = self
+            .store
+            .plaintext_credential(GUEST_CREDENTIAL_KIND, &base_spec.windows.credential_id)?;
+        let execution_username = credential
+            .as_ref()
+            .and_then(|value| value.username.as_deref())
+            .unwrap_or(&base_spec.windows.username)
+            .to_owned();
+        let credential_updated_at = credential
+            .as_ref()
+            .map(|value| value.updated_at.to_rfc3339());
+        let current_agent = resolve_agent_binary_from_spec(
+            &self.workspace,
+            &base_spec,
+            base.spec_source_path.as_deref(),
+        )?;
+        let agent_binary_sha256 = sha256_file(&current_agent)?;
+        let instance = self
+            .store
+            .active_branch_instance(project, &branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} has no active instance"))?;
+        let materialization = self
+            .store
+            .current_materialization(&instance.branch_instance_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{branch_id} has no materialization"))?;
+        let payload = self.payload_show(project, Some(&branch_id), payload_id)?;
+        if payload.status != "STAGED" {
+            bail!(
+                "PAYLOAD_NOT_STAGED: payload {payload_id:?} status is {}",
+                payload.status
+            );
+        }
+        if payload.materialization_id != materialization.materialization_id
+            || materialization.verification_state != VerificationState::Verified
+        {
+            bail!(
+                "PAYLOAD_MATERIALIZATION_STALE: payload {payload_id:?} is bound to materialization {}, but current VERIFIED materialization is {} ({})",
+                payload.materialization_id,
+                materialization.materialization_id,
+                materialization.verification_state
+            );
+        }
+        let vm_uuid = instance
+            .vm_uuid
+            .or(branch.vm_uuid)
+            .ok_or_else(|| anyhow!("branch VM UUID is missing"))?;
+        let working_directory =
+            payload_entry_working_directory(&payload.guest_root, &payload.entry_relative_path)?;
+        let credential_blockers = if credential.is_none() {
+            vec![format!(
+                "PAYLOAD_CREDENTIAL_MISSING: credential {} is not present; set it before execution",
+                base_spec.windows.credential_id
+            )]
+        } else {
+            Vec::new()
+        };
+        let (execution_identity, content_policy, mut risks, mut blockers) = match execution_profile {
+            PayloadExecutionProfile::Restricted => (
+                "restricted runner".to_owned(),
+                "deny unless an installed restricted runner can enforce an executable policy"
+                    .to_owned(),
+                Vec::new(),
+                vec![
+                    "PAYLOAD_RESTRICTED_RUNNER_UNAVAILABLE: this build has no low-privilege restricted payload runner; choose an explicit unrestricted profile if that is your intent".to_owned(),
+                ],
+            ),
+            PayloadExecutionProfile::UnrestrictedUser => (
+                execution_username,
+                "no AST, command, or content allowlist; exact staged file only".to_owned(),
+                vec![
+                    "The host-provided executable receives all rights of the configured guest account.".to_owned(),
+                    "The payload may modify the guest, stop services, reboot, or disrupt Guest Control.".to_owned(),
+                ],
+                Vec::new(),
+            ),
+            PayloadExecutionProfile::UnrestrictedSystem => (
+                "LocalSystem through WinBranch Agent".to_owned(),
+                "no AST, command, or content allowlist; exact staged file only".to_owned(),
+                vec![
+                    "The host-provided executable runs as LocalSystem and can fully modify the guest.".to_owned(),
+                    "The payload may terminate the agent, reboot, crash, or disconnect the guest before a complete result is returned.".to_owned(),
+                ],
+                Vec::new(),
+            ),
+        };
+        blockers.extend(credential_blockers);
+        risks.push(
+            "A normal payload run is bound to the captured materialization origin, not a clean immutable guest working state; use snapshot payload-test when clean-state reproducibility is required."
+                .to_owned(),
+        );
+        let mut plan = PayloadRunPlan {
+            schema_version: 1,
+            project: project.to_owned(),
+            branch_id,
+            branch_instance_id: instance.branch_instance_id,
+            materialization_id: materialization.materialization_id,
+            vm_uuid,
+            recipe_hash: branch.recipe_hash,
+            payload_id: payload.payload_id,
+            payload_manifest_sha256: payload.manifest_sha256,
+            entry_guest_path: payload.entry_guest_path,
+            entry_sha256: payload.entry_sha256,
+            argv: argv.to_vec(),
+            timeout_seconds,
+            execution_profile,
+            execution_identity,
+            credential_id: base_spec.windows.credential_id,
+            credential_updated_at,
+            agent_binary_sha256,
+            working_directory,
+            environment_changes: Vec::new(),
+            captured_working_fingerprint: materialization.working_fingerprint,
+            state_assurance: "MUTABLE_WORKING_STATE_BOUND_TO_MATERIALIZATION_ORIGIN".to_owned(),
+            requires_running_vm: true,
+            content_policy,
+            risks,
+            blockers,
+            plan_hash: String::new(),
+        };
+        plan.plan_hash = content_hash(&plan)?;
+        Ok(plan)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn payload_run_with_plan(
+        &self,
+        project: &str,
+        requested_branch: Option<&str>,
+        payload_id: &str,
+        argv: &[String],
+        timeout_seconds: u64,
+        execution_profile: PayloadExecutionProfile,
+        confirm_plan: &str,
+    ) -> Result<PayloadRunReport> {
+        self.operation_checkpoint("payload_run_preflight")?;
+        let operation_id = self.active_operation_id()?;
+        let plan = self.payload_run_plan(
+            project,
+            requested_branch,
+            payload_id,
+            argv,
+            timeout_seconds,
+            execution_profile,
+        )?;
+        if plan.plan_hash != confirm_plan {
+            bail!(
+                "PLAN_STALE: expected --confirm-plan {} for the fresh payload run plan",
+                plan.plan_hash
+            );
+        }
+        if !plan.blockers.is_empty() {
+            bail!("PAYLOAD_RUN_BLOCKED: {}", plan.blockers.join("; "));
+        }
+        let payload = self
+            .store
+            .payload(payload_id)?
+            .ok_or_else(|| anyhow!("PAYLOAD_NOT_FOUND: payload {payload_id:?} does not exist"))?;
+        let branch = self
+            .store
+            .native_branch(project, &plan.branch_id)?
+            .ok_or_else(|| anyhow!("branch {project}/{} does not exist", plan.branch_id))?;
+        let base = self
+            .store
+            .native_base(project, &branch.base_id)?
+            .ok_or_else(|| anyhow!("branch base {project}/{} does not exist", branch.base_id))?;
+        let base_spec: BaseSpec =
+            serde_json::from_value(base.spec).context("stored base specification is invalid")?;
+        let backend = (self.backend_factory)()?;
+        let machine_state = backend.machine_state(&plan.vm_uuid)?;
+        if !machine_state.running {
+            bail!(
+                "PAYLOAD_VM_NOT_RUNNING: payload run never starts or resumes a VM implicitly; run `winbranch branch start --branch {} --explicit --project {project}` first",
+                plan.branch_id
+            );
+        }
+        wait_for_guest_additions(
+            backend.as_ref(),
+            &plan.vm_uuid,
+            Duration::from_secs(base_spec.timeouts.guest_control_seconds),
+        )?;
+        let credential = self
+            .store
+            .plaintext_credential(GUEST_CREDENTIAL_KIND, &base_spec.windows.credential_id)?
+            .ok_or_else(|| {
+                anyhow!(
+                    "PAYLOAD_CREDENTIAL_MISSING: credential {} disappeared after planning",
+                    base_spec.windows.credential_id
+                )
+            })?;
+        let password = self.credential_password(&base_spec.windows.credential_id)?;
+        let authentication = GuestAuthentication {
+            machine_id: &plan.vm_uuid,
+            user: credential
+                .username
+                .as_deref()
+                .unwrap_or(&base_spec.windows.username),
+            password: &password,
+        };
+        if authentication.user != plan.execution_identity
+            && execution_profile == PayloadExecutionProfile::UnrestrictedUser
+        {
+            bail!(
+                "PLAN_STALE: payload execution username changed from {:?} to {:?}",
+                plan.execution_identity,
+                authentication.user
+            );
+        }
+        let (one_shot_agent, expected_agent_hash) = self.stage_current_agent(
+            backend.as_ref(),
+            &authentication,
+            &base_spec,
+            base.spec_source_path.as_deref(),
+            Duration::from_secs(300),
+        )?;
+        if expected_agent_hash != plan.agent_binary_sha256 {
+            bail!(
+                "PLAN_STALE: guest agent binary changed after planning; expected {}, got {}",
+                plan.agent_binary_sha256,
+                expected_agent_hash
+            );
+        }
+        self.ensure_current_agent_service(
+            backend.as_ref(),
+            &authentication,
+            &plan.vm_uuid,
+            &base_spec.guest_agent.service_name,
+            &one_shot_agent,
+            &expected_agent_hash,
+        )?;
+        let payload_root_relative = format!("payloads/{}", payload.payload_id);
+        let inspection = self.inspect_exchange_item(
+            backend.as_ref(),
+            &authentication,
+            project,
+            &plan.branch_id,
+            &payload_root_relative,
+        )?;
+        validate_exchange_inspection(
+            project,
+            &plan.branch_id,
+            &payload_root_relative,
+            &inspection,
+        )?;
+        let live_manifest = payload_manifest_from_inspection(&inspection)?;
+        let live_manifest_sha256 = content_hash(&live_manifest)?;
+        if live_manifest_sha256 != payload.manifest_sha256 || live_manifest != payload.manifest {
+            bail!(
+                "PAYLOAD_CONTENT_DRIFT: staged payload manifest no longer matches payload {}",
+                payload.payload_id
+            );
+        }
+        let run_id = format!("payload-run-{}", uuid::Uuid::new_v4());
+        let agent_request_id = (execution_profile == PayloadExecutionProfile::UnrestrictedSystem)
+            .then(|| format!("payload-{}", uuid::Uuid::new_v4().simple()));
+        let argv_value = json!(argv);
+        let plan_value = serde_json::to_value(&plan)?;
+        let _run_started = self.store.create_payload_run(NewPayloadRun {
+            run_id: &run_id,
+            payload_id: &payload.payload_id,
+            project_id: project,
+            branch_id: &plan.branch_id,
+            branch_instance_id: &plan.branch_instance_id,
+            materialization_id: &plan.materialization_id,
+            execution_profile: plan.execution_profile.as_str(),
+            argv: &argv_value,
+            timeout_seconds,
+            plan_hash: &plan.plan_hash,
+            plan: &plan_value,
+            agent_request_id: agent_request_id.as_deref(),
+            created_operation_id: &operation_id,
+        })?;
+        self.operation_checkpoint("payload_process_start")?;
+        let execution = self.execute_payload_process(PayloadProcessRequest {
+            backend: backend.as_ref(),
+            authentication: &authentication,
+            plan: &plan,
+            payload_root_relative: &payload_root_relative,
+            entry_relative_path: &payload.entry_relative_path,
+            operation_id: &operation_id,
+            agent_request_id: agent_request_id.as_deref(),
+        });
+        let execution = match execution {
+            Ok(execution) => execution,
+            Err(error) => {
+                let error_text = format!("{error:#}");
+                let lower_error = error_text.to_ascii_lowercase();
+                let timed_out =
+                    lower_error.contains("timed out") || lower_error.contains("timeout");
+                let canceled = lower_error.contains("canceled")
+                    || lower_error.contains("cancelled")
+                    || self.store.operation_cancel_requested(&operation_id)?;
+                let status = if canceled {
+                    "CANCELED"
+                } else if timed_out {
+                    "TIMED_OUT"
+                } else {
+                    "CONTROL_LOST"
+                };
+                let result = json!({
+                    "run_id":run_id,
+                    "status":status,
+                    "termination_kind":status,
+                    "error":error_text,
+                });
+                let run = self
+                    .store
+                    .finish_payload_run(&run_id, status, status, None, &result, None)?;
+                let request_hash = self.active_operation_request_hash()?;
+                let receipt = self.store.create_operation_receipt(NewOperationReceipt {
+                    operation_id: &operation_id,
+                    outcome: "FAILED",
+                    subject_status: status,
+                    request_hash: &request_hash,
+                    plan_hash: Some(&plan.plan_hash),
+                    before: &serde_json::to_value(&payload)?,
+                    after: &serde_json::to_value(&run)?,
+                    changes: &result,
+                    warnings: &json!([
+                        "The payload may have continued, terminated, crashed, rebooted, or disconnected the guest; inspect the guest before retrying."
+                    ]),
+                    next_actions: &json!([
+                        format!("winbranch operation show {operation_id} --project {project}"),
+                        format!("winbranch status --branch {} --explicit --project {project}",plan.branch_id),
+                    ]),
+                })?;
+                let _ = self
+                    .store
+                    .attach_payload_run_receipt(&run_id, &receipt.receipt_id)?;
+                bail!(
+                    "PAYLOAD_EXECUTION_FAILED: payload run {run_id} ended as {status}: {error_text}"
+                );
+            }
+        };
+        self.store
+            .heartbeat_operation(&operation_id, Some("payload_process_finished"))?;
+        if let Some(process_id) = execution.process_id {
+            let _ = self.store.set_payload_run_process_id(&run_id, process_id)?;
+        }
+        let mut warnings = Vec::<String>::new();
+        let (stdout_artifact, stderr_artifact) = match self.persist_payload_output_artifacts(
+            project,
+            &plan.branch_id,
+            &branch,
+            &run_id,
+            &execution.stdout,
+            &execution.stderr,
+        ) {
+            Ok(artifacts) => artifacts,
+            Err(error) => {
+                let error_text = format!("{error:#}");
+                let result = json!({
+                    "run_id":run_id,
+                    "status":"FAILED",
+                    "termination_kind":"EVIDENCE_PERSIST_FAILED",
+                    "process_status":execution.status,
+                    "process_termination_kind":execution.termination_kind,
+                    "exit_code":execution.exit_code,
+                    "stdout":{
+                        "size_bytes":execution.stdout.len(),
+                        "sha256":hex::encode(Sha256::digest(&execution.stdout)),
+                        "preview_utf8_lossy":payload_output_preview(&execution.stdout),
+                        "truncated":execution.stdout_truncated,
+                    },
+                    "stderr":{
+                        "size_bytes":execution.stderr.len(),
+                        "sha256":hex::encode(Sha256::digest(&execution.stderr)),
+                        "preview_utf8_lossy":payload_output_preview(&execution.stderr),
+                        "truncated":execution.stderr_truncated,
+                    },
+                    "error":error_text,
+                });
+                let run = self.store.finish_payload_run(
+                    &run_id,
+                    "FAILED",
+                    "EVIDENCE_PERSIST_FAILED",
+                    execution.exit_code,
+                    &result,
+                    None,
+                )?;
+                let request_hash = self.active_operation_request_hash()?;
+                let receipt = self.store.create_operation_receipt(NewOperationReceipt {
+                    operation_id: &operation_id,
+                    outcome: "FAILED",
+                    subject_status: "FAILED",
+                    request_hash: &request_hash,
+                    plan_hash: Some(&plan.plan_hash),
+                    before: &serde_json::to_value(&payload)?,
+                    after: &serde_json::to_value(&run)?,
+                    changes: &result,
+                    warnings: &json!([
+                        "The guest process finished, but exact stdout/stderr evidence could not be persisted. Hashes, sizes, and short lossy previews are retained in the run receipt."
+                    ]),
+                    next_actions: &json!([
+                        format!("winbranch payload run-show {run_id} --branch {} --explicit --project {project}", plan.branch_id),
+                        "Verify host workspace free space and permissions before retrying.".to_owned(),
+                    ]),
+                })?;
+                let _ = self
+                    .store
+                    .attach_payload_run_receipt(&run_id, &receipt.receipt_id)?;
+                bail!(
+                    "PAYLOAD_EVIDENCE_PERSIST_FAILED: payload run {run_id} executed but exact output evidence could not be stored: {error_text}"
+                );
+            }
+        };
+        let result = json!({
+            "run_id":run_id,
+            "status":execution.status,
+            "termination_kind":execution.termination_kind,
+            "exit_code":execution.exit_code,
+            "exit_code_hex":execution.exit_code.map(|code|format!("0x{code:08X}")),
+            "stdout":{
+                "artifact_id":stdout_artifact.as_ref().map(|artifact|artifact.artifact_id.as_str()),
+                "size_bytes":execution.stdout.len(),
+                "sha256":hex::encode(Sha256::digest(&execution.stdout)),
+                "preview_utf8_lossy":payload_output_preview(&execution.stdout),
+                "truncated":execution.stdout_truncated,
+            },
+            "stderr":{
+                "artifact_id":stderr_artifact.as_ref().map(|artifact|artifact.artifact_id.as_str()),
+                "size_bytes":execution.stderr.len(),
+                "sha256":hex::encode(Sha256::digest(&execution.stderr)),
+                "preview_utf8_lossy":payload_output_preview(&execution.stderr),
+                "truncated":execution.stderr_truncated,
+            },
+            "execution_identity":execution.execution_identity,
+            "process_id":execution.process_id,
+            "working_directory":plan.working_directory,
+            "transport_evidence":execution.transport_evidence,
+        });
+        let run = self.store.finish_payload_run(
+            &run_id,
+            execution.status,
+            execution.termination_kind,
+            execution.exit_code,
+            &result,
+            None,
+        )?;
+        if let Some(request_id) = agent_request_id.as_deref()
+            && let Err(error) = self.agent_service_call(
+                backend.as_ref(),
+                &authentication,
+                "payload.output.delete",
+                json!({"request_id":request_id}),
+                Duration::from_secs(60),
+            )
+        {
+            warnings.push(format!(
+                "Guest payload output cleanup was deferred; payload delete will retry it: {error:#}"
+            ));
+        }
+        if execution.stdout_truncated || execution.stderr_truncated {
+            warnings.push(
+                "At least one output stream exceeded the 8 MiB per-stream capture limit."
+                    .to_owned(),
+            );
+        }
+        if execution.status != "EXITED" {
+            warnings.push(
+                "The payload did not report a normal process exit; inspect the guest before retrying."
+                    .to_owned(),
+            );
+        }
+        let request_hash = self.active_operation_request_hash()?;
+        let after = json!({
+            "run":run,
+            "stdout_artifact":stdout_artifact,
+            "stderr_artifact":stderr_artifact,
+        });
+        let receipt = self.store.create_operation_receipt(NewOperationReceipt {
+            operation_id: &operation_id,
+            outcome: if execution.status == "EXITED" {
+                "SUCCEEDED"
+            } else {
+                "FAILED"
+            },
+            subject_status: execution.status,
+            request_hash: &request_hash,
+            plan_hash: Some(&plan.plan_hash),
+            before: &serde_json::to_value(&payload)?,
+            after: &after,
+            changes: &result,
+            warnings: &json!(warnings),
+            next_actions: &json!([
+                format!("winbranch operation show {operation_id} --project {project}"),
+                format!(
+                    "winbranch payload show {} --branch {} --explicit --project {project}",
+                    payload.payload_id, plan.branch_id
+                ),
+            ]),
+        })?;
+        let run = self
+            .store
+            .attach_payload_run_receipt(&run_id, &receipt.receipt_id)?;
+        drop(password);
+        if execution.status != "EXITED" {
+            bail!(
+                "PAYLOAD_EXECUTION_FAILED: payload run {run_id} ended as {} with termination kind {}",
+                execution.status,
+                execution.termination_kind
+            );
+        }
+        Ok(PayloadRunReport {
+            schema_version: 1,
+            plan,
+            run,
+            stdout_artifact,
+            stderr_artifact,
+            receipt,
+        })
+    }
+
+    fn execute_payload_process(
+        &self,
+        request: PayloadProcessRequest<'_, '_>,
+    ) -> Result<PayloadExecutionResult> {
+        let PayloadProcessRequest {
+            backend,
+            authentication,
+            plan,
+            payload_root_relative,
+            entry_relative_path,
+            operation_id,
+            agent_request_id,
+        } = request;
+        match plan.execution_profile {
+            PayloadExecutionProfile::Restricted => {
+                bail!("PAYLOAD_RESTRICTED_RUNNER_UNAVAILABLE")
+            }
+            PayloadExecutionProfile::UnrestrictedUser => {
+                let argument_refs = plan.argv.iter().map(String::as_str).collect::<Vec<_>>();
+                let cancel_requested = || {
+                    self.store
+                        .operation_cancel_requested(operation_id)
+                        .unwrap_or(false)
+                };
+                backend
+                    .guest_process(GuestProcessRequest {
+                        machine_id: &plan.vm_uuid,
+                        user: authentication.user,
+                        password: authentication.password,
+                        domain: "",
+                        session_name: "winbranch-payload-run",
+                        executable: &plan.entry_guest_path,
+                        working_directory: &plan.working_directory,
+                        arguments: &argument_refs,
+                        environment_changes: &[],
+                        cancel_requested: Some(&cancel_requested),
+                        timeout: Duration::from_secs(plan.timeout_seconds),
+                    })
+                    .map(|report| {
+                        let termination_kind = if report.terminated_normally {
+                            "EXITED"
+                        } else {
+                            "TERMINATED"
+                        };
+                        PayloadExecutionResult {
+                            status: if report.terminated_normally {
+                                "EXITED"
+                            } else {
+                                "FAILED"
+                            },
+                            termination_kind,
+                            exit_code: Some(signed_exit_code_to_u32(report.exit_code)),
+                            stdout: report.stdout_bytes,
+                            stderr: report.stderr_bytes,
+                            stdout_truncated: report.stdout_truncated,
+                            stderr_truncated: report.stderr_truncated,
+                            execution_identity: authentication.user.to_owned(),
+                            process_id: Some(report.pid),
+                            transport_evidence: json!({
+                                "guest_process_status_code":report.status_code,
+                                "terminated_normally":report.terminated_normally,
+                            }),
+                        }
+                    })
+            }
+            PayloadExecutionProfile::UnrestrictedSystem => {
+                let request_id = agent_request_id.ok_or_else(|| {
+                    anyhow!("system payload execution requires a stable agent request ID")
+                })?;
+                self.agent_service_call_with_request_id(
+                    backend,
+                    authentication,
+                    request_id,
+                    "payload.run",
+                    json!({
+                        "project":plan.project,
+                        "branch":plan.branch_id,
+                        "entry_relative_path":join_exchange_relative(
+                            payload_root_relative,
+                            entry_relative_path
+                        )?,
+                        "sha256":plan.entry_sha256,
+                        "argv":plan.argv,
+                        "timeout_seconds":plan.timeout_seconds,
+                        "execution_profile":"UNRESTRICTED_SYSTEM",
+                    }),
+                    Duration::from_secs(plan.timeout_seconds.saturating_add(120)),
+                )
+                .and_then(|response| {
+                    let data = response.data;
+                    let (status, termination_kind) = payload_agent_termination(&data)?;
+                    let stdout = copy_guest_payload_output(
+                        &self.workspace,
+                        backend,
+                        authentication,
+                        request_id,
+                        "stdout",
+                        &data,
+                    )?;
+                    let stderr = copy_guest_payload_output(
+                        &self.workspace,
+                        backend,
+                        authentication,
+                        request_id,
+                        "stderr",
+                        &data,
+                    )?;
+                    Ok(PayloadExecutionResult {
+                        status,
+                        termination_kind,
+                        exit_code: data
+                            .get("exit_code")
+                            .and_then(Value::as_u64)
+                            .and_then(|value| u32::try_from(value).ok()),
+                        stdout,
+                        stderr,
+                        stdout_truncated: data
+                            .get("stdout_truncated")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        stderr_truncated: data
+                            .get("stderr_truncated")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        execution_identity: "LocalSystem".to_owned(),
+                        process_id: data
+                            .get("process_id")
+                            .and_then(Value::as_u64)
+                            .and_then(|value| u32::try_from(value).ok()),
+                        transport_evidence: json!({"agent_result":data}),
+                    })
+                })
+            }
+        }
+    }
+
+    fn active_operation_request_hash(&self) -> Result<String> {
+        let operation_id = self.active_operation_id()?;
+        let operation = self
+            .store
+            .operation(&operation_id)?
+            .ok_or_else(|| anyhow!("active operation {operation_id} is missing"))?;
+        Ok(content_hash(&operation.request)?)
+    }
+
+    fn persist_payload_output_artifacts(
+        &self,
+        project: &str,
+        branch_id: &str,
+        branch: &winbranch_state::NativeBranchRecord,
+        run_id: &str,
+        stdout: &[u8],
+        stderr: &[u8],
+    ) -> Result<(Option<ArtifactRecord>, Option<ArtifactRecord>)> {
+        let scope = self.artifact_write_scope(project, branch_id)?;
+        let stdout_relative = format!("payload-runs/{run_id}/stdout.bin");
+        let stderr_relative = format!("payload-runs/{run_id}/stderr.bin");
+        let stdout_path = scope
+            .root
+            .join(safe_exchange_manifest_relative(&stdout_relative, false)?);
+        let stderr_path = scope
+            .root
+            .join(safe_exchange_manifest_relative(&stderr_relative, false)?);
+        write_bytes_artifact_atomic(&stdout_path, stdout, &format!("{run_id}-stdout"))?;
+        write_bytes_artifact_atomic(&stderr_path, stderr, &format!("{run_id}-stderr"))?;
+        let stdout_artifact = self.record_scoped_artifact(
+            project,
+            branch_id,
+            branch,
+            &scope,
+            &stdout_relative,
+            &sha256_file(&stdout_path)?,
+            fs::metadata(&stdout_path)?.len(),
+        )?;
+        let stderr_artifact = self.record_scoped_artifact(
+            project,
+            branch_id,
+            branch,
+            &scope,
+            &stderr_relative,
+            &sha256_file(&stderr_path)?,
+            fs::metadata(&stderr_path)?.len(),
+        )?;
+        self.write_artifact_manifest(project, branch_id, branch, &scope)?;
+        Ok((Some(stdout_artifact), Some(stderr_artifact)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare_exchange_item(
         &self,
@@ -4104,14 +6465,16 @@ impl NativeOrchestrator {
             &tls_material.client_certificate_sha256,
         )?;
         thread::sleep(Duration::from_secs(2));
-        let health = tcp_agent_call(
+        let health = tcp_agent_call(TcpAgentCallRequest {
             host_port,
-            &token,
-            &tls_material,
-            "health",
-            Value::Null,
-            Duration::from_secs(30),
-        )?;
+            token: &token,
+            tls_material: &tls_material,
+            operation: "health",
+            args: Value::Null,
+            timeout: Duration::from_secs(30),
+            explicit_request_id: None,
+            cancel_requested: None,
+        })?;
         drop(password);
         drop(token);
         let memory_policy = self.resolved_host_memory_policy(
@@ -4159,14 +6522,16 @@ impl NativeOrchestrator {
         let agent_status = if transport.enabled {
             let token = self.agent_tcp_token(&transport.token_credential_id)?;
             let tls_material = tls_material_for_transport(&self.workspace, &transport)?;
-            let result = tcp_agent_call(
-                transport.host_port,
-                &token,
-                &tls_material,
-                "control.tcp.status",
-                Value::Null,
-                Duration::from_secs(30),
-            );
+            let result = tcp_agent_call(TcpAgentCallRequest {
+                host_port: transport.host_port,
+                token: &token,
+                tls_material: &tls_material,
+                operation: "control.tcp.status",
+                args: Value::Null,
+                timeout: Duration::from_secs(30),
+                explicit_request_id: None,
+                cancel_requested: None,
+            });
             drop(token);
             match result {
                 Ok(response) => response.data,
@@ -4228,14 +6593,16 @@ impl NativeOrchestrator {
         }
         let token = self.agent_tcp_token(&transport.token_credential_id)?;
         let tls_material = tls_material_for_transport(&self.workspace, &transport)?;
-        let disabled = tcp_agent_call(
-            transport.host_port,
-            &token,
-            &tls_material,
-            "control.tcp.disable",
-            Value::Null,
-            Duration::from_secs(30),
-        )?;
+        let disabled = tcp_agent_call(TcpAgentCallRequest {
+            host_port: transport.host_port,
+            token: &token,
+            tls_material: &tls_material,
+            operation: "control.tcp.disable",
+            args: Value::Null,
+            timeout: Duration::from_secs(30),
+            explicit_request_id: None,
+            cancel_requested: None,
+        })?;
         let credential = self.ensure_credential(
             &base_spec.windows.credential_id,
             &base_spec.windows.username,
@@ -4436,14 +6803,16 @@ impl NativeOrchestrator {
             .ok_or_else(|| anyhow!("agent TCP is not enabled for branch {branch_id}"))?;
         let token = self.agent_tcp_token(&transport.token_credential_id)?;
         let tls_material = tls_material_for_transport(&self.workspace, &transport)?;
-        let response = tcp_agent_call(
-            transport.host_port,
-            &token,
-            &tls_material,
+        let response = tcp_agent_call(TcpAgentCallRequest {
+            host_port: transport.host_port,
+            token: &token,
+            tls_material: &tls_material,
             operation,
             args,
-            Duration::from_secs(30),
-        )?;
+            timeout: Duration::from_secs(30),
+            explicit_request_id: None,
+            cancel_requested: None,
+        })?;
         drop(token);
         Ok(AgentTcpControlReport {
             project: project.to_owned(),
@@ -7664,18 +10033,124 @@ impl NativeOrchestrator {
         {
             let token = self.agent_tcp_token(&transport.token_credential_id)?;
             let tls_material = tls_material_for_transport(&self.workspace, &transport)?;
-            let response = tcp_agent_call(
-                transport.host_port,
-                &token,
-                &tls_material,
+            let response = tcp_agent_call(TcpAgentCallRequest {
+                host_port: transport.host_port,
+                token: &token,
+                tls_material: &tls_material,
                 operation,
                 args,
                 timeout,
-            );
+                explicit_request_id: None,
+                cancel_requested: None,
+            });
             drop(token);
             return response;
         }
         self.agent_service_call_file(backend, authentication, operation, args, timeout)
+    }
+
+    fn existing_agent_response(
+        &self,
+        backend: &dyn HypervisorBackend,
+        authentication: &GuestAuthentication<'_>,
+        request_id: &str,
+    ) -> Result<Option<AgentResponse>> {
+        validate_agent_request_id(request_id)?;
+        let directory = self
+            .workspace
+            .join("state")
+            .join("staging")
+            .join("payload-recovery")
+            .join(request_id);
+        fs::create_dir_all(&directory)?;
+        let host_response = directory.join("response.json");
+        if host_response.exists() {
+            fs::remove_file(&host_response)?;
+        }
+        let guest_response = format!(r"C:\ProgramData\WinBranch\outbox\{request_id}.result.json");
+        if copy_from_guest(
+            backend,
+            authentication,
+            &guest_response,
+            &host_path_for_vbox(&host_response),
+            Duration::from_secs(30),
+        )
+        .is_ok()
+        {
+            let response = parse_agent_response(&fs::read(&host_response)?, request_id)?;
+            return Ok(Some(response));
+        }
+        if self
+            .store
+            .branch_agent_transport_by_vm_uuid(authentication.machine_id)?
+            .is_some_and(|transport| transport.enabled)
+        {
+            let journal = self.agent_service_call(
+                backend,
+                authentication,
+                "control.journal.status",
+                json!({"request_id":request_id}),
+                Duration::from_secs(60),
+            )?;
+            if let Some(result) = journal.data.get("result").filter(|value| !value.is_null()) {
+                let response: AgentResponse = serde_json::from_value(result.clone())?;
+                if response.schema_version != 1 || response.request_id != request_id {
+                    bail!("agent journal response protocol identity mismatch");
+                }
+                return Ok(Some(response));
+            }
+        }
+        Ok(None)
+    }
+
+    fn agent_service_call_with_request_id(
+        &self,
+        backend: &dyn HypervisorBackend,
+        authentication: &GuestAuthentication<'_>,
+        request_id: &str,
+        operation: &str,
+        args: Value,
+        timeout: Duration,
+    ) -> Result<AgentResponse> {
+        if let Some(transport) = self
+            .store
+            .branch_agent_transport_by_vm_uuid(authentication.machine_id)?
+            .filter(|transport| transport.enabled)
+        {
+            let token = self.agent_tcp_token(&transport.token_credential_id)?;
+            let tls_material = tls_material_for_transport(&self.workspace, &transport)?;
+            let cancel_check = || {
+                Ok(self
+                    .active_operation_id
+                    .borrow()
+                    .as_deref()
+                    .is_some_and(|operation_id| {
+                        self.store
+                            .operation_cancel_requested(operation_id)
+                            .unwrap_or(false)
+                    }))
+            };
+            let response = tcp_agent_call(TcpAgentCallRequest {
+                host_port: transport.host_port,
+                token: &token,
+                tls_material: &tls_material,
+                operation,
+                args,
+                timeout,
+                explicit_request_id: Some(request_id),
+                cancel_requested: Some(&cancel_check),
+            });
+            drop(token);
+            return response;
+        }
+        self.agent_service_call_file_with_request_id(
+            backend,
+            authentication,
+            request_id,
+            operation,
+            args,
+            timeout,
+        )
     }
 
     fn agent_service_call_file(
@@ -7687,11 +10162,31 @@ impl NativeOrchestrator {
         timeout: Duration,
     ) -> Result<AgentResponse> {
         let request_id = format!("task-{}", uuid::Uuid::new_v4().simple());
+        self.agent_service_call_file_with_request_id(
+            backend,
+            authentication,
+            &request_id,
+            operation,
+            args,
+            timeout,
+        )
+    }
+
+    fn agent_service_call_file_with_request_id(
+        &self,
+        backend: &dyn HypervisorBackend,
+        authentication: &GuestAuthentication<'_>,
+        request_id: &str,
+        operation: &str,
+        args: Value,
+        timeout: Duration,
+    ) -> Result<AgentResponse> {
+        validate_agent_request_id(request_id)?;
         let directory = self
             .workspace
             .join("state")
             .join("staging")
-            .join(&request_id);
+            .join(request_id);
         fs::create_dir_all(&directory)?;
         let host_request = directory.join("request.json");
         let host_ready = directory.join("request.ready");
@@ -7731,7 +10226,30 @@ impl NativeOrchestrator {
             .ok_or_else(|| anyhow!("agent response deadline overflow"))?;
         let mut last_error = None;
         let mut event_bytes_printed = 0_usize;
+        let mut cancel_sent = false;
         while Instant::now() < deadline {
+            if operation != "control.cancel"
+                && !cancel_sent
+                && self
+                    .active_operation_id
+                    .borrow()
+                    .as_deref()
+                    .is_some_and(|operation_id| {
+                        self.store
+                            .operation_cancel_requested(operation_id)
+                            .unwrap_or(false)
+                    })
+            {
+                self.agent_service_call_file(
+                    backend,
+                    authentication,
+                    "control.cancel",
+                    json!({"request_id":request_id}),
+                    Duration::from_secs(30),
+                )
+                .context("failed to propagate payload cancellation to the guest agent")?;
+                cancel_sent = true;
+            }
             if host_events.exists() {
                 let _ = fs::remove_file(&host_events);
             }
@@ -7756,7 +10274,7 @@ impl NativeOrchestrator {
                 &host_path_for_vbox(&host_response),
                 Duration::from_secs(30),
             ) {
-                Ok(()) => return read_agent_response(&host_response, &request_id),
+                Ok(()) => return read_agent_response(&host_response, request_id),
                 Err(error) => last_error = Some(error),
             }
             thread::sleep(Duration::from_millis(500));
@@ -8645,8 +11163,10 @@ fn run_guest_process_checked(
         domain: "",
         session_name: "winbranch-host-operation",
         executable,
+        working_directory: "",
         arguments,
         environment_changes: &[],
+        cancel_requested: None,
         timeout,
     })?;
     if !report.terminated_normally || !accepted_exit_codes.contains(&report.exit_code) {
@@ -8981,6 +11501,29 @@ fn write_json_artifact_atomic(destination: &Path, value: &Value, operation_id: &
     commit_verified_artifact(&partial, destination)
 }
 
+fn write_bytes_artifact_atomic(destination: &Path, value: &[u8], operation_id: &str) -> Result<()> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| anyhow!("artifact destination has no parent directory"))?;
+    fs::create_dir_all(parent)?;
+    let partial = artifact_partial_path(destination, operation_id)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&partial)
+        .with_context(|| format!("failed to create artifact partial {}", partial.display()))?;
+    file.write_all(value)?;
+    file.flush()?;
+    file.sync_all().with_context(|| {
+        format!(
+            "artifact flush failed; partial file is quarantined at {}",
+            partial.display()
+        )
+    })?;
+    drop(file);
+    commit_verified_artifact(&partial, destination)
+}
+
 fn guest_copy_error_is_retryable(error: &anyhow::Error) -> bool {
     let error = format!("{error:#}");
     error.contains("VERR_UNRESOLVED_ERROR")
@@ -9081,12 +11624,8 @@ fn wait_for_agent_service_running(
 }
 
 fn read_agent_response(path: &Path, expected_request_id: &str) -> Result<AgentResponse> {
-    let response: AgentResponse = serde_json::from_slice(
-        &fs::read(path).with_context(|| format!("failed to read {}", path.display()))?,
-    )?;
-    if response.schema_version != 1 || response.request_id != expected_request_id {
-        bail!("agent response protocol identity mismatch");
-    }
+    let body = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let response = parse_agent_response(&body, expected_request_id)?;
     if response.status != "success" {
         bail!(
             "agent operation failed: error={:?}, exit_code={:?}, stdout={:?}, stderr={:?}",
@@ -9097,6 +11636,14 @@ fn read_agent_response(path: &Path, expected_request_id: &str) -> Result<AgentRe
         );
     }
     let _execution_metadata = (response.changed, response.reboot_required);
+    Ok(response)
+}
+
+fn parse_agent_response(body: &[u8], expected_request_id: &str) -> Result<AgentResponse> {
+    let response: AgentResponse = serde_json::from_slice(body)?;
+    if response.schema_version != 1 || response.request_id != expected_request_id {
+        bail!("agent response protocol identity mismatch");
+    }
     Ok(response)
 }
 
@@ -9229,20 +11776,54 @@ fn tls_material_for_transport(
     load_agent_tls_material(&directory, &transport.tls_server_name, Some(transport))
 }
 
-fn tcp_agent_call(
+struct TcpAgentCallRequest<'a> {
     host_port: u16,
-    token: &str,
-    tls_material: &AgentTlsMaterial,
-    operation: &str,
+    token: &'a str,
+    tls_material: &'a AgentTlsMaterial,
+    operation: &'a str,
     args: Value,
     timeout: Duration,
-) -> Result<AgentResponse> {
-    let request_id = format!("tcp-{}", uuid::Uuid::new_v4().simple());
+    explicit_request_id: Option<&'a str>,
+    cancel_requested: Option<&'a dyn Fn() -> Result<bool>>,
+}
+
+fn tcp_agent_call(request: TcpAgentCallRequest<'_>) -> Result<AgentResponse> {
+    let TcpAgentCallRequest {
+        host_port,
+        token,
+        tls_material,
+        operation,
+        args,
+        timeout,
+        explicit_request_id,
+        cancel_requested,
+    } = request;
+    let request_id = explicit_request_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("tcp-{}", uuid::Uuid::new_v4().simple()));
+    validate_agent_request_id(&request_id)?;
     let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), host_port);
     let deadline = Instant::now() + timeout;
     let mut replay = false;
     let mut last_sequence = 0_u64;
+    let mut cancel_sent = false;
     loop {
+        if operation != "control.cancel"
+            && !cancel_sent
+            && cancel_requested.is_some_and(|check| check().unwrap_or(false))
+        {
+            let _ = tcp_agent_call(TcpAgentCallRequest {
+                host_port,
+                token,
+                tls_material,
+                operation: "control.cancel",
+                args: json!({"request_id":request_id}),
+                timeout: Duration::from_secs(30),
+                explicit_request_id: None,
+                cancel_requested: None,
+            })?;
+            cancel_sent = true;
+        }
         if Instant::now() >= deadline {
             bail!(
                 "agent mTLS operation {request_id} timed out after {} seconds",
@@ -9430,6 +12011,18 @@ fn validate_tcp_request_id(request_id: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_agent_request_id(request_id: &str) -> Result<()> {
+    if request_id.is_empty()
+        || request_id.len() > 100
+        || !request_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        bail!("agent request ID is not a safe bounded identifier");
+    }
+    Ok(())
+}
+
 fn validate_agent_binary_hash(
     response: AgentResponse,
     expected_sha256: &str,
@@ -9534,6 +12127,206 @@ struct HostExchangeFile {
     host_path: PathBuf,
     size_bytes: u64,
     sha256: String,
+}
+
+#[derive(Debug)]
+struct PayloadExecutionResult {
+    status: &'static str,
+    termination_kind: &'static str,
+    exit_code: Option<u32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+    execution_identity: String,
+    process_id: Option<u32>,
+    transport_evidence: Value,
+}
+
+struct PayloadProcessRequest<'a, 'credential> {
+    backend: &'a dyn HypervisorBackend,
+    authentication: &'a GuestAuthentication<'credential>,
+    plan: &'a PayloadRunPlan,
+    payload_root_relative: &'a str,
+    entry_relative_path: &'a str,
+    operation_id: &'a str,
+    agent_request_id: Option<&'a str>,
+}
+
+struct PayloadRecoveryOutcome {
+    status: String,
+    termination_kind: String,
+    exit_code: Option<u32>,
+    result: Value,
+    warnings: Vec<String>,
+    stdout_artifact: Option<ArtifactRecord>,
+    stderr_artifact: Option<ArtifactRecord>,
+}
+
+fn payload_entry_working_directory(guest_root: &str, entry_relative_path: &str) -> Result<String> {
+    let normalized = normalize_exchange_relative(entry_relative_path)?;
+    let parent = normalized
+        .rsplit_once('/')
+        .map(|(parent, _)| parent)
+        .unwrap_or_default();
+    if parent.is_empty() {
+        Ok(guest_root.to_owned())
+    } else {
+        Ok(format!(r"{guest_root}\{}", parent.replace('/', r"\")))
+    }
+}
+
+fn payload_output_preview(value: &[u8]) -> String {
+    const PREVIEW_BYTES: usize = 4 * 1024;
+    String::from_utf8_lossy(&value[..value.len().min(PREVIEW_BYTES)]).into_owned()
+}
+
+fn payload_agent_termination(data: &Value) -> Result<(&'static str, &'static str)> {
+    let termination_kind = data
+        .get("termination_kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("agent payload result omitted termination_kind"))?;
+    let timed_out = data
+        .get("timed_out")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| anyhow!("agent payload result omitted timed_out"))?;
+    match (termination_kind, timed_out) {
+        ("EXITED", false) => {
+            if data.get("exit_code").and_then(Value::as_u64).is_none() {
+                bail!("agent payload EXITED result omitted an unsigned exit_code");
+            }
+            Ok(("EXITED", "EXITED"))
+        }
+        ("TIMED_OUT", true) => Ok(("TIMED_OUT", "TIMED_OUT")),
+        ("TERMINATED", false) => Ok(("FAILED", "TERMINATED")),
+        _ => bail!(
+            "agent payload termination evidence is inconsistent: termination_kind={termination_kind:?}, timed_out={timed_out}"
+        ),
+    }
+}
+
+fn write_external_bytes_atomic(root: &Path, name: &str, body: &[u8]) -> Result<PathBuf> {
+    if !root.is_absolute()
+        || name.is_empty()
+        || name.len() > 240
+        || name.contains(['\\', '/'])
+        || name == "."
+        || name == ".."
+    {
+        bail!("external payload evidence requires an absolute root and a safe file name");
+    }
+    let root = fs::canonicalize(root)
+        .with_context(|| format!("failed to resolve result root {}", root.display()))?;
+    let destination = root.join(name);
+    ensure_host_existing_ancestors_no_reparse(&destination)?;
+    if destination.exists() {
+        bail!(
+            "external payload evidence already exists: {}",
+            destination.display()
+        );
+    }
+    let temporary = root.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)?;
+    file.write_all(body)?;
+    file.flush()?;
+    file.sync_all()?;
+    fs::rename(&temporary, &destination)?;
+    Ok(destination)
+}
+
+fn normalize_payload_name(value: &str) -> Result<String> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 240 {
+        bail!("USAGE_ERROR: --name must contain 1 to 240 characters");
+    }
+    let normalized = normalize_exchange_relative(value)?;
+    if normalized.contains('/') {
+        bail!("USAGE_ERROR: --name must be one safe Windows filename component");
+    }
+    Ok(normalized)
+}
+
+fn validate_payload_argv(argv: &[String]) -> Result<()> {
+    if argv.len() > 256 {
+        bail!("USAGE_ERROR: no more than 256 --arg values are allowed");
+    }
+    if argv
+        .iter()
+        .any(|argument| argument.len() > 32_767 || argument.contains('\0'))
+    {
+        bail!("USAGE_ERROR: payload arguments must be at most 32767 bytes and contain no NUL");
+    }
+    Ok(())
+}
+
+fn payload_manifest_from_transfer(
+    payload_root_relative: &str,
+    transfer: &BranchFileTransferReport,
+) -> Result<Value> {
+    let root = format!("{}/", normalize_exchange_relative(payload_root_relative)?);
+    let mut files = transfer
+        .files
+        .iter()
+        .map(|file| {
+            let path = normalize_exchange_relative(&file.guest_relative_path)?;
+            let relative_path = path.strip_prefix(&root).ok_or_else(|| {
+                anyhow!(
+                    "staged payload file {:?} escaped payload root {:?}",
+                    file.guest_relative_path,
+                    payload_root_relative
+                )
+            })?;
+            let relative_path = normalize_exchange_relative(relative_path)?;
+            Ok(json!({
+                "relative_path":relative_path,
+                "size_bytes":file.size_bytes,
+                "sha256":file.sha256.to_ascii_lowercase(),
+            }))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    files.sort_by(|left, right| {
+        left.get("relative_path")
+            .and_then(Value::as_str)
+            .cmp(&right.get("relative_path").and_then(Value::as_str))
+    });
+    if files.is_empty() {
+        bail!("PAYLOAD_EMPTY: staged payload manifest contains no files");
+    }
+    Ok(json!({"schema_version":1,"files":files}))
+}
+
+fn payload_manifest_from_inspection(inspection: &ExchangeInspection) -> Result<Value> {
+    if inspection.kind != "directory" {
+        bail!("PAYLOAD_CONTENT_DRIFT: payload root is no longer a directory");
+    }
+    let mut files = inspection
+        .files
+        .iter()
+        .map(|file| {
+            let relative_path = normalize_exchange_relative(&file.relative_path)?;
+            Ok(json!({
+                "relative_path":relative_path,
+                "size_bytes":file.size_bytes,
+                "sha256":file.sha256.to_ascii_lowercase(),
+            }))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    files.sort_by(|left, right| {
+        left.get("relative_path")
+            .and_then(Value::as_str)
+            .cmp(&right.get("relative_path").and_then(Value::as_str))
+    });
+    if files.is_empty() {
+        bail!("PAYLOAD_CONTENT_DRIFT: payload root contains no regular files");
+    }
+    Ok(json!({"schema_version":1,"files":files}))
+}
+
+fn signed_exit_code_to_u32(code: i32) -> u32 {
+    u32::from_ne_bytes(code.to_ne_bytes())
 }
 
 fn ensure_file_exchange_branch_state(state: NativeBranchState) -> Result<()> {
@@ -9885,6 +12678,70 @@ fn copy_guest_file_verified(
         fs::remove_file(backup)?;
     }
     Ok(())
+}
+
+fn copy_guest_payload_output(
+    workspace: &Path,
+    backend: &dyn HypervisorBackend,
+    authentication: &GuestAuthentication<'_>,
+    request_id: &str,
+    stream: &str,
+    evidence: &Value,
+) -> Result<Vec<u8>> {
+    validate_agent_request_id(request_id)?;
+    if !matches!(stream, "stdout" | "stderr") {
+        bail!("payload output stream is not supported");
+    }
+    let path_field = format!("{stream}_guest_path");
+    let size_field = format!("{stream}_size_bytes");
+    let hash_field = format!("{stream}_sha256");
+    let guest_path = evidence
+        .get(&path_field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("agent payload result omitted {path_field}"))?;
+    let expected_guest_path = format!(r"C:\ProgramData\WinBranch\outbox\{request_id}.{stream}.bin");
+    if !guest_path.eq_ignore_ascii_case(&expected_guest_path) {
+        bail!("PAYLOAD_OUTPUT_PATH_DRIFT: expected {expected_guest_path:?}, got {guest_path:?}");
+    }
+    let expected_size = evidence
+        .get(&size_field)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| anyhow!("agent payload result omitted {size_field}"))?;
+    if expected_size > MAX_PAYLOAD_CAPTURE_BYTES {
+        bail!("payload {stream} evidence exceeded the 8 MiB capture contract");
+    }
+    let expected_sha256 = evidence
+        .get(&hash_field)
+        .and_then(Value::as_str)
+        .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| anyhow!("agent payload result omitted valid {hash_field}"))?;
+    let directory = workspace
+        .join("state")
+        .join("staging")
+        .join(format!("payload-output-{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir_all(&directory)?;
+    let host_path = directory.join(format!("{stream}.bin"));
+    let copied = copy_from_guest(
+        backend,
+        authentication,
+        guest_path,
+        &host_path_for_vbox(&host_path),
+        Duration::from_secs(300),
+    );
+    if let Err(error) = copied {
+        let _ = fs::remove_dir_all(&directory);
+        return Err(error);
+    }
+    let bytes = fs::read(&host_path)?;
+    let actual_sha256 = hex::encode(Sha256::digest(&bytes));
+    let _ = fs::remove_dir_all(&directory);
+    if bytes.len() as u64 != expected_size || !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+        bail!(
+            "PAYLOAD_OUTPUT_HASH_MISMATCH: {stream} expected {expected_size} bytes/{expected_sha256}, got {} bytes/{actual_sha256}",
+            bytes.len()
+        );
+    }
+    Ok(bytes)
 }
 
 fn ensure_host_existing_ancestors_no_reparse(path: &Path) -> Result<()> {
@@ -10665,6 +13522,129 @@ fn base64_standard(input: &[u8]) -> String {
 mod tests {
     use super::*;
     use winbranch_state::NewOperation;
+
+    #[test]
+    fn payload_manifest_is_root_relative_sorted_and_hash_stable() {
+        let transfer = BranchFileTransferReport {
+            project: "lab".to_owned(),
+            branch_id: "branch".to_owned(),
+            vm_uuid: "vm".to_owned(),
+            direction: "host_to_guest",
+            kind: "directory".to_owned(),
+            guest_exchange_root: r"C:\ProgramData\WinBranch\exchange\lab\branch".to_owned(),
+            guest_relative_path: "payloads/payload-1".to_owned(),
+            host_path: PathBuf::from(r"C:\payload"),
+            created_directories: true,
+            overwrite: false,
+            file_count: 2,
+            total_size_bytes: 3,
+            files: vec![
+                BranchFileTransferEntry {
+                    guest_relative_path: "payloads/payload-1/z.txt".to_owned(),
+                    host_path: PathBuf::from(r"C:\payload\z.txt"),
+                    size_bytes: 2,
+                    sha256: "BB".to_owned(),
+                },
+                BranchFileTransferEntry {
+                    guest_relative_path: "payloads/payload-1/a.exe".to_owned(),
+                    host_path: PathBuf::from(r"C:\payload\a.exe"),
+                    size_bytes: 1,
+                    sha256: "AA".to_owned(),
+                },
+            ],
+        };
+        let from_transfer =
+            payload_manifest_from_transfer("payloads/payload-1", &transfer).unwrap();
+        assert_eq!(from_transfer["files"][0]["relative_path"], "a.exe");
+        assert_eq!(from_transfer["files"][1]["sha256"], "bb");
+        let inspection = ExchangeInspection {
+            exchange_root: transfer.guest_exchange_root.clone(),
+            guest_path: format!(r"{}\payloads\payload-1", transfer.guest_exchange_root),
+            requested_relative_path: "payloads/payload-1".to_owned(),
+            kind: "directory".to_owned(),
+            directories: Vec::new(),
+            files: vec![
+                ExchangeInspectionFile {
+                    relative_path: "a.exe".to_owned(),
+                    guest_path: String::new(),
+                    size_bytes: 1,
+                    sha256: "aa".to_owned(),
+                },
+                ExchangeInspectionFile {
+                    relative_path: "z.txt".to_owned(),
+                    guest_path: String::new(),
+                    size_bytes: 2,
+                    sha256: "bb".to_owned(),
+                },
+            ],
+            total_size_bytes: 3,
+        };
+        let from_inspection = payload_manifest_from_inspection(&inspection).unwrap();
+        assert_eq!(from_transfer, from_inspection);
+        assert_eq!(
+            content_hash(&from_transfer).unwrap(),
+            content_hash(&from_inspection).unwrap()
+        );
+    }
+
+    #[test]
+    fn payload_names_and_argv_keep_exact_but_bounded_values() {
+        assert_eq!(
+            normalize_payload_name("race-test.exe").unwrap(),
+            "race-test.exe"
+        );
+        assert!(normalize_payload_name("../race-test.exe").is_err());
+        assert!(normalize_payload_name("dir/race-test.exe").is_err());
+        assert!(validate_payload_argv(&["--flag".to_owned(), "a b".to_owned()]).is_ok());
+        assert!(validate_payload_argv(&vec![String::new(); 257]).is_err());
+        assert_eq!(signed_exit_code_to_u32(-1), 0xffff_ffff);
+    }
+
+    #[test]
+    fn payload_agent_termination_requires_consistent_terminal_evidence() {
+        assert_eq!(
+            payload_agent_termination(&json!({
+                "termination_kind":"EXITED",
+                "timed_out":false,
+                "exit_code":0
+            }))
+            .unwrap(),
+            ("EXITED", "EXITED")
+        );
+        assert_eq!(
+            payload_agent_termination(&json!({
+                "termination_kind":"TIMED_OUT",
+                "timed_out":true,
+                "exit_code":1
+            }))
+            .unwrap(),
+            ("TIMED_OUT", "TIMED_OUT")
+        );
+        assert_eq!(
+            payload_agent_termination(&json!({
+                "termination_kind":"TERMINATED",
+                "timed_out":false,
+                "exit_code":null
+            }))
+            .unwrap(),
+            ("FAILED", "TERMINATED")
+        );
+        assert!(
+            payload_agent_termination(&json!({
+                "termination_kind":"EXITED",
+                "timed_out":true,
+                "exit_code":0
+            }))
+            .is_err()
+        );
+        assert!(
+            payload_agent_termination(&json!({
+                "termination_kind":"EXITED",
+                "timed_out":false
+            }))
+            .is_err()
+        );
+    }
 
     fn test_materialization(
         origin: MaterializationOrigin,

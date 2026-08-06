@@ -318,9 +318,11 @@ pub struct GuestProcessRequest<'a> {
     pub domain: &'a str,
     pub session_name: &'a str,
     pub executable: &'a str,
-    /// Arguments excluding argv[0]; the executable is inserted as argv[0].
+    pub working_directory: &'a str,
+    /// Arguments excluding `argv[0]`; the executable is inserted as `argv[0]`.
     pub arguments: &'a [&'a str],
     pub environment_changes: &'a [&'a str],
+    pub cancel_requested: Option<&'a dyn Fn() -> bool>,
     pub timeout: Duration,
 }
 
@@ -332,6 +334,10 @@ pub struct GuestProcessReport {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+    pub stdout_bytes: Vec<u8>,
+    pub stderr_bytes: Vec<u8>,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
 }
 
 /// File-copy credentials are borrowed and cannot be formatted or serialized.
@@ -1114,13 +1120,7 @@ impl VirtualBox {
             request.session_name,
             request.timeout,
         )?;
-        let report = session.execute_process(
-            self.api,
-            request.executable,
-            request.arguments,
-            request.environment_changes,
-            request.timeout,
-        )?;
+        let report = session.execute_process(self.api, &request)?;
         session.close()?;
         Ok(report)
     }
@@ -3063,12 +3063,9 @@ impl GuestControlSession {
     fn execute_process(
         &self,
         api: NonNull<raw::VBOXCAPI>,
-        executable: &str,
-        arguments: &[&str],
-        environment_changes: &[&str],
-        timeout: Duration,
+        request: &GuestProcessRequest<'_>,
     ) -> Result<GuestProcessReport> {
-        if executable.is_empty() {
+        if request.executable.is_empty() {
             return Err(VboxError::new(
                 "IGuestSession::ProcessCreate",
                 -1,
@@ -3079,13 +3076,13 @@ impl GuestControlSession {
             .session
             .as_ref()
             .ok_or_else(|| VboxError::new("GuestControlSession", -1, "session is closed"))?;
-        let executable_bstr = Bstr::input(api, executable)?;
-        let mut argv = Vec::with_capacity(arguments.len() + 1);
-        argv.push(executable);
-        argv.extend_from_slice(arguments);
+        let executable_bstr = Bstr::input(api, request.executable)?;
+        let mut argv = Vec::with_capacity(request.arguments.len() + 1);
+        argv.push(request.executable);
+        argv.extend_from_slice(request.arguments);
         let argv = SafeArray::input_bstrs(api, &argv)?;
-        let cwd = Bstr::input(api, "")?;
-        let environment = SafeArray::input_bstrs(api, environment_changes)?;
+        let cwd = Bstr::input(api, request.working_directory)?;
+        let environment = SafeArray::input_bstrs(api, request.environment_changes)?;
         let flags = SafeArray::input_i32s(
             api,
             &[
@@ -3106,7 +3103,7 @@ impl GuestControlSession {
                     cwd.as_ptr(),
                     environment.as_ptr(),
                     flags.as_ptr(),
-                    duration_millis_u32(timeout, "guest process timeout")?,
+                    duration_millis_u32(request.timeout, "guest process timeout")?,
                     out,
                 )
             })
@@ -3123,7 +3120,7 @@ impl GuestControlSession {
                 process.as_ptr(),
                 start_flags.as_ptr(),
                 duration_millis_u32(
-                    timeout.min(Duration::from_secs(30)),
+                    request.timeout.min(Duration::from_secs(30)),
                     "guest process start timeout",
                 )?,
                 &mut start_reason,
@@ -3146,17 +3143,54 @@ impl GuestControlSession {
             ],
         )?;
         let deadline = Instant::now()
-            .checked_add(timeout)
+            .checked_add(request.timeout)
             .ok_or_else(|| VboxError::new("guest process timeout", -1, "deadline overflow"))?;
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
+        let mut stdout_truncated = false;
+        let mut stderr_truncated = false;
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            if request.cancel_requested.is_some_and(|check| check()) {
+                let terminate = process
+                    .methods("IGuestProcess::Terminate")?
+                    .Terminate
+                    .ok_or_else(|| VboxError::missing("IGuestProcess::Terminate"))?;
+                let terminate_hresult = unsafe { terminate(process.as_ptr()) };
+                let termination = if failed(terminate_hresult) {
+                    format!(
+                        "termination request failed: {}",
+                        take_exception_message(api)
+                            .unwrap_or_else(|| format!("HRESULT {terminate_hresult:#x}"))
+                    )
+                } else {
+                    "termination requested".to_owned()
+                };
                 return Err(VboxError::new(
                     "IGuestProcess::WaitFor",
                     -1,
-                    "guest process timed out",
+                    format!("guest process canceled; {termination}"),
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let terminate = process
+                    .methods("IGuestProcess::Terminate")?
+                    .Terminate
+                    .ok_or_else(|| VboxError::missing("IGuestProcess::Terminate"))?;
+                let terminate_hresult = unsafe { terminate(process.as_ptr()) };
+                let termination = if failed(terminate_hresult) {
+                    format!(
+                        "termination request failed: {}",
+                        take_exception_message(api)
+                            .unwrap_or_else(|| format!("HRESULT {terminate_hresult:#x}"))
+                    )
+                } else {
+                    "termination requested".to_owned()
+                };
+                return Err(VboxError::new(
+                    "IGuestProcess::WaitFor",
+                    -1,
+                    format!("guest process timed out; {termination}"),
                 ));
             }
             let mut reason = 0;
@@ -3173,11 +3207,13 @@ impl GuestControlSession {
                 PROCESS_WAIT_RESULT_STDOUT => append_capture(
                     &mut stdout,
                     read_guest_process(api, &process, 1, Duration::from_secs(1))?,
-                )?,
+                    &mut stdout_truncated,
+                ),
                 PROCESS_WAIT_RESULT_STDERR => append_capture(
                     &mut stderr,
                     read_guest_process(api, &process, 2, Duration::from_secs(1))?,
-                )?,
+                    &mut stderr_truncated,
+                ),
                 PROCESS_WAIT_RESULT_TERMINATE => break,
                 PROCESS_WAIT_RESULT_TIMEOUT => {}
                 PROCESS_WAIT_RESULT_ERROR => {
@@ -3191,11 +3227,13 @@ impl GuestControlSession {
                     append_capture(
                         &mut stdout,
                         read_guest_process(api, &process, 1, Duration::from_secs(1))?,
-                    )?;
+                        &mut stdout_truncated,
+                    );
                     append_capture(
                         &mut stderr,
                         read_guest_process(api, &process, 2, Duration::from_secs(1))?,
-                    )?;
+                        &mut stderr_truncated,
+                    );
                 }
                 value => {
                     return Err(VboxError::new(
@@ -3208,13 +3246,19 @@ impl GuestControlSession {
         }
         let status_code = guest_process_status(&process)?;
         let exit_code = guest_process_exit_code(&process)?;
+        let stdout_text = String::from_utf8_lossy(&stdout).into_owned();
+        let stderr_text = String::from_utf8_lossy(&stderr).into_owned();
         Ok(GuestProcessReport {
             pid,
             status_code,
             terminated_normally: status_code == PROCESS_STATUS_TERMINATED_NORMALLY,
             exit_code,
-            stdout: String::from_utf8_lossy(&stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            stdout: stdout_text,
+            stderr: stderr_text,
+            stdout_bytes: stdout,
+            stderr_bytes: stderr,
+            stdout_truncated,
+            stderr_truncated,
         })
     }
 
@@ -3362,16 +3406,11 @@ fn read_guest_process(
     data.to_bytes("IGuestProcess::Read")
 }
 
-fn append_capture(output: &mut Vec<u8>, data: Vec<u8>) -> Result<()> {
-    if output.len().saturating_add(data.len()) > MAX_CAPTURE_BYTES {
-        return Err(VboxError::new(
-            "guest process output capture",
-            -1,
-            "captured output exceeded 8 MiB",
-        ));
-    }
-    output.extend_from_slice(&data);
-    Ok(())
+fn append_capture(output: &mut Vec<u8>, data: Vec<u8>, truncated: &mut bool) {
+    let remaining = MAX_CAPTURE_BYTES.saturating_sub(output.len());
+    let captured = remaining.min(data.len());
+    output.extend_from_slice(&data[..captured]);
+    *truncated |= captured < data.len();
 }
 
 fn duration_millis_u32(duration: Duration, operation: &str) -> Result<u32> {
@@ -5448,5 +5487,51 @@ mod tests {
         assert!(!failed(1));
         assert!(check_hr("S_FALSE", 1).is_ok());
         assert!(failed(i32::MIN));
+    }
+
+    #[test]
+    fn guest_process_timeout_requests_virtualbox_termination_before_returning() {
+        let source = include_str!("windows.rs");
+        let start = source.find("fn execute_process(").unwrap();
+        let end = source[start..].find("fn copy_file(").unwrap() + start;
+        let implementation = &source[start..end];
+        let timeout = implementation
+            .find("if remaining.is_zero()")
+            .expect("timeout branch");
+        let terminate = implementation[timeout..]
+            .find("IGuestProcess::Terminate")
+            .expect("termination request");
+        let error = implementation[timeout..]
+            .find("guest process timed out")
+            .expect("timeout error");
+        assert!(terminate < error);
+    }
+
+    #[test]
+    fn guest_process_capture_truncates_without_returning_an_error() {
+        let mut output = vec![0_u8; MAX_CAPTURE_BYTES - 2];
+        let mut truncated = false;
+        append_capture(&mut output, vec![1, 2, 3, 4], &mut truncated);
+        assert_eq!(output.len(), MAX_CAPTURE_BYTES);
+        assert_eq!(&output[output.len() - 2..], &[1, 2]);
+        assert!(truncated);
+    }
+
+    #[test]
+    fn guest_process_cancellation_requests_termination() {
+        let source = include_str!("windows.rs");
+        let start = source.find("fn execute_process(").unwrap();
+        let end = source[start..].find("fn copy_file(").unwrap() + start;
+        let implementation = &source[start..end];
+        let cancel = implementation
+            .find("cancel_requested")
+            .expect("cancellation check");
+        let terminate = implementation[cancel..]
+            .find("IGuestProcess::Terminate")
+            .expect("termination request");
+        let error = implementation[cancel..]
+            .find("guest process canceled")
+            .expect("cancellation result");
+        assert!(terminate < error);
     }
 }

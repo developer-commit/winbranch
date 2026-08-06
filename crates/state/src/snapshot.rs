@@ -1628,6 +1628,20 @@ impl StateStore {
             .map_err(StateError::from)
     }
 
+    pub fn operation_receipt_by_id(
+        &self,
+        receipt_id: &str,
+    ) -> Result<Option<OperationReceiptRecord>, StateError> {
+        self.connection
+            .query_row(
+                "SELECT receipt_id,operation_id,schema_version,outcome,subject_status,request_hash,plan_hash,before_json,after_json,changes_json,warnings_json,next_actions_json,payload_sha256,created_at FROM operation_receipts WHERE receipt_id=?1",
+                [receipt_id],
+                map_operation_receipt,
+            )
+            .optional()
+            .map_err(StateError::from)
+    }
+
     pub fn snapshot_delete_blockers(
         &self,
         snapshot_uuid: &str,
@@ -2679,7 +2693,7 @@ mod tests {
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 17);
+        assert_eq!(version, 19);
         assert_eq!(store.foreign_key_violations().unwrap(), 0);
         let synchronous: u32 = store
             .connection

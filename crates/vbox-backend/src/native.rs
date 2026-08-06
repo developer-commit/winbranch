@@ -163,8 +163,10 @@ impl VBoxBackend for NativeVBoxBackend {
                 domain: request.domain,
                 session_name: request.session_name,
                 executable: request.executable,
+                working_directory: request.working_directory,
                 arguments: request.arguments,
                 environment_changes: request.environment_changes,
+                cancel_requested: request.cancel_requested,
                 timeout: request.timeout,
             })
             .map(map_guest_process)
@@ -500,6 +502,10 @@ fn map_guest_process(value: winbranch_vbox::GuestProcessReport) -> GuestProcessR
         exit_code: value.exit_code,
         stdout: value.stdout,
         stderr: value.stderr,
+        stdout_bytes: value.stdout_bytes,
+        stderr_bytes: value.stderr_bytes,
+        stdout_truncated: value.stdout_truncated,
+        stderr_truncated: value.stderr_truncated,
     }
 }
 
