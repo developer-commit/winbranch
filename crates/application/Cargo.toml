@@ -1,0 +1,26 @@
+[package]
+name = "winbranch-application"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+cli = ["dep:clap"]
+test-support = []
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+winbranch-domain.workspace = true
+winbranch-hypervisor.workspace = true
+winbranch-orchestrator.workspace = true
+winbranch-state.workspace = true
+windows-sys.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

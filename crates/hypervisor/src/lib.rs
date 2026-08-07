@@ -11,7 +11,67 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use thiserror::Error;
 use winbranch_domain::sha256_file;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum HypervisorErrorKind {
+    Busy,
+    SessionClosed,
+    InvalidState,
+    GuestTransportNotReady,
+    ResourceExhausted,
+    NotFound,
+    Unsupported,
+    Permanent,
+}
+
+impl HypervisorErrorKind {
+    pub fn is_transient(self) -> bool {
+        matches!(
+            self,
+            Self::Busy | Self::SessionClosed | Self::InvalidState | Self::GuestTransportNotReady
+        )
+    }
+}
+
+#[derive(Debug, Error)]
+#[error(
+    "hypervisor operation {operation} failed ({kind:?}, provider={provider}, code={provider_code}): {detail}"
+)]
+pub struct HypervisorError {
+    pub kind: HypervisorErrorKind,
+    pub operation: String,
+    pub provider: String,
+    pub provider_code: String,
+    pub detail: String,
+}
+
+impl HypervisorError {
+    pub fn new(
+        kind: HypervisorErrorKind,
+        operation: impl Into<String>,
+        provider: impl Into<String>,
+        provider_code: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            operation: operation.into(),
+            provider: provider.into(),
+            provider_code: provider_code.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+pub fn hypervisor_error_kind(error: &anyhow::Error) -> Option<HypervisorErrorKind> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<HypervisorError>())
+        .map(|error| error.kind)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostEnvironment {
@@ -162,8 +222,19 @@ pub struct SerialPortState {
     pub io_address: u32,
     pub irq: u32,
     pub host_mode: i32,
+    #[serde(skip)]
+    pub host_pipe: bool,
     pub server: bool,
     pub path: String,
+}
+
+impl SerialPortState {
+    pub fn uses_host_pipe(&self) -> bool {
+        // Raw value fallback is a compatibility reader for reports written
+        // before the semantic field existed. New live values are mapped by
+        // the provider adapter.
+        self.host_pipe || self.host_mode == 1
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -187,13 +258,13 @@ pub struct MachineStateInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct GuestAdditionsInfo {
+pub struct GuestToolsInfo {
     pub machine: MachineSummary,
     pub version: String,
     pub run_level: i32,
     pub system_active: bool,
-    pub vbox_service_status: i32,
-    pub vbox_service_timestamp_ms: i64,
+    pub guest_service_status: i32,
+    pub guest_service_timestamp_ms: i64,
     pub guest_control_active: bool,
 }
 
@@ -284,8 +355,18 @@ pub struct StorageAttachment {
     pub port: i32,
     pub device: i32,
     pub device_type: i32,
+    #[serde(skip)]
+    pub hard_disk: bool,
     /// Ordered from the attached leaf to its root medium.
     pub medium_chain: Vec<StorageMedium>,
+}
+
+impl StorageAttachment {
+    pub fn is_hard_disk(&self) -> bool {
+        // Raw value fallback preserves immutable legacy evidence. New live
+        // values are classified at the provider adapter boundary.
+        self.hard_disk || self.device_type == 3
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -305,10 +386,20 @@ pub struct SnapshotTreeReport {
     pub machine: MachineSummary,
     pub machine_state: MachineStateInfo,
     pub session_state_code: i32,
+    #[serde(skip)]
+    pub session_unlocked: bool,
     pub current_snapshot_id: Option<String>,
     pub current_state_modified: bool,
     pub nodes: Vec<BranchSnapshotNode>,
     pub working_attachments: Vec<StorageAttachment>,
+}
+
+impl SnapshotTreeReport {
+    pub fn session_is_unlocked(&self) -> bool {
+        // Raw value fallback is limited to compatibility reads of durable
+        // reports that predate the semantic adapter field.
+        self.session_unlocked || self.session_state_code == 1
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -404,6 +495,15 @@ pub struct BaseFinalizeReport {
 /// another SDK internally, but only owned WinBranch DTOs cross this boundary.
 pub trait HypervisorBackend {
     fn host_environment(&self) -> HostEnvironment;
+    fn machine_settings_path(&self, _directory: &Path, _machine_name: &str) -> Result<String> {
+        bail!("MACHINE_SETTINGS_PATH_UNSUPPORTED: backend does not define a settings-file path")
+    }
+    fn guest_tools_media(&self) -> Result<Option<PathBuf>> {
+        Ok(None)
+    }
+    fn machine_log_excerpt(&self, _machine_directory: &Path) -> Result<Option<String>> {
+        Ok(None)
+    }
     fn detect_iso(&self, path: &Path) -> Result<IsoDetection>;
     fn list_machines(&self) -> Result<Vec<MachineSummary>>;
     fn create_base_machine(&self, spec: &BaseMachineSpec) -> Result<BaseMachineResources>;
@@ -411,7 +511,7 @@ pub trait HypervisorBackend {
     fn start_machine(&self, machine_id: &str) -> Result<ProgressReport>;
     fn machine_state(&self, machine_id: &str) -> Result<MachineStateInfo>;
     fn capture_primary_screen_png(&self, machine_id: &str) -> Result<ScreenCapture>;
-    fn guest_additions_info(&self, machine_id: &str) -> Result<GuestAdditionsInfo>;
+    fn guest_tools_info(&self, machine_id: &str) -> Result<GuestToolsInfo>;
     fn request_acpi_shutdown(&self, machine_id: &str) -> Result<AcpiPowerButtonReport>;
     fn request_guest_shutdown(&self, machine_id: &str) -> Result<GuestShutdownReport>;
     fn force_reset_machine(&self, machine_id: &str) -> Result<MachineResetReport>;
@@ -544,6 +644,25 @@ fn visit(root: &Path, directory: &Path, results: &mut Vec<PathBuf>) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_error_kind_survives_anyhow_context() {
+        let error = anyhow::Error::new(HypervisorError::new(
+            HypervisorErrorKind::Busy,
+            "machine.lock",
+            "test",
+            "TEST_BUSY",
+            "resource is locked",
+        ))
+        .context("adapter context");
+
+        assert_eq!(
+            hypervisor_error_kind(&error),
+            Some(HypervisorErrorKind::Busy)
+        );
+        assert!(HypervisorErrorKind::Busy.is_transient());
+        assert!(!HypervisorErrorKind::Permanent.is_transient());
+    }
 
     #[test]
     fn discovery_is_case_insensitive_and_skips_stateful_outputs() {

@@ -1,17 +1,84 @@
-use crate::{
-    AbiGateReport, AcpiPowerButtonReport, BackendKind, BaseFinalizeReport, BaseMachineResources,
-    BaseMachineSpec, BranchCloneMode, BranchCloneResult, BranchSnapshotNode, BranchSnapshotResult,
-    CloneBranchSnapshotSpec, DeleteBranchSnapshotSpec, DetectedImage, GuestAdditionsInfo,
-    GuestFileCopyRequest, GuestProcessReport, GuestProcessRequest, GuestShutdownReport,
-    IsoDetection, LinkedCloneResult, LinkedCloneSpec, MachineResetReport, MachineStateInfo,
-    MachineSummary, NatRedirectRule, OwnedMachineDeleteSpec, ProgressReport,
-    RestoreBranchSnapshotSpec, RuntimeVersion, ScreenCapture, SerialPortState,
-    SnapshotDeleteResult, SnapshotRestoreResult, SnapshotResult, SnapshotTreeReport,
-    StorageAttachment, StorageMedium, TakeBranchSnapshotSpec, UnattendedInstallRequest,
-    VBoxBackend,
+use crate::{AbiGateReport, BackendKind, RuntimeVersion};
+use anyhow::Result;
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
 };
-use anyhow::{Context, Result};
-use std::path::Path;
+use winbranch_hypervisor::{
+    AcpiPowerButtonReport, BaseFinalizeReport, BaseMachineResources, BaseMachineSpec,
+    BranchCloneMode, BranchCloneResult, BranchSnapshotNode, BranchSnapshotResult,
+    CloneBranchSnapshotSpec, DeleteBranchSnapshotSpec, DetectedImage, GuestFileCopyRequest,
+    GuestProcessReport, GuestProcessRequest, GuestShutdownReport, GuestToolsInfo, HostEnvironment,
+    HypervisorBackend, HypervisorError, HypervisorErrorKind, IsoDetection, LinkedCloneResult,
+    LinkedCloneSpec, MachineResetReport, MachineStateInfo, MachineSummary, NatRedirectRule,
+    OwnedMachineDeleteSpec, ProgressReport, RestoreBranchSnapshotSpec, ScreenCapture,
+    SerialPortState, SnapshotDeleteResult, SnapshotRestoreResult, SnapshotResult,
+    SnapshotTreeReport, StorageAttachment, StorageMedium, TakeBranchSnapshotSpec,
+    UnattendedInstallRequest,
+};
+
+const VBOX_SESSION_UNLOCKED: i32 = 1;
+const VBOX_DEVICE_HARD_DISK: i32 = 3;
+const VBOX_SERIAL_HOST_PIPE: i32 = 1;
+
+trait NativeResultExt<T> {
+    fn hypervisor_context(self, context: &'static str) -> Result<T>;
+}
+
+impl<T> NativeResultExt<T> for winbranch_vbox::Result<T> {
+    fn hypervisor_context(self, context: &'static str) -> Result<T> {
+        self.map_err(classify_vbox_error)
+            .map_err(anyhow::Error::new)
+            .map_err(|error| error.context(context))
+    }
+}
+
+fn classify_vbox_error(error: winbranch_vbox::VboxError) -> HypervisorError {
+    let operation = error.operation.clone();
+    let detail = error.to_string();
+    let folded = detail.to_ascii_lowercase();
+    let kind = if error.hresult as u32 == 0x80BB0007 {
+        HypervisorErrorKind::Busy
+    } else if folded.contains("the vm session was closed before any attempt to power it on")
+        || folded.contains("vbox_e_invalid_vm_state")
+            && folded.contains("session")
+            && folded.contains("closed")
+    {
+        HypervisorErrorKind::SessionClosed
+    } else if folded.contains("verr_unresolved_error")
+        || folded.contains("waiting for guest process failed")
+        || folded.contains("guest session did not reach started")
+        || folded.contains("guest execution service is not ready")
+    {
+        HypervisorErrorKind::GuestTransportNotReady
+    } else if folded.contains("vbox_e_invalid_vm_state") {
+        HypervisorErrorKind::InvalidState
+    } else if folded.contains("verr_no_memory")
+        || folded.contains("e_outofmemory")
+        || folded.contains("out of memory")
+    {
+        HypervisorErrorKind::ResourceExhausted
+    } else if folded.contains("vbox_e_object_not_found")
+        || folded.contains("object not found")
+        || folded.contains("does not exist")
+    {
+        HypervisorErrorKind::NotFound
+    } else if folded.contains("vbox_e_not_supported")
+        || folded.contains("e_notimpl")
+        || folded.contains("not supported")
+    {
+        HypervisorErrorKind::Unsupported
+    } else {
+        HypervisorErrorKind::Permanent
+    };
+    HypervisorError::new(
+        kind,
+        operation,
+        "virtualbox",
+        format!("HRESULT 0x{:08X}", error.hresult as u32),
+        detail,
+    )
+}
 
 /// Adapter for WinBranch's project-owned minimal VirtualBox 7.2 facade.
 pub struct NativeVBoxBackend {
@@ -22,32 +89,80 @@ impl NativeVBoxBackend {
     pub fn connect() -> Result<Self> {
         Ok(Self {
             inner: winbranch_vbox::VirtualBox::connect()
-                .context("native VirtualBox 7.2 facade initialization failed")?,
+                .hypervisor_context("native VirtualBox 7.2 facade initialization failed")?,
         })
     }
-}
 
-impl VBoxBackend for NativeVBoxBackend {
-    fn implementation(&self) -> BackendKind {
+    pub fn implementation(&self) -> BackendKind {
         BackendKind::Native
     }
 
-    fn runtime_version(&self) -> RuntimeVersion {
+    pub fn runtime_version(&self) -> RuntimeVersion {
         map_runtime(self.inner.runtime_version())
+    }
+
+    pub fn cleanup_abi_gate_machine(&self, machine_id: &str) -> Result<ProgressReport> {
+        self.inner
+            .cleanup_abi_gate_machine(machine_id)
+            .map(map_progress)
+            .hypervisor_context("native ABI gate recovery cleanup failed")
+    }
+
+    pub fn run_abi_gate(self, directory: &Path) -> Result<AbiGateReport> {
+        self.inner
+            .run_abi_gate(directory)
+            .map(map_abi_gate)
+            .hypervisor_context("native VirtualBox 7.2 ABI gate failed")
+    }
+}
+
+impl HypervisorBackend for NativeVBoxBackend {
+    fn host_environment(&self) -> HostEnvironment {
+        let version = self.runtime_version();
+        HostEnvironment {
+            architecture: std::env::consts::ARCH.to_owned(),
+            hypervisor_kind: "virtualbox".to_owned(),
+            hypervisor_version: format!("{}.{}.{}", version.major, version.minor, version.patch),
+            hypervisor_api_version: version.api_raw,
+        }
+    }
+
+    fn machine_settings_path(&self, directory: &Path, machine_name: &str) -> Result<String> {
+        Ok(normalize_virtualbox_path(
+            &directory.join(format!("{machine_name}.vbox")),
+        ))
+    }
+
+    fn guest_tools_media(&self) -> Result<Option<PathBuf>> {
+        Ok([
+            env::var_os("VBOX_INSTALL_PATH")
+                .map(PathBuf::from)
+                .map(|path| path.join("VBoxGuestAdditions.iso")),
+            Some(PathBuf::from(
+                r"C:\Program Files\Oracle\VirtualBox\VBoxGuestAdditions.iso",
+            )),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|path| path.is_file()))
+    }
+
+    fn machine_log_excerpt(&self, machine_directory: &Path) -> Result<Option<String>> {
+        Ok(read_machine_log_excerpt(machine_directory))
     }
 
     fn detect_iso(&self, path: &Path) -> Result<IsoDetection> {
         self.inner
             .inspect_iso(&path.to_string_lossy())
             .map(map_detection)
-            .context("native ISO detection failed")
+            .hypervisor_context("native ISO detection failed")
     }
 
     fn list_machines(&self) -> Result<Vec<MachineSummary>> {
         self.inner
             .list_machines()
             .map(|machines| machines.into_iter().map(map_machine).collect())
-            .context("native machine enumeration failed")
+            .hypervisor_context("native machine enumeration failed")
     }
 
     fn create_base_machine(&self, spec: &BaseMachineSpec) -> Result<BaseMachineResources> {
@@ -65,7 +180,7 @@ impl VBoxBackend for NativeVBoxBackend {
                 ownership_value: spec.ownership_value.clone(),
             })
             .map(map_base_resources)
-            .context("native base VM creation failed")
+            .hypervisor_context("native base VM creation failed")
     }
 
     fn configure_unattended(&self, spec: UnattendedInstallRequest<'_>) -> Result<IsoDetection> {
@@ -88,21 +203,21 @@ impl VBoxBackend for NativeVBoxBackend {
                 expected_os_type_id: spec.expected_os_type_id,
             })
             .map(map_detection)
-            .context("native unattended configuration failed")
+            .hypervisor_context("native unattended configuration failed")
     }
 
     fn start_machine(&self, machine_id: &str) -> Result<ProgressReport> {
         self.inner
             .start_machine(machine_id)
             .map(map_progress)
-            .context("native VM start failed")
+            .hypervisor_context("native VM start failed")
     }
 
     fn machine_state(&self, machine_id: &str) -> Result<MachineStateInfo> {
         self.inner
             .machine_state(machine_id)
             .map(map_machine_state)
-            .context("native VM state query failed")
+            .hypervisor_context("native VM state query failed")
     }
 
     fn capture_primary_screen_png(&self, machine_id: &str) -> Result<ScreenCapture> {
@@ -113,14 +228,14 @@ impl VBoxBackend for NativeVBoxBackend {
                 height: capture.height,
                 png: capture.png,
             })
-            .context("native primary screen capture failed")
+            .hypervisor_context("native primary screen capture failed")
     }
 
-    fn guest_additions_info(&self, machine_id: &str) -> Result<GuestAdditionsInfo> {
+    fn guest_tools_info(&self, machine_id: &str) -> Result<GuestToolsInfo> {
         self.inner
             .guest_additions_info(machine_id)
             .map(map_guest_additions)
-            .context("native Guest Additions query failed")
+            .hypervisor_context("native Guest Additions query failed")
     }
 
     fn request_acpi_shutdown(&self, machine_id: &str) -> Result<AcpiPowerButtonReport> {
@@ -131,7 +246,7 @@ impl VBoxBackend for NativeVBoxBackend {
                 guest_entered_acpi_mode: value.guest_entered_acpi_mode,
                 handled: value.handled,
             })
-            .context("native ACPI shutdown request failed")
+            .hypervisor_context("native ACPI shutdown request failed")
     }
 
     fn request_guest_shutdown(&self, machine_id: &str) -> Result<GuestShutdownReport> {
@@ -141,7 +256,7 @@ impl VBoxBackend for NativeVBoxBackend {
                 machine: map_machine(value.machine),
                 power_off_requested: value.power_off_requested,
             })
-            .context("native Guest Additions shutdown request failed")
+            .hypervisor_context("native Guest Additions shutdown request failed")
     }
 
     fn force_reset_machine(&self, machine_id: &str) -> Result<MachineResetReport> {
@@ -151,7 +266,7 @@ impl VBoxBackend for NativeVBoxBackend {
                 machine: map_machine(value.machine),
                 reset_requested: value.reset_requested,
             })
-            .context("native explicit VM hard reset failed")
+            .hypervisor_context("native explicit VM hard reset failed")
     }
 
     fn guest_process(&self, request: GuestProcessRequest<'_>) -> Result<GuestProcessReport> {
@@ -170,35 +285,35 @@ impl VBoxBackend for NativeVBoxBackend {
                 timeout: request.timeout,
             })
             .map(map_guest_process)
-            .context("native guest process execution failed")
+            .hypervisor_context("native guest process execution failed")
     }
 
     fn guest_copy_to(&self, request: GuestFileCopyRequest<'_>) -> Result<ProgressReport> {
         self.inner
             .guest_copy_to(map_guest_copy_request(request))
             .map(map_progress)
-            .context("native host-to-guest file copy failed")
+            .hypervisor_context("native host-to-guest file copy failed")
     }
 
     fn guest_copy_from(&self, request: GuestFileCopyRequest<'_>) -> Result<ProgressReport> {
         self.inner
             .guest_copy_from(map_guest_copy_request(request))
             .map(map_progress)
-            .context("native guest-to-host file copy failed")
+            .hypervisor_context("native guest-to-host file copy failed")
     }
 
     fn take_offline_snapshot(&self, machine_id: &str, name: &str) -> Result<SnapshotResult> {
         self.inner
             .take_offline_snapshot(machine_id, name)
             .map(map_snapshot)
-            .context("native cold snapshot failed")
+            .hypervisor_context("native cold snapshot failed")
     }
 
     fn branch_snapshot_tree(&self, machine_id: &str) -> Result<SnapshotTreeReport> {
         self.inner
             .branch_snapshot_tree(machine_id)
             .map(map_snapshot_tree)
-            .context("native branch snapshot tree query failed")
+            .hypervisor_context("native branch snapshot tree query failed")
     }
 
     fn take_branch_snapshot(&self, spec: &TakeBranchSnapshotSpec) -> Result<BranchSnapshotResult> {
@@ -214,7 +329,7 @@ impl VBoxBackend for NativeVBoxBackend {
                 before: map_snapshot_tree(value.before),
                 after: map_snapshot_tree(value.after),
             })
-            .context("native branch snapshot creation failed")
+            .hypervisor_context("native branch snapshot creation failed")
     }
 
     fn restore_branch_snapshot(
@@ -232,7 +347,7 @@ impl VBoxBackend for NativeVBoxBackend {
                 before: map_snapshot_tree(value.before),
                 after: map_snapshot_tree(value.after),
             })
-            .context("native branch snapshot restore failed")
+            .hypervisor_context("native branch snapshot restore failed")
     }
 
     fn delete_branch_snapshot(
@@ -251,7 +366,7 @@ impl VBoxBackend for NativeVBoxBackend {
                 before: map_snapshot_tree(value.before),
                 after: map_snapshot_tree(value.after),
             })
-            .context("native branch snapshot deletion failed")
+            .hypervisor_context("native branch snapshot deletion failed")
     }
 
     fn clone_branch_from_snapshot(
@@ -276,7 +391,7 @@ impl VBoxBackend for NativeVBoxBackend {
                 max_chain_depth: spec.max_chain_depth,
             })
             .map(map_branch_clone)
-            .context("native branch snapshot clone failed")
+            .hypervisor_context("native branch snapshot clone failed")
     }
 
     fn create_linked_clone(&self, spec: &LinkedCloneSpec) -> Result<LinkedCloneResult> {
@@ -294,14 +409,14 @@ impl VBoxBackend for NativeVBoxBackend {
                 target_ownership_value: spec.target_ownership_value.clone(),
             })
             .map(map_linked_clone)
-            .context("native snapshot linked clone failed")
+            .hypervisor_context("native snapshot linked clone failed")
     }
 
     fn serial_port_state(&self, machine_id: &str) -> Result<SerialPortState> {
         self.inner
             .serial_port_state(machine_id)
             .map(map_serial_port)
-            .context("native serial port query failed")
+            .hypervisor_context("native serial port query failed")
     }
 
     fn configure_serial_pipe(
@@ -313,14 +428,14 @@ impl VBoxBackend for NativeVBoxBackend {
         self.inner
             .configure_serial_pipe(machine_id, enabled, path)
             .map(map_serial_port)
-            .context("native serial pipe configuration failed")
+            .hypervisor_context("native serial pipe configuration failed")
     }
 
     fn nat_redirects(&self, machine_id: &str) -> Result<Vec<NatRedirectRule>> {
         self.inner
             .nat_redirects(machine_id)
             .map(|rules| rules.into_iter().map(map_nat_redirect).collect())
-            .context("native NAT redirect query failed")
+            .hypervisor_context("native NAT redirect query failed")
     }
 
     fn configure_nat_redirect(
@@ -343,21 +458,14 @@ impl VBoxBackend for NativeVBoxBackend {
                 enabled,
             )
             .map(|rules| rules.into_iter().map(map_nat_redirect).collect())
-            .context("native NAT redirect configuration failed")
+            .hypervisor_context("native NAT redirect configuration failed")
     }
 
     fn finalize_base_machine(&self, machine_id: &str) -> Result<BaseFinalizeReport> {
         self.inner
             .finalize_base_machine(machine_id)
             .map(map_base_finalize)
-            .context("native base media/boot finalization failed")
-    }
-
-    fn cleanup_abi_gate_machine(&self, machine_id: &str) -> Result<ProgressReport> {
-        self.inner
-            .cleanup_abi_gate_machine(machine_id)
-            .map(map_progress)
-            .context("native ABI gate recovery cleanup failed")
+            .hypervisor_context("native base media/boot finalization failed")
     }
 
     fn delete_owned_machine(&self, spec: &OwnedMachineDeleteSpec) -> Result<ProgressReport> {
@@ -370,7 +478,7 @@ impl VBoxBackend for NativeVBoxBackend {
                 expected_ownership_value: spec.expected_ownership_value.clone(),
             })
             .map(map_progress)
-            .context("native owned VM deletion failed")
+            .hypervisor_context("native owned VM deletion failed")
     }
 
     fn force_power_off_owned_machine(
@@ -386,16 +494,38 @@ impl VBoxBackend for NativeVBoxBackend {
                 expected_ownership_value: spec.expected_ownership_value.clone(),
             })
             .map(map_progress)
-            .context("native failed owned VM power-off failed")
+            .hypervisor_context("native failed owned VM power-off failed")
     }
+}
 
-    fn run_abi_gate(self: Box<Self>, directory: &Path) -> Result<AbiGateReport> {
-        let Self { inner } = *self;
-        inner
-            .run_abi_gate(directory)
-            .map(map_abi_gate)
-            .context("native VirtualBox 7.2 ABI gate failed")
+fn normalize_virtualbox_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(drive) = path.strip_prefix(r"\\?\") {
+        drive.to_owned()
+    } else {
+        path.into_owned()
     }
+}
+
+fn read_machine_log_excerpt(machine_directory: &Path) -> Option<String> {
+    let log = fs::read_to_string(machine_directory.join("Logs").join("VBox.log")).ok()?;
+    let mut selected = log
+        .lines()
+        .rev()
+        .filter(|line| {
+            let folded = line.to_ascii_lowercase();
+            folded.contains("error")
+                || folded.contains("fatal")
+                || folded.contains("verr_")
+                || folded.contains("guru")
+        })
+        .take(16)
+        .collect::<Vec<_>>();
+    selected.reverse();
+    let diagnostics = selected.join(" | ").chars().take(8_192).collect::<String>();
+    (!diagnostics.is_empty()).then_some(diagnostics)
 }
 
 fn map_runtime(value: &winbranch_vbox::RuntimeVersion) -> RuntimeVersion {
@@ -482,14 +612,14 @@ fn map_machine_state(value: winbranch_vbox::MachineStateInfo) -> MachineStateInf
     }
 }
 
-fn map_guest_additions(value: winbranch_vbox::GuestAdditionsInfo) -> GuestAdditionsInfo {
-    GuestAdditionsInfo {
+fn map_guest_additions(value: winbranch_vbox::GuestAdditionsInfo) -> GuestToolsInfo {
+    GuestToolsInfo {
         machine: map_machine(value.machine),
         version: value.version,
         run_level: value.run_level,
         system_active: value.system_active,
-        vbox_service_status: value.vbox_service_status,
-        vbox_service_timestamp_ms: value.vbox_service_timestamp_ms,
+        guest_service_status: value.vbox_service_status,
+        guest_service_timestamp_ms: value.vbox_service_timestamp_ms,
         guest_control_active: value.guest_control_active,
     }
 }
@@ -535,10 +665,12 @@ fn map_snapshot(value: winbranch_vbox::SnapshotResult) -> SnapshotResult {
 }
 
 fn map_snapshot_tree(value: winbranch_vbox::SnapshotTreeReport) -> SnapshotTreeReport {
+    let session_unlocked = value.session_state_code == VBOX_SESSION_UNLOCKED;
     SnapshotTreeReport {
         machine: map_machine(value.machine),
         machine_state: map_machine_state(value.machine_state),
         session_state_code: value.session_state_code,
+        session_unlocked,
         current_snapshot_id: value.current_snapshot_id,
         current_state_modified: value.current_state_modified,
         nodes: value
@@ -568,11 +700,13 @@ fn map_snapshot_tree(value: winbranch_vbox::SnapshotTreeReport) -> SnapshotTreeR
 }
 
 fn map_storage_attachment(value: winbranch_vbox::StorageAttachment) -> StorageAttachment {
+    let hard_disk = value.device_type == VBOX_DEVICE_HARD_DISK;
     StorageAttachment {
         controller: value.controller,
         port: value.port,
         device: value.device,
         device_type: value.device_type,
+        hard_disk,
         medium_chain: value
             .medium_chain
             .into_iter()
@@ -632,6 +766,7 @@ fn map_branch_clone(value: winbranch_vbox::BranchCloneResult) -> BranchCloneResu
 }
 
 fn map_serial_port(value: winbranch_vbox::SerialPortState) -> SerialPortState {
+    let host_pipe = value.host_mode == VBOX_SERIAL_HOST_PIPE;
     SerialPortState {
         machine: map_machine(value.machine),
         slot: value.slot,
@@ -639,6 +774,7 @@ fn map_serial_port(value: winbranch_vbox::SerialPortState) -> SerialPortState {
         io_address: value.io_address,
         irq: value.irq,
         host_mode: value.host_mode,
+        host_pipe,
         server: value.server,
         path: value.path,
     }
@@ -660,5 +796,145 @@ fn map_base_finalize(value: winbranch_vbox::BaseFinalizeReport) -> BaseFinalizeR
         machine: map_machine(value.machine),
         dvd_drives_unmounted: value.dvd_drives_unmounted,
         hdd_first_boot: value.hdd_first_boot,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw_machine() -> winbranch_vbox::MachineSummary {
+        winbranch_vbox::MachineSummary {
+            id: "vm-id".to_owned(),
+            name: "vm-name".to_owned(),
+        }
+    }
+
+    fn vbox_error(operation: &str, hresult: u32, message: &str) -> winbranch_vbox::VboxError {
+        winbranch_vbox::VboxError {
+            operation: operation.to_owned(),
+            hresult: hresult as i32,
+            message: message.to_owned(),
+        }
+    }
+
+    #[test]
+    fn classifies_virtualbox_errors_at_the_adapter_boundary() {
+        let cases = [
+            (
+                vbox_error("IMachine::LockMachine", 0x80BB0007, "object is busy"),
+                HypervisorErrorKind::Busy,
+            ),
+            (
+                vbox_error(
+                    "IMachine::LaunchVMProcess",
+                    0x80BB0002,
+                    "VBOX_E_INVALID_VM_STATE: session closed",
+                ),
+                HypervisorErrorKind::SessionClosed,
+            ),
+            (
+                vbox_error(
+                    "IGuestSession::WaitFor",
+                    0x80004005,
+                    "VERR_UNRESOLVED_ERROR",
+                ),
+                HypervisorErrorKind::GuestTransportNotReady,
+            ),
+            (
+                vbox_error("IProgress::WaitForCompletion", 0x8007000E, "out of memory"),
+                HypervisorErrorKind::ResourceExhausted,
+            ),
+            (
+                vbox_error("IVirtualBox::FindMachine", 0x80BB0001, "object not found"),
+                HypervisorErrorKind::NotFound,
+            ),
+            (
+                vbox_error("IGuest::Unsupported", 0x80004001, "VBOX_E_NOT_SUPPORTED"),
+                HypervisorErrorKind::Unsupported,
+            ),
+            (
+                vbox_error("IVirtualBox::Unknown", 0x80004005, "unexpected failure"),
+                HypervisorErrorKind::Permanent,
+            ),
+        ];
+
+        for (error, expected) in cases {
+            assert_eq!(classify_vbox_error(error).kind, expected);
+        }
+    }
+
+    #[test]
+    fn maps_provider_numeric_states_to_semantic_contract_fields() {
+        let serial = map_serial_port(winbranch_vbox::SerialPortState {
+            machine: raw_machine(),
+            slot: 0,
+            enabled: true,
+            io_address: 0x3f8,
+            irq: 4,
+            host_mode: VBOX_SERIAL_HOST_PIPE,
+            server: true,
+            path: r"\\.\pipe\winbranch".to_owned(),
+        });
+        assert!(serial.uses_host_pipe());
+
+        let disk = map_storage_attachment(winbranch_vbox::StorageAttachment {
+            controller: "SATA".to_owned(),
+            port: 0,
+            device: 0,
+            device_type: VBOX_DEVICE_HARD_DISK,
+            medium_chain: Vec::new(),
+        });
+        assert!(disk.is_hard_disk());
+
+        let snapshot = map_snapshot_tree(winbranch_vbox::SnapshotTreeReport {
+            machine: raw_machine(),
+            machine_state: winbranch_vbox::MachineStateInfo {
+                machine: raw_machine(),
+                state_code: 1,
+                powered_off: true,
+                saved: false,
+                aborted: false,
+                running: false,
+            },
+            session_state_code: VBOX_SESSION_UNLOCKED,
+            current_snapshot_id: None,
+            current_state_modified: false,
+            nodes: Vec::new(),
+            working_attachments: Vec::new(),
+        });
+        assert!(snapshot.session_is_unlocked());
+    }
+
+    #[test]
+    fn settings_paths_remove_windows_verbatim_prefix_only_at_adapter_boundary() {
+        assert_eq!(
+            normalize_virtualbox_path(Path::new(r"\\?\C:\backup\vm.vbox")),
+            r"C:\backup\vm.vbox"
+        );
+        assert_eq!(
+            normalize_virtualbox_path(Path::new(r"\\?\UNC\server\share\vm.vbox")),
+            r"\\server\share\vm.vbox"
+        );
+        assert_eq!(
+            normalize_virtualbox_path(Path::new(r"C:\backup\vm.vbox")),
+            r"C:\backup\vm.vbox"
+        );
+    }
+
+    #[test]
+    fn machine_log_excerpt_is_bounded_and_selective() {
+        let directory = tempfile::tempdir().unwrap();
+        let logs = directory.path().join("Logs");
+        fs::create_dir(&logs).unwrap();
+        fs::write(
+            logs.join("VBox.log"),
+            "ordinary line\nVERR_NEM_VM_CREATE_FAILED\nanother line\nFatal error detail\n",
+        )
+        .unwrap();
+        let excerpt = read_machine_log_excerpt(directory.path()).unwrap();
+        assert!(excerpt.contains("VERR_NEM_VM_CREATE_FAILED"));
+        assert!(excerpt.contains("Fatal error detail"));
+        assert!(!excerpt.contains("ordinary line"));
     }
 }

@@ -1568,11 +1568,26 @@ impl StateStore {
         &self,
         operation_id: &str,
     ) -> Result<Vec<OperationEventRecord>, StateError> {
+        self.operation_events_after(operation_id, 0, u32::MAX)
+    }
+
+    pub fn operation_events_after(
+        &self,
+        operation_id: &str,
+        after_sequence: u32,
+        limit: u32,
+    ) -> Result<Vec<OperationEventRecord>, StateError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let mut statement = self.connection.prepare(
-            "SELECT operation_id,sequence,event_type,checkpoint,payload_schema_version,payload_json,live_fingerprint,idempotency_key,created_at FROM operation_events WHERE operation_id=?1 ORDER BY sequence",
+            "SELECT operation_id,sequence,event_type,checkpoint,payload_schema_version,payload_json,live_fingerprint,idempotency_key,created_at FROM operation_events WHERE operation_id=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3",
         )?;
         statement
-            .query_map([operation_id], map_operation_event)?
+            .query_map(
+                params![operation_id, after_sequence, limit],
+                map_operation_event,
+            )?
             .collect::<Result<Vec<_>, _>>()
             .map_err(StateError::from)
     }

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use winbranch_vbox_backend::{BackendKind, connect_backend};
+use winbranch_vbox_backend::{BackendKind, NativeVBoxBackend};
 
 fn main() -> anyhow::Result<()> {
     let kind: BackendKind = std::env::args()
@@ -12,7 +12,10 @@ fn main() -> anyhow::Result<()> {
             .nth(2)
             .ok_or_else(|| anyhow::anyhow!("isolated directory is required"))?,
     );
-    let report = connect_backend(kind)?.run_abi_gate(&directory)?;
+    if kind != BackendKind::Native {
+        anyhow::bail!("only the native contract backend can run the ABI gate");
+    }
+    let report = NativeVBoxBackend::connect()?.run_abi_gate(&directory)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }

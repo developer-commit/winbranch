@@ -1,4 +1,4 @@
-use winbranch_vbox_backend::{BackendKind, connect_backend};
+use winbranch_vbox_backend::{BackendKind, NativeVBoxBackend};
 
 fn main() -> anyhow::Result<()> {
     let mut arguments = std::env::args().skip(1);
@@ -9,7 +9,10 @@ fn main() -> anyhow::Result<()> {
     let machine_id = arguments
         .next()
         .ok_or_else(|| anyhow::anyhow!("machine UUID is required"))?;
-    let report = connect_backend(kind)?.cleanup_abi_gate_machine(&machine_id)?;
+    if kind != BackendKind::Native {
+        anyhow::bail!("only the native contract backend can run ABI cleanup");
+    }
+    let report = NativeVBoxBackend::connect()?.cleanup_abi_gate_machine(&machine_id)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }

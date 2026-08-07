@@ -19,12 +19,12 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rpassword.workspace = true
-winbranch-domain.workspace = true
-winbranch-hypervisor.workspace = true
-winbranch-orchestrator.workspace = true
-winbranch-state.workspace = true
+winbranch-application = { workspace = true, features = ["cli"] }
 winbranch-vbox-backend.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+winbranch-application = { workspace = true, features = ["cli", "test-support"] }
+winbranch-domain.workspace = true
+winbranch-state.workspace = true

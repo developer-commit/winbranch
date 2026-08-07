@@ -9,7 +9,7 @@ fn main() -> anyhow::Result<()> {
     let machine_id = arguments
         .next()
         .ok_or_else(|| anyhow::anyhow!("machine UUID is required"))?;
-    let report = connect_backend(kind)?.guest_additions_info(&machine_id)?;
+    let report = connect_backend(kind)?.guest_tools_info(&machine_id)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }

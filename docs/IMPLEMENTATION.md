@@ -1,7 +1,7 @@
 # WinBranch 구현 문서
 
-기준: 2026-08-06 현재 작업 트리
-상태: branch snapshot 완료 계획 75/75, 장기 CLI/UX 계획 완료
+기준: 2026-08-07 현재 작업 트리
+상태: branch snapshot 완료 계획 75/75, 장기 CLI/UX와 CLI/application 계층 분리 완료
 
 이 문서는 현재 구현의 단일 기술 기준이다. 사용자 절차는 [USAGE.md](USAGE.md), 자동·실환경 검증 절차와 최신 결과는 [TESTING.md](TESTING.md)를 참고한다. 과거 계획의 체크리스트와 완료 판정은 이 문서의 현행 상태로 통합했다.
 
@@ -22,30 +22,64 @@ WinBranch는 sealed Windows base VM의 cold snapshot에서 격리 branch를 만�
 ## 2. 구성과 계층
 
 ```text
-winbranch CLI
-├── domain / recipe validation
-├── orchestrator / ownership / journal / recovery / drift
-├── SQLite state / operation / snapshot / artifact / credential
-├── hypervisor-neutral HypervisorBackend
-│   └── VirtualBox backend
-│       └── winbranch-vbox safe façade
-│           └── pinned vbox_raw + VirtualBox 7.2 C API
-└── VirtualBox Guest Control
-    └── LocalSystem winbranch-agent
+winbranch CLI adapter
+├── Clap parse / terminal·JSON·JSONL rendering / Ctrl+C
+└── winbranch-application
+    ├── request-local target / read / privilege policy
+    ├── operation lifecycle / resource lock / command dispatch
+    ├── structured outcome / structured application error
+    ├── domain / recipe validation
+    ├── orchestrator / ownership / journal / recovery / drift
+    ├── SQLite state / operation / snapshot / artifact / credential
+    ├── hypervisor-neutral HypervisorBackend
+    │   └── VirtualBox backend
+    │       └── winbranch-vbox safe façade
+    │           └── pinned vbox_raw + VirtualBox 7.2 C API
+    └── VirtualBox Guest Control
+        └── LocalSystem winbranch-agent
 ```
 
 | 계층 | 책임 |
 |---|---|
-| `crates/cli` | command surface, target selection, privilege/read semantics, human/JSON/error/progress contract |
+| `crates/cli` | Clap command surface, application request 변환, human/JSON/error/progress rendering, Ctrl+C와 process exit |
+| `crates/application` | request-local target/read/privilege/tracking 정책, operation lifecycle, 전체 command dispatch, structured outcome/error |
 | `crates/domain` | recipe와 입력 정책 검증 |
 | `crates/orchestrator` | operation, ownership, VM/guest 흐름, snapshot/materialization/recovery |
 | `crates/state` | SQLite migration, durable state, append-only evidence와 transaction |
 | `crates/hypervisor` | backend-neutral DTO/trait |
 | `crates/vbox-backend` | VirtualBox backend 구현 |
-| `crates/vbox` | BSTR/SAFEARRAY/interface/progress의 safe façade와 COM lifecycle |
+| `crates/winbranch-vbox` | BSTR/SAFEARRAY/interface/progress의 safe façade와 COM lifecycle |
 | `crates/guest-agent` | LocalSystem allowlist 작업, journal, update/debug/file 정책 |
 
-Raw pointer, BSTR, SAFEARRAY와 `unsafe`는 VirtualBox façade 경계에 둔다. Orchestrator와 CLI는 raw COM object나 CLI text scraping에 의존하지 않는다. `VBoxManage`, VDI/XML 직접 편집과 VirtualBox registry 조작은 구현 경로에 없다.
+VirtualBox 관련 raw pointer, COM interface, BSTR/SAFEARRAY와 그 수명주기 `unsafe`는
+`winbranch-vbox` façade 경계에 둔다. Windows process/console/disk API를 호출하는 별도
+OS FFI `unsafe`는 각각 application platform, CLI progress, orchestrator disk probe 모듈이
+소유한다. Orchestrator와 CLI는 raw COM object나 CLI text scraping에 의존하지 않는다.
+`VBoxManage`, VDI/XML 직접 편집과 VirtualBox registry 조작은 구현 경로에 없다.
+
+`HypervisorBackend` 오류는 `HypervisorErrorKind`로 분류한다. VirtualBox adapter가
+HRESULT, COM operation과 VERR 상세를 공급자 중립 kind로 변환하며, orchestrator는
+공급자 오류 문자열이 아니라 typed kind와 재검증한 live state를 사용해 재시도를 결정한다.
+
+`NativeOrchestrator`는 동작과 journal 순서를 공유하는 단일 타입을 유지하되 구현 소유권은
+`context.rs`와 `native/{identity,artifact,payload,guest,agent_runtime,agent_transport,debug,base,branch,lifecycle}.rs`
+모듈로 나눈다. 별도 service object나 공통 context trait은 두지 않는다.
+
+### 2.1 Application 진입점과 adapter 경계
+
+`winbranch-application`의 공식 실행 진입점은 `Application::execute(ExecutionRequest, ExecutionObserver)`다.
+
+- `ApplicationRuntime`은 workspace/state path, hypervisor backend factory와 host-context factory를 주입받는다.
+- `ExecutionRequest`는 command, requested project, explicit mode, memory reserve, secret-disclosure authorization과 adapter가 수집한 credential input을 전달한다.
+- `CommandOutcome`은 payload, resolved target, read semantics, operation ID와 CLI presentation hint를 반환한다.
+- `ApplicationError`는 code/category/retryable/safe state, resolved target, operation ID, details와 next actions를 locale이나 stdout 형식 없이 반환한다.
+- operation observer는 application이 operation row와 resource lock을 만든 직후 호출된다. CLI observer는 application operation 포트로 progress cursor 조회와 Ctrl+C cancellation relay를 연결한다.
+- application crate의 기본 feature에는 Clap이 없다. CLI crate만 `cli` feature를 활성화해 같은 command DTO에 Clap derive를 부착한다.
+- application 내부 dispatch/tracking/state helper는 외부에 공개하지 않는다. CLI 단위 테스트에
+  필요한 진단 helper만 dev-dependency의 `test-support` feature로 제한한다.
+- CLI output mode, locale, target, operation ID와 read semantics는 invocation별 `CliRenderContext`에 저장되며 application이나 process-global 상태를 사용하지 않는다.
+
+따라서 후속 HTTP/JSON adapter는 CLI parser, stdout 또는 subprocess를 거치지 않고 같은 application entry point를 호출할 수 있다. HTTP listener, actor ownership, idempotency key, upload/path sandbox와 daemon recovery는 이 계층 분리 범위에 포함하지 않는다.
 
 ## 3. 상태 모델
 

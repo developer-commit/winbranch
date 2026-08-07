@@ -1,6 +1,6 @@
 # WinBranch 테스트 문서
 
-기준: 2026-08-06 (Asia/Seoul)
+기준: 2026-08-07 (Asia/Seoul)
 대상: 현재 작업 트리와 VirtualBox 7.2.6 실제 fixture
 최종 판정: **PASS — snapshot 완료 계획 75/75, 장기 CLI/UX, debugger 책임 경계와 clean snapshot payload 실행 완료**
 
@@ -12,8 +12,8 @@
 |---|---|
 | `cargo fmt --all -- --check` | PASS |
 | `cargo check --workspace --all-targets --locked --offline --jobs 1` | PASS |
-| `cargo test --workspace --all-targets --locked --offline --jobs 1` | PASS, 185 passed / 0 failed |
-| `cargo test --release --workspace --all-targets --locked --offline --jobs 1` | PASS, 185 passed / 0 failed |
+| `cargo test --workspace --all-targets --locked --offline --jobs 1` | PASS, 188 passed / 0 failed |
+| `cargo test --release --workspace --all-targets --locked --offline --jobs 1` | PASS, 188 passed / 0 failed |
 | `cargo test --workspace --doc --locked --offline --jobs 1` | PASS |
 | `cargo clippy --workspace --all-targets --all-features --locked --offline --jobs 1 -- -D warnings` | PASS |
 | `cargo build --release --workspace --locked --offline --jobs 1` | PASS |
@@ -34,6 +34,23 @@ git diff --check
 ```
 
 메모리 급증과 VirtualBox 동시성 혼선을 줄이기 위해 workspace gate는 `--jobs 1`을 사용한다.
+
+### 1.1 CLI/application 계층 분리 gate
+
+다음 검증은 CLI parser/stdout/backend 연결 없이 application API가 직접 호출 가능하고, CLI 전용 Clap feature가 꺼진 상태에서도 application crate가 독립적으로 빌드되는지를 확인한다.
+
+```powershell
+cargo check -p winbranch-application --all-targets --no-default-features --locked --offline --jobs 1
+cargo test -p winbranch-application --all-targets --no-default-features --locked --offline --jobs 1
+cargo test -p winbranch-cli --all-targets --locked --offline --jobs 1
+```
+
+Application unit contract:
+
+- fake host context와 연결 시 실패하는 backend factory를 주입한 `project list` pure read가 성공한다.
+- pure read는 operation을 만들거나 backend를 열지 않는다.
+- explicit target preflight 오류가 renderer 이전에 structured `ApplicationError`로 반환된다.
+- 기존 CLI parser/help/human/JSON/JSONL/locale/exit contract test는 동일하게 통과한다.
 
 ## 2. 테스트 자원과 안전 규칙
 

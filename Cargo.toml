@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/application",
     "crates/cli",
     "crates/domain",
     "crates/hypervisor",
@@ -47,6 +48,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 
 winbranch-domain = { path = "crates/domain" }
 winbranch-hypervisor = { path = "crates/hypervisor" }
+winbranch-application = { path = "crates/application" }
 winbranch-orchestrator = { path = "crates/orchestrator" }
 winbranch-state = { path = "crates/state" }
 winbranch-vbox-backend = { path = "crates/vbox-backend" }

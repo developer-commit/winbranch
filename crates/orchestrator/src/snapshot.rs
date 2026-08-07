@@ -16,9 +16,10 @@ use std::{
 use winbranch_domain::{NativeBranchState, content_hash, sha256_file};
 use winbranch_hypervisor::{
     BranchCloneMode, BranchCloneResult, BranchSnapshotNode, CloneBranchSnapshotSpec,
-    DeleteBranchSnapshotSpec, GuestAdditionsInfo, HypervisorBackend, MachineStateInfo,
-    OwnedMachineDeleteSpec, ProgressReport, RestoreBranchSnapshotSpec, SnapshotDeleteResult,
-    SnapshotRestoreResult, SnapshotTreeReport, StorageAttachment, TakeBranchSnapshotSpec,
+    DeleteBranchSnapshotSpec, GuestToolsInfo, HypervisorBackend, HypervisorErrorKind,
+    MachineStateInfo, OwnedMachineDeleteSpec, ProgressReport, RestoreBranchSnapshotSpec,
+    SnapshotDeleteResult, SnapshotRestoreResult, SnapshotTreeReport, StorageAttachment,
+    TakeBranchSnapshotSpec, hypervisor_error_kind,
 };
 use winbranch_state::{
     BranchCloneEdgeRecord, BranchInstanceRecord, BranchInstanceStatus, ManagedSnapshotRecord,
@@ -826,11 +827,12 @@ impl NativeOrchestrator {
             .ok_or_else(|| anyhow!("clone target directory has no parent"))?;
         fs::create_dir_all(target_parent)?;
         let target_disk = observe_path_and_require_disk_headroom(target_parent)?;
-        let target_settings_file = target_directory.join(format!("{target_branch}.vbox"));
+        let target_settings_file =
+            backend.machine_settings_path(&target_directory, target_branch)?;
         let source_chain_depth = live_source_node
             .attachments
             .iter()
-            .filter(|attachment| attachment.device_type == 3)
+            .filter(|attachment| attachment.is_hard_disk())
             .map(|attachment| attachment.medium_chain.len())
             .max()
             .unwrap_or(0);
@@ -909,7 +911,7 @@ impl NativeOrchestrator {
                 source.branch.recipe_hash
             ),
             target_name: target_branch.to_owned(),
-            target_settings_file: virtualbox_path(&target_settings_file),
+            target_settings_file: target_settings_file.clone(),
             target_group: "/WinBranch/Branches".to_owned(),
             target_ownership_key: "WinBranch/Ownership".to_owned(),
             target_ownership_value: target_ownership,
@@ -919,7 +921,7 @@ impl NativeOrchestrator {
         let target_disk_chain = clone
             .target_attachments
             .iter()
-            .find(|attachment| attachment.device_type == 3)
+            .find(|attachment| attachment.is_hard_disk())
             .map(|attachment| &attachment.medium_chain)
             .filter(|chain| !chain.is_empty())
             .ok_or_else(|| anyhow!("UNSUPPORTED_STORAGE_LAYOUT: clone target disk is missing"))?;
@@ -2540,7 +2542,7 @@ impl NativeOrchestrator {
             );
         }
         fs::create_dir_all(&destination_root)?;
-        let settings_file = destination_root.join(format!("{target_name}.vbox"));
+        let settings_file = backend.machine_settings_path(&destination_root, &target_name)?;
         let plan = json!({
             "source_branch_instance_id":context.instance.branch_instance_id,
             "source_snapshot_uuid":snapshot.snapshot_uuid,
@@ -2582,7 +2584,7 @@ impl NativeOrchestrator {
                 context.branch_id, context.branch.recipe_hash
             ),
             target_name,
-            target_settings_file: virtualbox_path(&settings_file),
+            target_settings_file: settings_file.clone(),
             target_group: "/WinBranch/Backups".to_owned(),
             target_ownership_key: "WinBranch/Ownership".to_owned(),
             target_ownership_value: format!("winbranch-backup/{project}/{operation_id}"),
@@ -2621,7 +2623,11 @@ impl NativeOrchestrator {
         let payload_directory = destination_root.join("manifest");
         fs::create_dir_all(&payload_directory)?;
         let config_copy = payload_directory.join("backup-config.vbox");
-        copy_file_with_retry(&settings_file, &config_copy, Duration::from_secs(30))?;
+        copy_file_with_retry(
+            Path::new(&settings_file),
+            &config_copy,
+            Duration::from_secs(30),
+        )?;
         fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -2629,7 +2635,7 @@ impl NativeOrchestrator {
             .sync_all()?;
         let mut payload_files = vec![backup_file_evidence(&destination_root, &config_copy)?];
         for attachment in &clone.target_attachments {
-            if attachment.device_type != 3 {
+            if !attachment.is_hard_disk() {
                 continue;
             }
             for medium in &attachment.medium_chain {
@@ -2890,7 +2896,7 @@ impl NativeOrchestrator {
         }
         fs::create_dir_all(&target_directory)?;
         let target_disk = observe_path_and_require_disk_headroom(&target_directory)?;
-        let settings_file = target_directory.join(format!("{target_branch}.vbox"));
+        let settings_file = backend.machine_settings_path(&target_directory, &target_branch)?;
         let plan = json!({
             "source_branch_instance_id":source.instance.branch_instance_id,
             "source_snapshot_uuid":source_snapshot.snapshot_uuid,
@@ -2945,7 +2951,7 @@ impl NativeOrchestrator {
                 source.branch_id, source.branch.recipe_hash
             ),
             target_name: target_branch.clone(),
-            target_settings_file: virtualbox_path(&settings_file),
+            target_settings_file: settings_file.clone(),
             target_group: "/WinBranch/Tests".to_owned(),
             target_ownership_key: "WinBranch/Ownership".to_owned(),
             target_ownership_value: format!(
@@ -2962,7 +2968,7 @@ impl NativeOrchestrator {
         let target_chain = clone
             .target_attachments
             .iter()
-            .find(|attachment| attachment.device_type == 3)
+            .find(|attachment| attachment.is_hard_disk())
             .map(|attachment| &attachment.medium_chain)
             .filter(|chain| !chain.is_empty())
             .ok_or_else(|| anyhow!("snapshot test clone target disk is missing"))?;
@@ -3591,7 +3597,8 @@ impl NativeOrchestrator {
                         drill_directory.display()
                     );
                 }
-                let drill_settings_file = drill_directory.join(format!("{drill_name}.vbox"));
+                let drill_settings_file =
+                    backend.machine_settings_path(&drill_directory, &drill_name)?;
                 let drill_ownership = format!("winbranch-backup-drill/{project}/{operation_id}");
                 let registered_machines = backend.list_machines()?;
                 for abandoned_operation in self
@@ -3825,7 +3832,7 @@ impl NativeOrchestrator {
                         stored.created_operation_id
                     ),
                     target_name: drill_name.clone(),
-                    target_settings_file: virtualbox_path(&drill_settings_file),
+                    target_settings_file: drill_settings_file.clone(),
                     target_group: "/WinBranch/BackupDrills".to_owned(),
                     target_ownership_key: "WinBranch/Ownership".to_owned(),
                     target_ownership_value: drill_ownership.clone(),
@@ -3840,7 +3847,11 @@ impl NativeOrchestrator {
                         &drill_clone.machine.id,
                     )
                     .map_err(|error| {
-                        if let Some(diagnostics) = restore_drill_log_diagnostics(&drill_directory) {
+                        if let Some(diagnostics) = backend
+                            .machine_log_excerpt(&drill_directory)
+                            .ok()
+                            .flatten()
+                        {
                             anyhow!(
                                 "backup restore-drill guest verification failed: {error:#}; selected VBox.log diagnostics: {diagnostics}"
                             )
@@ -4803,7 +4814,7 @@ impl NativeOrchestrator {
                 let target_matches = target_live.as_ref().is_some_and(|live| {
                     live.machine_state.powered_off
                         && !live.machine_state.saved
-                        && live.session_state_code == 1
+                        && live.session_is_unlocked()
                         && live.nodes.is_empty()
                         && live.current_snapshot_id.is_none()
                         && snapshot_fingerprints(live).is_ok_and(|fingerprints| {
@@ -4921,7 +4932,7 @@ impl NativeOrchestrator {
                             && live.machine.name.eq_ignore_ascii_case(target_branch)
                             && live.machine_state.powered_off
                             && !live.machine_state.saved
-                            && live.session_state_code == 1
+                            && live.session_is_unlocked()
                             && live.current_snapshot_id.is_none()
                             && live.nodes.is_empty()
                             && verify_attachment_chains(expected_target, &live.working_attachments)
@@ -5150,7 +5161,7 @@ impl NativeOrchestrator {
                 let mut payload_files =
                     vec![backup_file_evidence(&destination_root, &config_copy)?];
                 for attachment in &target_attachments {
-                    if attachment.device_type != 3 {
+                    if !attachment.is_hard_disk() {
                         continue;
                     }
                     for medium in &attachment.medium_chain {
@@ -6041,7 +6052,7 @@ impl NativeOrchestrator {
         if live.machine.id != context.vm_uuid
             || !live.machine_state.powered_off
             || live.machine_state.saved
-            || live.session_state_code != 1
+            || !live.session_is_unlocked()
             || (!allow_verified_boot_changes && live.current_state_modified)
         {
             bail!(
@@ -6410,7 +6421,7 @@ fn stable_live_tree(backend: &dyn HypervisorBackend, vm_uuid: &str) -> Result<Sn
 }
 
 fn cold_snapshot_session_ready(live: &SnapshotTreeReport) -> bool {
-    live.machine_state.powered_off && !live.machine_state.saved && live.session_state_code == 1
+    live.machine_state.powered_off && !live.machine_state.saved && live.session_is_unlocked()
 }
 
 fn delete_owned_machine_after_shutdown(
@@ -6432,9 +6443,7 @@ fn delete_owned_machine_after_shutdown(
 }
 
 fn owned_machine_cleanup_error_is_retryable(error: &anyhow::Error) -> bool {
-    let detail = format!("{error:#}");
-    detail.contains("0x80BB0007")
-        && (detail.contains("IMachine::Unregister") || detail.contains("IMachine::LockMachine"))
+    hypervisor_error_kind(error) == Some(HypervisorErrorKind::Busy)
 }
 
 fn backup_manifest_string<'a>(manifest: &'a Value, key: &str) -> Result<&'a str> {
@@ -6585,36 +6594,6 @@ fn backup_directory_size(directory: &Path) -> Result<u64> {
             .ok_or_else(|| anyhow!("backup directory size overflow"))?;
     }
     Ok(size)
-}
-
-fn restore_drill_log_diagnostics(drill_directory: &Path) -> Option<String> {
-    let log = fs::read_to_string(drill_directory.join("Logs").join("VBox.log")).ok()?;
-    let mut selected = log
-        .lines()
-        .rev()
-        .filter(|line| {
-            let folded = line.to_ascii_lowercase();
-            folded.contains("error")
-                || folded.contains("fatal")
-                || folded.contains("verr_")
-                || folded.contains("guru")
-        })
-        .take(16)
-        .collect::<Vec<_>>();
-    selected.reverse();
-    let diagnostics = selected.join(" | ").chars().take(8_192).collect::<String>();
-    (!diagnostics.is_empty()).then_some(diagnostics)
-}
-
-fn virtualbox_path(path: &Path) -> String {
-    let path = path.to_string_lossy();
-    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else {
-        path.strip_prefix(r"\\?\")
-            .unwrap_or(path.as_ref())
-            .to_owned()
-    }
 }
 
 fn stable_live_reads(
@@ -6996,11 +6975,11 @@ fn verify_attachment_roots(
 ) -> Result<()> {
     let expected_disks = expected
         .iter()
-        .filter(|attachment| attachment.device_type == 3)
+        .filter(|attachment| attachment.is_hard_disk())
         .collect::<Vec<_>>();
     let actual_disks = actual
         .iter()
-        .filter(|attachment| attachment.device_type == 3)
+        .filter(|attachment| attachment.is_hard_disk())
         .collect::<Vec<_>>();
     if expected_disks.len() != 1 || actual_disks.len() != 1 {
         bail!("UNSUPPORTED_STORAGE_LAYOUT: materialization verification requires one hard disk");
@@ -7166,7 +7145,7 @@ fn disk_plan_binding(observation: &DiskObservation) -> Value {
 fn observe_and_require_disk_headroom(attachments: &[StorageAttachment]) -> Result<DiskObservation> {
     let disk = attachments
         .iter()
-        .find(|attachment| attachment.device_type == 3)
+        .find(|attachment| attachment.is_hard_disk())
         .and_then(|attachment| attachment.medium_chain.first())
         .ok_or_else(|| anyhow!("UNSUPPORTED_STORAGE_LAYOUT: active hard-disk medium is missing"))?;
     let parent = Path::new(&disk.location)
@@ -7279,7 +7258,7 @@ fn user_path_failure_domain(path: &Path) -> Result<String> {
 
 fn verify_captured_guest_expected_state(
     captured_bundle: Option<&Value>,
-    additions: &GuestAdditionsInfo,
+    additions: &GuestToolsInfo,
     agent_health: &Value,
     kb_verification: Option<&Value>,
     guest_debug_enabled: bool,
@@ -7584,56 +7563,31 @@ mod tests {
         BranchSnapshotNode, MachineStateInfo, MachineSummary, StorageMedium,
     };
 
+    fn typed_hypervisor_error(kind: HypervisorErrorKind) -> anyhow::Error {
+        anyhow::Error::new(winbranch_hypervisor::HypervisorError::new(
+            kind,
+            "test.operation",
+            "test-provider",
+            "TEST_CODE",
+            "test detail",
+        ))
+    }
+
     fn unavailable_backend() -> Result<Box<dyn HypervisorBackend>> {
         bail!("test backend unavailable")
     }
 
     #[test]
-    fn owned_machine_cleanup_retry_is_limited_to_virtualbox_unlock_races() {
-        assert!(owned_machine_cleanup_error_is_retryable(&anyhow!(
-            "IMachine::Unregister failed (HRESULT 0x80BB0007)"
-        )));
-        assert!(owned_machine_cleanup_error_is_retryable(&anyhow!(
-            "IMachine::LockMachine failed (HRESULT 0x80BB0007)"
-        )));
+    fn owned_machine_cleanup_retry_is_limited_to_typed_busy_errors() {
+        assert!(owned_machine_cleanup_error_is_retryable(
+            &typed_hypervisor_error(HypervisorErrorKind::Busy)
+        ));
+        assert!(!owned_machine_cleanup_error_is_retryable(
+            &typed_hypervisor_error(HypervisorErrorKind::Permanent)
+        ));
         assert!(!owned_machine_cleanup_error_is_retryable(&anyhow!(
-            "ownership marker mismatch (HRESULT 0x80BB0007)"
+            "untyped provider error"
         )));
-        assert!(!owned_machine_cleanup_error_is_retryable(&anyhow!(
-            "IMachine::Unregister failed (HRESULT 0x80004005)"
-        )));
-    }
-
-    #[test]
-    fn restore_drill_diagnostics_select_only_relevant_log_lines() {
-        let directory = tempfile::tempdir().unwrap();
-        let logs = directory.path().join("Logs");
-        fs::create_dir(&logs).unwrap();
-        fs::write(
-            logs.join("VBox.log"),
-            "ordinary line\nVERR_NEM_VM_CREATE_FAILED\nanother line\nFatal error detail\n",
-        )
-        .unwrap();
-        let diagnostics = restore_drill_log_diagnostics(directory.path()).unwrap();
-        assert!(diagnostics.contains("VERR_NEM_VM_CREATE_FAILED"));
-        assert!(diagnostics.contains("Fatal error detail"));
-        assert!(!diagnostics.contains("ordinary line"));
-    }
-
-    #[test]
-    fn virtualbox_paths_remove_windows_verbatim_prefix_only_at_api_boundary() {
-        assert_eq!(
-            virtualbox_path(Path::new(r"\\?\C:\backup\vm.vbox")),
-            r"C:\backup\vm.vbox"
-        );
-        assert_eq!(
-            virtualbox_path(Path::new(r"\\?\UNC\server\share\vm.vbox")),
-            r"\\server\share\vm.vbox"
-        );
-        assert_eq!(
-            virtualbox_path(Path::new(r"C:\backup\vm.vbox")),
-            r"C:\backup\vm.vbox"
-        );
     }
 
     #[test]
@@ -7744,6 +7698,7 @@ mod tests {
                 running: false,
             },
             session_state_code: 1,
+            session_unlocked: true,
             current_snapshot_id: current.map(str::to_owned),
             current_state_modified: modified,
             nodes,
@@ -7752,6 +7707,7 @@ mod tests {
                 port: 0,
                 device: 0,
                 device_type: 3,
+                hard_disk: true,
                 medium_chain: vec![StorageMedium {
                     id: "disk".to_owned(),
                     location: "C:\\disk.vdi".to_owned(),
@@ -7846,6 +7802,7 @@ mod tests {
             port: 0,
             device: 0,
             device_type: 3,
+            hard_disk: true,
             medium_chain: ids
                 .iter()
                 .map(|id| StorageMedium {
@@ -7860,8 +7817,8 @@ mod tests {
         }
     }
 
-    fn ready_guest_additions() -> GuestAdditionsInfo {
-        GuestAdditionsInfo {
+    fn ready_guest_additions() -> GuestToolsInfo {
+        GuestToolsInfo {
             machine: winbranch_hypervisor::MachineSummary {
                 id: "vm".to_owned(),
                 name: "branch".to_owned(),
@@ -7869,8 +7826,8 @@ mod tests {
             version: "7.2.6".to_owned(),
             run_level: 3,
             system_active: true,
-            vbox_service_status: 0,
-            vbox_service_timestamp_ms: 1,
+            guest_service_status: 0,
+            guest_service_timestamp_ms: 1,
             guest_control_active: true,
         }
     }
@@ -8379,6 +8336,7 @@ mod tests {
         assert!(cold_snapshot_session_ready(&ready));
         let mut unlocking = ready.clone();
         unlocking.session_state_code = 2;
+        unlocking.session_unlocked = false;
         assert!(!cold_snapshot_session_ready(&unlocking));
         let mut running = ready.clone();
         running.machine_state.powered_off = false;
@@ -8891,7 +8849,7 @@ mod tests {
         );
         assert!(implementation.contains("\"workload_hash\""));
         assert!(
-            include_str!("native.rs")
+            crate::native::native_implementation_source()
                 .contains("\"CLEAN_EPHEMERAL_SNAPSHOT_CLONE_SINGLE_WORKLOAD\"")
         );
     }
