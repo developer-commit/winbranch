@@ -305,15 +305,13 @@ pub fn command_branch_selection(command: &Command) -> Option<BranchSelection<'_>
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrivilegeRequirement {
     Any,
-    NonElevatedHypervisorControl,
+    HypervisorControl,
 }
 
 pub fn privilege_requirement(command: &Command) -> PrivilegeRequirement {
     match command {
         Command::Privilege { .. } => PrivilegeRequirement::Any,
-        command if command_uses_hypervisor(command) => {
-            PrivilegeRequirement::NonElevatedHypervisorControl
-        }
+        command if command_uses_hypervisor(command) => PrivilegeRequirement::HypervisorControl,
         _ => PrivilegeRequirement::Any,
     }
 }

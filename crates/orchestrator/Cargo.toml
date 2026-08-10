@@ -16,6 +16,7 @@ sha2.workspace = true
 uuid.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
+ring.workspace = true
 winbranch-domain.workspace = true
 winbranch-state.workspace = true
 winbranch-hypervisor.workspace = true

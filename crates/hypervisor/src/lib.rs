@@ -319,14 +319,26 @@ pub struct GuestProcessReport {
 
 /// Guest credentials are borrowed and this request intentionally implements
 /// neither `Debug` nor serialization.
-pub struct GuestFileCopyRequest<'a> {
+pub struct GuestFileCopyToRequest<'a> {
+    pub machine_id: &'a str,
+    pub user: &'a str,
+    pub password: &'a str,
+    pub domain: &'a str,
+    pub session_name: &'a str,
+    pub source: &'a Path,
+    pub destination: &'a str,
+    pub timeout: Duration,
+}
+
+/// Guest credentials are borrowed and host/guest paths remain distinct.
+pub struct GuestFileCopyFromRequest<'a> {
     pub machine_id: &'a str,
     pub user: &'a str,
     pub password: &'a str,
     pub domain: &'a str,
     pub session_name: &'a str,
     pub source: &'a str,
-    pub destination: &'a str,
+    pub destination: &'a Path,
     pub timeout: Duration,
 }
 
@@ -516,8 +528,8 @@ pub trait HypervisorBackend {
     fn request_guest_shutdown(&self, machine_id: &str) -> Result<GuestShutdownReport>;
     fn force_reset_machine(&self, machine_id: &str) -> Result<MachineResetReport>;
     fn guest_process(&self, request: GuestProcessRequest<'_>) -> Result<GuestProcessReport>;
-    fn guest_copy_to(&self, request: GuestFileCopyRequest<'_>) -> Result<ProgressReport>;
-    fn guest_copy_from(&self, request: GuestFileCopyRequest<'_>) -> Result<ProgressReport>;
+    fn guest_copy_to(&self, request: GuestFileCopyToRequest<'_>) -> Result<ProgressReport>;
+    fn guest_copy_from(&self, request: GuestFileCopyFromRequest<'_>) -> Result<ProgressReport>;
     fn take_offline_snapshot(&self, machine_id: &str, name: &str) -> Result<SnapshotResult>;
     fn branch_snapshot_tree(&self, _machine_id: &str) -> Result<SnapshotTreeReport> {
         bail!("BRANCH_SNAPSHOT_UNSUPPORTED: backend does not implement snapshot tree reads")

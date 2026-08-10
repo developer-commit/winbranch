@@ -19,7 +19,7 @@ impl NativeOrchestrator {
         let copy_result = copy_to_guest(
             backend,
             authentication,
-            &host_path_for_vbox(&current_agent),
+            &current_agent,
             &guest_agent,
             timeout,
         );
@@ -296,7 +296,7 @@ impl NativeOrchestrator {
         copy_to_guest(
             backend,
             authentication,
-            &host_path_for_vbox(&host_request),
+            &host_request,
             &guest_request,
             timeout,
         )?;
@@ -312,7 +312,7 @@ impl NativeOrchestrator {
             backend,
             authentication,
             &guest_response,
-            &host_path_for_vbox(&host_response),
+            &host_response,
             timeout,
         )?;
         read_agent_response(&host_response, &request_id)
@@ -372,7 +372,7 @@ impl NativeOrchestrator {
             backend,
             authentication,
             &guest_response,
-            &host_path_for_vbox(&host_response),
+            &host_response,
             Duration::from_secs(30),
         )
         .is_ok()
@@ -510,17 +510,11 @@ impl NativeOrchestrator {
         copy_to_guest(
             backend,
             authentication,
-            &host_path_for_vbox(&host_request),
+            &host_request,
             &guest_request,
             timeout,
         )?;
-        copy_to_guest(
-            backend,
-            authentication,
-            &host_path_for_vbox(&host_ready),
-            &guest_ready,
-            timeout,
-        )?;
+        copy_to_guest(backend, authentication, &host_ready, &guest_ready, timeout)?;
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| anyhow!("agent response deadline overflow"))?;
@@ -557,7 +551,7 @@ impl NativeOrchestrator {
                 backend,
                 authentication,
                 &guest_events,
-                &host_path_for_vbox(&host_events),
+                &host_events,
                 Duration::from_secs(10),
             )
             .is_ok()
@@ -571,7 +565,7 @@ impl NativeOrchestrator {
                 backend,
                 authentication,
                 &guest_response,
-                &host_path_for_vbox(&host_response),
+                &host_response,
                 Duration::from_secs(30),
             ) {
                 Ok(()) => return read_agent_response(&host_response, request_id),

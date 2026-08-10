@@ -2,7 +2,7 @@ use crate::*;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use winbranch_orchestrator::NativeOrchestrator;
-use winbranch_state::{NewOperation, StateStore};
+use winbranch_state::{NewOperation, OperationAdmission as StateOperationAdmission, StateStore};
 
 #[derive(Debug, Clone)]
 pub struct OperationStarted {
@@ -62,7 +62,39 @@ impl Application {
             target: Some(initial_target),
             operation_id: None,
         };
-        self.execute_inner(request, &mut observer).map_err(|error| {
+        self.execute_inner(request, None, &mut observer)
+            .map_err(|error| {
+                Box::new(ApplicationError::from_anyhow(
+                    error,
+                    observer.operation_id,
+                    observer.target,
+                ))
+            })
+    }
+
+    pub(crate) fn execute_idempotent(
+        &self,
+        request: ExecutionRequest,
+        idempotency_key: &str,
+        request_sha256: &str,
+        observer: &mut dyn ExecutionObserver,
+    ) -> std::result::Result<CommandOutcome, Box<ApplicationError>> {
+        let initial_target =
+            syntactic_target_selection(&request.command, request.requested_project.as_deref());
+        let mut observer = CapturingObserver {
+            inner: observer,
+            target: Some(initial_target),
+            operation_id: None,
+        };
+        self.execute_inner(
+            request,
+            Some(IdempotencyContext {
+                key: idempotency_key,
+                request_sha256,
+            }),
+            &mut observer,
+        )
+        .map_err(|error| {
             Box::new(ApplicationError::from_anyhow(
                 error,
                 observer.operation_id,
@@ -74,6 +106,7 @@ impl Application {
     fn execute_inner(
         &self,
         request: ExecutionRequest,
+        idempotency: Option<IdempotencyContext<'_>>,
         observer: &mut dyn ExecutionObserver,
     ) -> Result<CommandOutcome> {
         let ExecutionRequest {
@@ -83,12 +116,13 @@ impl Application {
             host_memory_reserve_mb,
             secret_disclosure,
             credential_password,
+            plan_authorization,
         } = request;
         let read_semantics = ReadSemantics::from_policy(command_read_semantics(&command));
 
         validate_explicit_target(&command, requested_project.as_deref(), explicit)?;
         let host_context = (self.runtime.host_context_factory)()?;
-        enforce_privilege_boundary(&command, &host_context)?;
+        enforce_privilege_boundary(&command, &host_context, self.runtime.hypervisor_provider)?;
 
         if matches!(
             &command,
@@ -99,7 +133,10 @@ impl Application {
             let target = syntactic_target_selection(&command, requested_project.as_deref());
             observer.execution_context(&target, read_semantics)?;
             return Ok(CommandOutcome {
-                payload: serde_json::to_value(PrivilegeStatusReport::new(host_context))?,
+                payload: serde_json::to_value(PrivilegeStatusReport::new(
+                    host_context,
+                    self.runtime.hypervisor_provider,
+                ))?,
                 target: Some(target),
                 read_semantics,
                 operation_id: None,
@@ -113,6 +150,39 @@ impl Application {
                 self.runtime.state_path.display()
             )
         })?;
+        if let Some(idempotency) = idempotency
+            && let Some(operation) =
+                store.operation_for_idempotency(idempotency.key, idempotency.request_sha256)?
+        {
+            let target = TargetSelection {
+                project_id: (operation.project_id != "__global__")
+                    .then_some(operation.project_id.clone()),
+                project_source: "operation-replay",
+                branch_id: operation.branch_id.clone(),
+                branch_source: operation.branch_id.as_ref().map(|_| "operation-replay"),
+            };
+            observer.execution_context(&target, read_semantics)?;
+            observer.operation_started(&OperationStarted {
+                handle: OperationHandle {
+                    operation_id: operation.operation_id.clone(),
+                    cancellable: operation.cancellable,
+                },
+            })?;
+            observer.operation_finished()?;
+            return Ok(CommandOutcome {
+                payload: serde_json::json!({
+                    "operation_id": operation.operation_id,
+                    "replayed": true,
+                }),
+                target: Some(target),
+                read_semantics,
+                operation_id: Some(operation.operation_id),
+                presentation: PresentationHint::Generic,
+            });
+        }
+        if let Some(authorization) = plan_authorization {
+            store.validate_api_plan(&authorization.plan_hash, &authorization.scope)?;
+        }
         let selected_project = if command_requires_project(&command) {
             Some(resolve_project(
                 &store,
@@ -132,14 +202,24 @@ impl Application {
         observer.execution_context(&resolved_target, read_semantics)?;
 
         match privilege_requirement(&command) {
-            PrivilegeRequirement::NonElevatedHypervisorControl => {
-                store.claim_host_execution_context(
-                    "virtualbox-control",
-                    &host_context.user_sid,
-                    &host_context.username,
-                    &host_context.integrity_level,
-                    host_context.elevated,
-                )?;
+            PrivilegeRequirement::HypervisorControl => {
+                store.claim_hypervisor_provider(self.runtime.hypervisor_provider.provider_id())?;
+                if read_semantics == ReadSemantics::LiveProbeNoPersist {
+                    store.validate_host_execution_context(
+                        self.runtime.hypervisor_provider.execution_scope(),
+                        &host_context.user_sid,
+                        &host_context.integrity_level,
+                        host_context.elevated,
+                    )?;
+                } else {
+                    store.claim_host_execution_context(
+                        self.runtime.hypervisor_provider.execution_scope(),
+                        &host_context.user_sid,
+                        &host_context.username,
+                        &host_context.integrity_level,
+                        host_context.elevated,
+                    )?;
+                }
             }
             PrivilegeRequirement::Any => {}
         }
@@ -153,32 +233,74 @@ impl Application {
         let orchestrator = NativeOrchestrator::new(
             orchestrator_store,
             &self.runtime.workspace,
-            self.runtime.backend_factory,
+            self.runtime.hypervisor_provider.backend_factory(),
         )
         .with_host_memory_reserve(host_memory_reserve_mb);
         let project = selected_project.as_deref().unwrap_or_default();
         let tracked_spec = tracked_operation_spec(&command, project, &store, &orchestrator)?;
+        if idempotency.is_some() && tracked_spec.is_none() {
+            anyhow::bail!(
+                "SUBMISSION_NOT_DURABLE: this request is a query and cannot be admitted as a mutation"
+            );
+        }
+        let mut replayed_operation = None;
         let operation_session = tracked_spec
             .as_ref()
             .map(|spec| {
-                store.begin_operation_session(
-                    NewOperation {
-                        project_id: &spec.project_id,
-                        branch_id: spec.branch_id.as_deref(),
-                        operation: spec.operation,
-                        request: &spec.request,
-                        previous_lifecycle: spec.previous_lifecycle.as_deref(),
-                        checkpoint: "accepted",
-                        owner_pid: std::process::id(),
-                        owner_process_started_at: Some(host_context.process_started_at),
-                        owner_user_sid: Some(&host_context.user_sid),
-                        safe_state: "NO_SIDE_EFFECTS_STARTED",
-                        cancellable: spec.cancellable,
-                    },
-                    &spec.resource_keys,
-                )
+                let operation = NewOperation {
+                    project_id: &spec.project_id,
+                    branch_id: spec.branch_id.as_deref(),
+                    operation: spec.operation,
+                    request: &spec.request,
+                    previous_lifecycle: spec.previous_lifecycle.as_deref(),
+                    checkpoint: "accepted",
+                    owner_pid: std::process::id(),
+                    owner_process_started_at: Some(host_context.process_started_at),
+                    owner_user_sid: Some(&host_context.user_sid),
+                    safe_state: "NO_SIDE_EFFECTS_STARTED",
+                    cancellable: spec.cancellable,
+                };
+                if let Some(idempotency) = idempotency {
+                    match store.begin_idempotent_operation_session(
+                        operation,
+                        &spec.resource_keys,
+                        idempotency.key,
+                        idempotency.request_sha256,
+                    )? {
+                        StateOperationAdmission::Started(session) => Ok(Some(session)),
+                        StateOperationAdmission::Replayed(operation) => {
+                            replayed_operation = Some(operation);
+                            Ok(None)
+                        }
+                    }
+                } else {
+                    store
+                        .begin_operation_session(operation, &spec.resource_keys)
+                        .map(Some)
+                }
             })
-            .transpose()?;
+            .transpose()?
+            .flatten();
+        if let Some(operation) = replayed_operation {
+            let handle = OperationHandle {
+                operation_id: operation.operation_id.clone(),
+                cancellable: operation.cancellable,
+            };
+            observer.operation_started(&OperationStarted {
+                handle: handle.clone(),
+            })?;
+            observer.operation_finished()?;
+            return Ok(CommandOutcome {
+                payload: serde_json::json!({
+                    "operation_id": handle.operation_id,
+                    "replayed": true,
+                }),
+                target: Some(resolved_target),
+                read_semantics,
+                operation_id: Some(operation.operation_id),
+                presentation: PresentationHint::Generic,
+            });
+        }
         let operation_id = operation_session
             .as_ref()
             .map(|session| session.record().operation_id.clone());
@@ -212,7 +334,7 @@ impl Application {
             project,
             &resolved_target,
             &host_context,
-            self.runtime.backend_factory,
+            self.runtime.hypervisor_provider,
             secret_disclosure,
             credential_password,
             command,
@@ -222,7 +344,11 @@ impl Application {
 
         let final_result = match (operation_session, dispatch_result) {
             (Some(session), Ok(output)) => {
-                session.succeed(None)?;
+                let terminal_result = serde_json::json!({
+                    "kind": "operation_receipt",
+                    "operation_id": session.record().operation_id,
+                });
+                session.succeed(Some(&terminal_result))?;
                 Ok(output)
             }
             (Some(session), Err(error)) => {
@@ -271,6 +397,12 @@ impl Application {
     }
 }
 
+#[derive(Clone, Copy)]
+struct IdempotencyContext<'a> {
+    key: &'a str,
+    request_sha256: &'a str,
+}
+
 struct CapturingObserver<'a> {
     inner: &'a mut dyn ExecutionObserver,
     target: Option<TargetSelection>,
@@ -304,15 +436,21 @@ impl ExecutionObserver for CapturingObserver<'_> {
 #[derive(Debug, Serialize)]
 struct PrivilegeStatusReport {
     current: HostProcessContext,
-    virtualbox_control: &'static str,
+    hypervisor_provider: &'static str,
+    hypervisor_control: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    virtualbox_control: Option<&'static str>,
     external_debugger_connection: &'static str,
 }
 
 impl PrivilegeStatusReport {
-    fn new(current: HostProcessContext) -> Self {
+    fn new(current: HostProcessContext, provider: HypervisorProviderRegistration) -> Self {
         Self {
             current,
-            virtualbox_control: "NON_ELEVATED_ONLY: ISO, VM, Guest Control, NAT NIC1, and serial UART commands",
+            hypervisor_provider: provider.provider_id(),
+            hypervisor_control: provider.control_policy(),
+            virtualbox_control: (provider.provider_id() == "virtualbox")
+                .then_some(provider.control_policy()),
             external_debugger_connection: "USER_MANAGED: use debug connection to print an elevated KD/WinDbg command; WinBranch never launches, inspects, or stops that process",
         }
     }
@@ -328,6 +466,20 @@ mod tests {
 
     fn unavailable_backend() -> Result<Box<dyn HypervisorBackend>> {
         bail!("backend must not be opened by a pure project-list read")
+    }
+
+    fn validate_fake_host_context(_context: &HostProcessContext) -> Result<()> {
+        Ok(())
+    }
+
+    fn test_provider() -> HypervisorProviderRegistration {
+        HypervisorProviderRegistration::new(
+            "test",
+            "test-control",
+            "TEST_ONLY",
+            unavailable_backend,
+            validate_fake_host_context,
+        )
     }
 
     fn fake_host_context() -> Result<HostProcessContext> {
@@ -369,7 +521,7 @@ mod tests {
         let application = Application::new(ApplicationRuntime {
             workspace: directory.path().to_path_buf(),
             state_path: directory.path().join("state.db"),
-            backend_factory: unavailable_backend,
+            hypervisor_provider: test_provider(),
             host_context_factory: fake_host_context,
         });
         let mut observer = RecordingObserver::default();
@@ -385,6 +537,7 @@ mod tests {
                     host_memory_reserve_mb: None,
                     secret_disclosure: SecretDisclosureAuthorization::Denied,
                     credential_password: None,
+                    plan_authorization: None,
                 },
                 &mut observer,
             )
@@ -407,7 +560,7 @@ mod tests {
         let application = Application::new(ApplicationRuntime {
             workspace: directory.path().to_path_buf(),
             state_path: directory.path().join("state.db"),
-            backend_factory: unavailable_backend,
+            hypervisor_provider: test_provider(),
             host_context_factory: fake_host_context,
         });
         let mut observer = RecordingObserver::default();
@@ -421,6 +574,7 @@ mod tests {
                     host_memory_reserve_mb: None,
                     secret_disclosure: SecretDisclosureAuthorization::Denied,
                     credential_password: None,
+                    plan_authorization: None,
                 },
                 &mut observer,
             )

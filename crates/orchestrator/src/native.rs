@@ -29,11 +29,12 @@ use winbranch_domain::{
     BaseSpec, BaseState, Firmware, NativeBranchState, content_hash, sha256_file,
 };
 use winbranch_hypervisor::{
-    BaseFinalizeReport, BaseMachineResources, BaseMachineSpec, GuestFileCopyRequest,
-    GuestProcessReport, GuestProcessRequest, GuestToolsInfo, HostEnvironment, HypervisorBackend,
-    HypervisorErrorKind, IsoInspection, LinkedCloneResult, LinkedCloneSpec, MachineStateInfo,
-    NatRedirectRule, OwnedMachineDeleteSpec, ProgressReport, SerialPortState, SnapshotResult,
-    UnattendedInstallRequest, discover_isos, hypervisor_error_kind,
+    BaseFinalizeReport, BaseMachineResources, BaseMachineSpec, GuestFileCopyFromRequest,
+    GuestFileCopyToRequest, GuestProcessReport, GuestProcessRequest, GuestToolsInfo,
+    HostEnvironment, HypervisorBackend, HypervisorErrorKind, IsoInspection, LinkedCloneResult,
+    LinkedCloneSpec, MachineStateInfo, NatRedirectRule, OwnedMachineDeleteSpec, ProgressReport,
+    SerialPortState, SnapshotResult, UnattendedInstallRequest, discover_isos,
+    hypervisor_error_kind,
 };
 use winbranch_state::{
     ArtifactRecord, BranchDestroyAudit, BranchInstanceRecord, IsoFingerprint, IsoResource,
@@ -1752,11 +1753,6 @@ fn resolve_agent_binary_from_spec(
     )
 }
 
-fn host_path_for_vbox(path: &Path) -> String {
-    let value = path.to_string_lossy();
-    value.strip_prefix(r"\\?\").unwrap_or(&value).to_owned()
-}
-
 fn verify_update_policy_frozen(data: &Value, resource_kind: &str) -> Result<()> {
     if data
         .get("automatic_updates_disabled")
@@ -1859,7 +1855,7 @@ fn wait_for_guest_control_probe(
 fn copy_to_guest(
     backend: &dyn HypervisorBackend,
     authentication: &GuestAuthentication<'_>,
-    host_source: &str,
+    host_source: &Path,
     guest_destination: &str,
     timeout: Duration,
 ) -> Result<()> {
@@ -1871,7 +1867,7 @@ fn copy_to_guest(
         attempts += 1;
         let remaining = deadline.saturating_duration_since(Instant::now());
         let attempt_timeout = remaining.min(Duration::from_secs(60));
-        let result = backend.guest_copy_to(GuestFileCopyRequest {
+        let result = backend.guest_copy_to(GuestFileCopyToRequest {
             machine_id: authentication.machine_id,
             user: authentication.user,
             password: authentication.password,
@@ -1903,7 +1899,7 @@ fn copy_from_guest(
     backend: &dyn HypervisorBackend,
     authentication: &GuestAuthentication<'_>,
     guest_source: &str,
-    host_destination: &str,
+    host_destination: &Path,
     timeout: Duration,
 ) -> Result<()> {
     let deadline = Instant::now()
@@ -1914,7 +1910,7 @@ fn copy_from_guest(
         attempts += 1;
         let remaining = deadline.saturating_duration_since(Instant::now());
         let attempt_timeout = remaining.min(Duration::from_secs(60));
-        let result = backend.guest_copy_from(GuestFileCopyRequest {
+        let result = backend.guest_copy_from(GuestFileCopyFromRequest {
             machine_id: authentication.machine_id,
             user: authentication.user,
             password: authentication.password,
@@ -2094,19 +2090,14 @@ fn copy_verified_guest_artifact_atomic(
         .ok_or_else(|| anyhow!("artifact destination has no parent directory"))?;
     fs::create_dir_all(parent)?;
     let partial = artifact_partial_path(destination, operation_id)?;
-    copy_from_guest(
-        backend,
-        authentication,
-        guest_source,
-        &host_path_for_vbox(&partial),
-        timeout,
-    )
-    .with_context(|| {
-        format!(
-            "artifact copy did not reach verification; partial file is quarantined at {}",
-            partial.display()
-        )
-    })?;
+    copy_from_guest(backend, authentication, guest_source, &partial, timeout).with_context(
+        || {
+            format!(
+                "artifact copy did not reach verification; partial file is quarantined at {}",
+                partial.display()
+            )
+        },
+    )?;
     let actual_sha256 = sha256_file(&partial)?;
     if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
         bail!(
@@ -3278,7 +3269,7 @@ fn copy_guest_file_verified(
         backend,
         authentication,
         guest_source,
-        &host_path_for_vbox(&temporary),
+        &temporary,
         Duration::from_secs(300),
     );
     if let Err(error) = copy_result {
@@ -3369,7 +3360,7 @@ fn copy_guest_payload_output(
         backend,
         authentication,
         guest_path,
-        &host_path_for_vbox(&host_path),
+        &host_path,
         Duration::from_secs(300),
     );
     if let Err(error) = copied {
@@ -4165,7 +4156,10 @@ fn base64_standard(input: &[u8]) -> String {
 #[cfg(test)]
 pub(crate) fn native_implementation_source() -> String {
     [
-        include_str!("native/identity.rs"),
+        include_str!("native/identity.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("identity test module marker must be present"),
         include_str!("native/artifact.rs"),
         include_str!("native/branch.rs"),
         include_str!("native/guest.rs"),

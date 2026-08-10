@@ -1,0 +1,20 @@
+[package]
+name = "winbranch-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "winbranch-api"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+sha2.workspace = true
+hex.workspace = true
+uuid.workspace = true
+windows-sys.workspace = true
+winbranch-api.workspace = true
+winbranch-application.workspace = true
+winbranch-vbox-backend.workspace = true

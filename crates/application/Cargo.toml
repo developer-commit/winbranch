@@ -7,15 +7,16 @@ rust-version.workspace = true
 
 [features]
 default = []
-cli = ["dep:clap"]
 test-support = []
 
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
-clap = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+uuid.workspace = true
 winbranch-domain.workspace = true
 winbranch-hypervisor.workspace = true
 winbranch-orchestrator.workspace = true

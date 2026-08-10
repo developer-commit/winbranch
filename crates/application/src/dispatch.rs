@@ -60,7 +60,7 @@ pub fn dispatch_command(
     project: &str,
     resolved_target: &TargetSelection,
     host_context: &HostProcessContext,
-    backend_factory: BackendFactory,
+    hypervisor_provider: HypervisorProviderRegistration,
     secret_disclosure: SecretDisclosureAuthorization,
     mut credential_password: Option<String>,
     command: Command,
@@ -78,7 +78,7 @@ pub fn dispatch_command(
             workspace,
             state_path,
             host_context,
-            backend_factory,
+            hypervisor_provider,
         )),
         Command::Project { command } => match command {
             ProjectCommand::List => render(&project_list_report(store)?),
@@ -1084,7 +1084,7 @@ fn doctor_report(
     workspace: &Path,
     state_path: &Path,
     host: &HostProcessContext,
-    backend_factory: BackendFactory,
+    provider: HypervisorProviderRegistration,
 ) -> Value {
     let projects = store.project_ids().unwrap_or_default();
     let active_locks = projects
@@ -1092,26 +1092,40 @@ fn doctor_report(
         .filter_map(|project| store.active_resource_locks(project).ok())
         .flatten()
         .count();
-    let (virtualbox, additions_iso) = match (backend_factory)() {
+    let (hypervisor, guest_tools_media) = match provider.connect() {
         Ok(backend) => {
-            let additions_iso = backend.guest_tools_media().ok().flatten();
-            let virtualbox = match backend.list_machines() {
+            let guest_tools_media = backend.guest_tools_media().ok().flatten();
+            let hypervisor = match backend.list_machines() {
                 Ok(machines) => json!({
                     "status":"PASS",
+                    "provider":provider.provider_id(),
                     "host":backend.host_environment(),
                     "registered_machines":machines.len(),
                 }),
                 Err(error) => {
-                    json!({"status":"FAIL","code":"VIRTUALBOX_API_UNAVAILABLE","message":format!("{error:#}")})
+                    json!({"status":"FAIL","provider":provider.provider_id(),"code":"HYPERVISOR_API_UNAVAILABLE","message":format!("{error:#}")})
                 }
             };
-            (virtualbox, additions_iso)
+            (hypervisor, guest_tools_media)
         }
         Err(error) => (
-            json!({"status":"FAIL","code":"VIRTUALBOX_CONNECT_FAILED","message":format!("{error:#}")}),
+            json!({"status":"FAIL","provider":provider.provider_id(),"code":"HYPERVISOR_CONNECT_FAILED","message":format!("{error:#}")}),
             None,
         ),
     };
+    let virtualbox_compat = if provider.provider_id() == "virtualbox" {
+        let mut value = hypervisor.clone();
+        if value.get("code").and_then(Value::as_str) == Some("HYPERVISOR_API_UNAVAILABLE") {
+            value["code"] = json!("VIRTUALBOX_API_UNAVAILABLE");
+        } else if value.get("code").and_then(Value::as_str) == Some("HYPERVISOR_CONNECT_FAILED") {
+            value["code"] = json!("VIRTUALBOX_CONNECT_FAILED");
+        }
+        Some(value)
+    } else {
+        None
+    };
+    let guest_additions_iso_compat =
+        (provider.provider_id() == "virtualbox").then(|| guest_tools_media.clone());
     let debugger = ProcessCommand::new("where.exe")
         .arg("kd.exe")
         .output()
@@ -1126,7 +1140,7 @@ fn doctor_report(
                 .to_owned()
         })
         .filter(|path| !path.is_empty());
-    let status = if virtualbox.get("status").and_then(Value::as_str) == Some("PASS")
+    let status = if hypervisor.get("status").and_then(Value::as_str) == Some("PASS")
         && state_path.is_file()
     {
         "READY"
@@ -1141,8 +1155,10 @@ fn doctor_report(
         "workspace":{"path":workspace,"exists":workspace.is_dir(),"writable_root":"user-selected workspace"},
         "state":{"path":state_path,"exists":state_path.is_file(),"project_count":projects.len(),"current_project":store.current_project().ok().flatten()},
         "privilege":{"username":host.username,"user_sid":host.user_sid,"integrity":host.integrity_level,"elevated":host.elevated},
-        "virtualbox":virtualbox,
-        "guest_additions_iso":{"status":if additions_iso.is_some(){"PASS"}else{"WARN"},"path":additions_iso},
+        "hypervisor":hypervisor,
+        "guest_tools_media":{"status":if guest_tools_media.is_some(){"PASS"}else{"WARN"},"path":guest_tools_media},
+        "virtualbox":virtualbox_compat,
+        "guest_additions_iso":{"status":if guest_additions_iso_compat.as_ref().is_some_and(Option::is_some){"PASS"}else{"WARN"},"path":guest_additions_iso_compat.flatten()},
         "debugger":{"status":if debugger.is_some(){"PASS"}else{"WARN"},"path":debugger,"management":"EXTERNAL_USER_MANAGED","elevation_required_for_connection":true},
         "capacity_policy":{"default_memory_reserve_mib":4096,"snapshot_growth_reserve_gib":8,"minimum_free_after_gib":20},
         "operations":{"active_resource_locks":active_locks},

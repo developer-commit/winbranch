@@ -1041,6 +1041,29 @@ pub fn tracked_operation_spec(
             true,
         )?,
         Command::Operation {
+            command:
+                OperationCommand::Recover {
+                    operation_id,
+                    stale_after_seconds,
+                },
+        } => {
+            let source = store
+                .operation(operation_id)?
+                .ok_or_else(|| anyhow::anyhow!("operation {operation_id:?} does not exist"))?;
+            TrackedOperationSpec {
+                project_id: source.project_id,
+                branch_id: source.branch_id,
+                operation: "operation.recover",
+                request: json!({
+                    "source_operation_id": operation_id,
+                    "stale_after_seconds": stale_after_seconds,
+                }),
+                previous_lifecycle: None,
+                resource_keys: vec![format!("operation/{operation_id}")],
+                cancellable: false,
+            }
+        }
+        Command::Operation {
             command: OperationCommand::Resume { operation_id },
         } => {
             let source = store

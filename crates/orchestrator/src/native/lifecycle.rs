@@ -756,7 +756,7 @@ impl NativeOrchestrator {
                 copy_to_guest(
                     backend.as_ref(),
                     &authentication,
-                    &host_path_for_vbox(&host_marker),
+                    &host_marker,
                     &guest_marker,
                     Duration::from_secs(120),
                 )?;

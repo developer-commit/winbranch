@@ -1,4 +1,4 @@
-use crate::{Command, PrivilegeRequirement, privilege_requirement};
+use crate::{Command, HypervisorProviderRegistration, PrivilegeRequirement, privilege_requirement};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::process::Command as ProcessCommand;
@@ -27,19 +27,14 @@ pub enum OwnerProcessProbe {
     Inaccessible { os_error: u32 },
 }
 
-pub fn enforce_privilege_boundary(command: &Command, context: &HostProcessContext) -> Result<()> {
+pub fn enforce_privilege_boundary(
+    command: &Command,
+    context: &HostProcessContext,
+    provider: HypervisorProviderRegistration,
+) -> Result<()> {
     match privilege_requirement(command) {
         PrivilegeRequirement::Any => Ok(()),
-        PrivilegeRequirement::NonElevatedHypervisorControl => {
-            if context.elevated || context.integrity_rid != 0x2000 {
-                bail!(
-                    "PRIVILEGE_MISMATCH: this VirtualBox/Guest Control command must run from a normal non-administrator PowerShell (expected medium integrity, current {} integrity for {}). Administrator terminals may create a separate VBoxSVC session and are intentionally rejected",
-                    context.integrity_level,
-                    context.username
-                );
-            }
-            Ok(())
-        }
+        PrivilegeRequirement::HypervisorControl => provider.validate_host_context(context),
     }
 }
 
@@ -162,4 +157,62 @@ pub fn extract_integrity_rid(value: &str) -> Option<u32> {
         .filter_map(|part| part.strip_prefix("S-1-16-"))
         .filter_map(|rid| rid.parse::<u32>().ok())
         .max()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BackendFactory, IsoCommand, ProjectCommand};
+    use winbranch_hypervisor::HypervisorBackend;
+
+    fn backend() -> Result<Box<dyn HypervisorBackend>> {
+        bail!("backend is not used by privilege-policy tests")
+    }
+
+    fn reject_context(_context: &HostProcessContext) -> Result<()> {
+        bail!("TEST_PROVIDER_POLICY: rejected")
+    }
+
+    fn provider() -> HypervisorProviderRegistration {
+        HypervisorProviderRegistration::new(
+            "test",
+            "test-control",
+            "TEST_ONLY",
+            backend as BackendFactory,
+            reject_context,
+        )
+    }
+
+    fn context() -> HostProcessContext {
+        HostProcessContext {
+            username: "test".to_owned(),
+            user_sid: "S-1-test".to_owned(),
+            integrity_level: "medium".to_owned(),
+            integrity_rid: 0x2000,
+            elevated: false,
+            process_started_at: 1,
+        }
+    }
+
+    #[test]
+    fn hypervisor_commands_delegate_process_policy_to_the_registered_provider() {
+        let error = enforce_privilege_boundary(
+            &Command::Iso {
+                command: IsoCommand::Scan,
+            },
+            &context(),
+            provider(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("TEST_PROVIDER_POLICY"));
+
+        enforce_privilege_boundary(
+            &Command::Project {
+                command: ProjectCommand::List,
+            },
+            &context(),
+            provider(),
+        )
+        .unwrap();
+    }
 }

@@ -237,7 +237,7 @@ impl NativeOrchestrator {
         copy_to_guest(
             backend.as_ref(),
             &authentication,
-            &host_path_for_vbox(&script_path),
+            &script_path,
             &guest_script,
             timeout.min(Duration::from_secs(300)),
         )?;
@@ -527,7 +527,7 @@ impl NativeOrchestrator {
             let copy_result = copy_to_guest(
                 backend.as_ref(),
                 &authentication,
-                &host_path_for_vbox(&file.host_path),
+                &file.host_path,
                 &expected_guest_path,
                 Duration::from_secs(300),
             );

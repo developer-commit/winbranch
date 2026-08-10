@@ -403,6 +403,46 @@ ON payload_runs(created_operation_id);
 PRAGMA user_version = 19;
 "#;
 
+pub(crate) const MIGRATION_20: &str = r#"
+CREATE TABLE IF NOT EXISTS operation_idempotency (
+    idempotency_key TEXT PRIMARY KEY,
+    request_sha256 TEXT NOT NULL,
+    operation_id TEXT NOT NULL UNIQUE REFERENCES tasks(task_id) ON DELETE RESTRICT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_operation_idempotency_operation
+ON operation_idempotency(operation_id);
+
+CREATE TABLE IF NOT EXISTS daemon_leases (
+    lease_name TEXT PRIMARY KEY,
+    daemon_epoch TEXT NOT NULL,
+    worker_epoch TEXT NOT NULL,
+    owner_pid INTEGER NOT NULL,
+    owner_user_sid TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('STARTING','READY','DRAINING','STOPPED','FAILED')),
+    started_at TEXT NOT NULL,
+    heartbeat_at TEXT NOT NULL
+);
+
+PRAGMA user_version = 20;
+"#;
+
+pub(crate) const MIGRATION_21: &str = r#"
+CREATE TABLE IF NOT EXISTS api_plan_issuances (
+    plan_hash TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    issued_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    PRIMARY KEY(plan_hash, scope)
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_plan_issuances_expiry
+ON api_plan_issuances(expires_at);
+
+PRAGMA user_version = 21;
+"#;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum OperationStatus {
@@ -493,6 +533,28 @@ pub struct OperationSession<'a> {
     operation: OperationRecord,
     heartbeat: Option<OperationHeartbeat>,
     finished: bool,
+}
+
+pub enum OperationAdmission<'a> {
+    Started(OperationSession<'a>),
+    Replayed(OperationRecord),
+}
+
+enum AdmittedOperation {
+    Started(OperationRecord),
+    Replayed(OperationRecord),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DaemonLeaseRecord {
+    pub lease_name: String,
+    pub daemon_epoch: String,
+    pub worker_epoch: String,
+    pub owner_pid: u32,
+    pub owner_user_sid: String,
+    pub status: String,
+    pub started_at: DateTime<Utc>,
+    pub heartbeat_at: DateTime<Utc>,
 }
 
 struct OperationHeartbeat {
@@ -744,6 +806,76 @@ pub struct NewPayloadRun<'a> {
 }
 
 impl StateStore {
+    pub fn claim_daemon_lease(
+        &self,
+        lease_name: &str,
+        daemon_epoch: &str,
+        worker_epoch: &str,
+        owner_pid: u32,
+        owner_user_sid: &str,
+    ) -> Result<DaemonLeaseRecord, StateError> {
+        let now = Utc::now().to_rfc3339();
+        let transaction = self.connection.unchecked_transaction()?;
+        let existing = transaction
+            .query_row(
+                "SELECT lease_name,daemon_epoch,worker_epoch,owner_pid,owner_user_sid,status,started_at,heartbeat_at FROM daemon_leases WHERE lease_name=?1",
+                [lease_name],
+                map_daemon_lease,
+            )
+            .optional()?;
+        // The process-wide named mutex is the live ownership authority. A row
+        // left by a killed process is deliberately replaced during startup so
+        // the new daemon epoch can identify orphaned work instead of wedging
+        // every future launch behind stale SQLite state.
+        let _previous = existing;
+        transaction.execute(
+            "INSERT INTO daemon_leases(lease_name,daemon_epoch,worker_epoch,owner_pid,owner_user_sid,status,started_at,heartbeat_at) VALUES(?1,?2,?3,?4,?5,'STARTING',?6,?6) ON CONFLICT(lease_name) DO UPDATE SET daemon_epoch=excluded.daemon_epoch,worker_epoch=excluded.worker_epoch,owner_pid=excluded.owner_pid,owner_user_sid=excluded.owner_user_sid,status='STARTING',started_at=excluded.started_at,heartbeat_at=excluded.heartbeat_at",
+            params![lease_name, daemon_epoch, worker_epoch, owner_pid, owner_user_sid, now],
+        )?;
+        transaction.commit()?;
+        self.daemon_lease(lease_name)?
+            .ok_or_else(|| StateError::Invariant("daemon lease disappeared after claim".to_owned()))
+    }
+
+    pub fn update_daemon_lease(
+        &self,
+        lease_name: &str,
+        daemon_epoch: &str,
+        status: &str,
+    ) -> Result<DaemonLeaseRecord, StateError> {
+        if !matches!(
+            status,
+            "STARTING" | "READY" | "DRAINING" | "STOPPED" | "FAILED"
+        ) {
+            return Err(StateError::Invariant(format!(
+                "DAEMON_LEASE_STATUS_INVALID: {status:?}"
+            )));
+        }
+        let updated = self.connection.execute(
+            "UPDATE daemon_leases SET status=?3,heartbeat_at=?4 WHERE lease_name=?1 AND daemon_epoch=?2",
+            params![lease_name, daemon_epoch, status, Utc::now().to_rfc3339()],
+        )?;
+        if updated != 1 {
+            return Err(StateError::Invariant(format!(
+                "DAEMON_LEASE_LOST: lease {lease_name:?} epoch {daemon_epoch:?} is not owned by this daemon"
+            )));
+        }
+        self.daemon_lease(lease_name)?.ok_or_else(|| {
+            StateError::Invariant("daemon lease disappeared after update".to_owned())
+        })
+    }
+
+    pub fn daemon_lease(&self, lease_name: &str) -> Result<Option<DaemonLeaseRecord>, StateError> {
+        self.connection
+            .query_row(
+                "SELECT lease_name,daemon_epoch,worker_epoch,owner_pid,owner_user_sid,status,started_at,heartbeat_at FROM daemon_leases WHERE lease_name=?1",
+                [lease_name],
+                map_daemon_lease,
+            )
+            .optional()
+            .map_err(StateError::from)
+    }
+
     pub(crate) fn migrate_native(&self) -> Result<(), StateError> {
         self.connection.execute_batch(MIGRATION_2)?;
         Ok(())
@@ -819,6 +951,72 @@ impl StateStore {
         Ok(())
     }
 
+    pub(crate) fn migrate_native_v20(&self) -> Result<(), StateError> {
+        self.connection.execute_batch(MIGRATION_20)?;
+        Ok(())
+    }
+
+    pub(crate) fn migrate_native_v21(&self) -> Result<(), StateError> {
+        self.connection.execute_batch(MIGRATION_21)?;
+        Ok(())
+    }
+
+    pub fn issue_api_plan(
+        &self,
+        plan_hash: &str,
+        scope: &str,
+        ttl_seconds: u64,
+    ) -> Result<DateTime<Utc>, StateError> {
+        if plan_hash.trim().is_empty() || scope.trim().is_empty() || ttl_seconds == 0 {
+            return Err(StateError::Invariant(
+                "PLAN_ISSUANCE_INVALID: plan hash, scope, and positive TTL are required".to_owned(),
+            ));
+        }
+        let now = Utc::now();
+        let ttl = i64::try_from(ttl_seconds).map_err(|_| {
+            StateError::Invariant("PLAN_ISSUANCE_INVALID: TTL is too large".to_owned())
+        })?;
+        let expires_at = now
+            .checked_add_signed(chrono::Duration::seconds(ttl))
+            .ok_or_else(|| {
+                StateError::Invariant("PLAN_ISSUANCE_INVALID: expiry overflows".to_owned())
+            })?;
+        self.connection.execute(
+            "INSERT INTO api_plan_issuances(plan_hash,scope,issued_at,expires_at) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(plan_hash,scope) DO UPDATE SET issued_at=excluded.issued_at,expires_at=excluded.expires_at",
+            params![plan_hash, scope, now.to_rfc3339(), expires_at.to_rfc3339()],
+        )?;
+        self.connection.execute(
+            "DELETE FROM api_plan_issuances WHERE expires_at < ?1",
+            [now.to_rfc3339()],
+        )?;
+        Ok(expires_at)
+    }
+
+    pub fn validate_api_plan(&self, plan_hash: &str, scope: &str) -> Result<(), StateError> {
+        let expires_at = self
+            .connection
+            .query_row(
+                "SELECT expires_at FROM api_plan_issuances WHERE plan_hash=?1 AND scope=?2",
+                params![plan_hash, scope],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StateError::Invariant(
+                    "PLAN_NOT_ISSUED: request a fresh plan from the matching API endpoint"
+                        .to_owned(),
+                )
+            })?;
+        let expires_at = parse_date(expires_at)?;
+        if expires_at <= Utc::now() {
+            return Err(StateError::Invariant(
+                "PLAN_EXPIRED: request a fresh plan before executing the mutation".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Binds a state database's VirtualBox control plane to one Windows user
     /// and one non-elevated integrity class.  This prevents two VBoxSVC
     /// instances launched from different security contexts from independently
@@ -831,22 +1029,8 @@ impl StateStore {
         integrity_level: &str,
         elevated: bool,
     ) -> Result<HostExecutionContextRecord, StateError> {
-        let existing = self.host_execution_context(scope)?;
-        if let Some(existing) = existing {
-            if existing.user_sid != user_sid
-                || existing.integrity_level != integrity_level
-                || existing.elevated != elevated
-            {
-                return Err(StateError::Invariant(format!(
-                    "EXECUTION_CONTEXT_MISMATCH: state scope {scope:?} is owned by {} ({}, elevated={}); current process is {} ({}, elevated={}). Use the same non-administrator Windows account that first claimed this state database",
-                    existing.user_sid,
-                    existing.integrity_level,
-                    existing.elevated,
-                    user_sid,
-                    integrity_level,
-                    elevated
-                )));
-            }
+        self.validate_host_execution_context(scope, user_sid, integrity_level, elevated)?;
+        if self.host_execution_context(scope)?.is_some() {
             self.connection.execute(
                 "UPDATE host_execution_contexts SET username=?2,last_seen_at=?3 WHERE scope=?1",
                 params![scope, username, Utc::now().to_rfc3339()],
@@ -864,6 +1048,31 @@ impl StateStore {
         self.host_execution_context(scope)?.ok_or_else(|| {
             StateError::Invariant("execution context insert returned no row".to_owned())
         })
+    }
+
+    pub fn validate_host_execution_context(
+        &self,
+        scope: &str,
+        user_sid: &str,
+        integrity_level: &str,
+        elevated: bool,
+    ) -> Result<(), StateError> {
+        if let Some(existing) = self.host_execution_context(scope)?
+            && (existing.user_sid != user_sid
+                || existing.integrity_level != integrity_level
+                || existing.elevated != elevated)
+        {
+            return Err(StateError::Invariant(format!(
+                "EXECUTION_CONTEXT_MISMATCH: state scope {scope:?} is owned by {} ({}, elevated={}); current process is {} ({}, elevated={}). Use the same non-administrator Windows account that first claimed this state database",
+                existing.user_sid,
+                existing.integrity_level,
+                existing.elevated,
+                user_sid,
+                integrity_level,
+                elevated
+            )));
+        }
+        Ok(())
     }
 
     pub fn host_execution_context(
@@ -1610,6 +1819,39 @@ impl StateStore {
             .map_err(StateError::from)
     }
 
+    /// Permanently binds one state database to a hypervisor provider.
+    ///
+    /// Provider-specific machine and snapshot identifiers are intentionally
+    /// not mixed in one database. A different provider must use a separate
+    /// state database until an explicit migration exists.
+    pub fn claim_hypervisor_provider(&self, provider_id: &str) -> Result<(), StateError> {
+        if provider_id.is_empty()
+            || provider_id.len() > 64
+            || !provider_id
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        {
+            return Err(StateError::Invariant(format!(
+                "INVALID_HYPERVISOR_PROVIDER: provider id {provider_id:?} must contain only lowercase ASCII letters, digits, and hyphens"
+            )));
+        }
+        self.connection.execute(
+            "INSERT INTO workspace_settings(setting_key,setting_value,updated_at) VALUES('hypervisor_provider',?1,?2) ON CONFLICT(setting_key) DO NOTHING",
+            params![provider_id, Utc::now().to_rfc3339()],
+        )?;
+        let bound: String = self.connection.query_row(
+            "SELECT setting_value FROM workspace_settings WHERE setting_key='hypervisor_provider'",
+            [],
+            |row| row.get(0),
+        )?;
+        if bound != provider_id {
+            return Err(StateError::Invariant(format!(
+                "HYPERVISOR_PROVIDER_MISMATCH: this state database is bound to provider {bound:?}, not {provider_id:?}; use a separate state database or an explicit provider migration"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn clear_cursor_if(&self, project: &str, branch: &str) -> Result<bool, StateError> {
         Ok(self.connection.execute(
             "DELETE FROM project_cursors WHERE project_id=?1 AND branch_id=?2",
@@ -1622,6 +1864,48 @@ impl StateStore {
         operation: NewOperation<'_>,
         resource_keys: &[String],
     ) -> Result<OperationRecord, StateError> {
+        match self.admit_operation(operation, resource_keys, None)? {
+            AdmittedOperation::Started(operation) => Ok(operation),
+            AdmittedOperation::Replayed(_) => Err(StateError::Invariant(
+                "non-idempotent operation admission unexpectedly replayed".to_owned(),
+            )),
+        }
+    }
+
+    pub fn begin_idempotent_operation_session(
+        &self,
+        operation: NewOperation<'_>,
+        resource_keys: &[String],
+        idempotency_key: &str,
+        request_sha256: &str,
+    ) -> Result<OperationAdmission<'_>, StateError> {
+        match self.admit_operation(
+            operation,
+            resource_keys,
+            Some((idempotency_key, request_sha256)),
+        )? {
+            AdmittedOperation::Started(operation) => {
+                let heartbeat = self
+                    .database_path()?
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .map(|path| OperationHeartbeat::spawn(path, operation.operation_id.clone()));
+                Ok(OperationAdmission::Started(OperationSession {
+                    store: self,
+                    operation,
+                    heartbeat,
+                    finished: false,
+                }))
+            }
+            AdmittedOperation::Replayed(operation) => Ok(OperationAdmission::Replayed(operation)),
+        }
+    }
+
+    fn admit_operation(
+        &self,
+        operation: NewOperation<'_>,
+        resource_keys: &[String],
+        idempotency: Option<(&str, &str)>,
+    ) -> Result<AdmittedOperation, StateError> {
         let operation_id = format!("op-{}", Uuid::new_v4().simple());
         let now = Utc::now().to_rfc3339();
         let request_json = serde_json::to_string(operation.request)?;
@@ -1639,6 +1923,34 @@ impl StateStore {
         }
 
         let transaction = self.connection.unchecked_transaction()?;
+        if let Some((idempotency_key, request_sha256)) = idempotency {
+            if idempotency_key.trim().is_empty() || idempotency_key.len() > 200 {
+                return Err(StateError::Invariant(
+                    "IDEMPOTENCY_KEY_INVALID: key must contain 1 to 200 bytes".to_owned(),
+                ));
+            }
+            let existing = transaction
+                .query_row(
+                    "SELECT request_sha256,operation_id FROM operation_idempotency WHERE idempotency_key=?1",
+                    [idempotency_key],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            if let Some((existing_sha256, existing_operation_id)) = existing {
+                if existing_sha256 != request_sha256 {
+                    return Err(StateError::Invariant(format!(
+                        "IDEMPOTENCY_CONFLICT: key {idempotency_key:?} was already used for a different normalized request"
+                    )));
+                }
+                let replayed = transaction.query_row(
+                    OPERATION_SELECT,
+                    [&existing_operation_id],
+                    map_operation,
+                )?;
+                transaction.commit()?;
+                return Ok(AdmittedOperation::Replayed(replayed));
+            }
+        }
         let attempt: u32 = transaction.query_row(
             "SELECT COALESCE(MAX(attempt),0)+1 FROM tasks WHERE project_id=?1 AND branch_id IS ?2 AND operation=?3",
             params![operation.project_id, operation.branch_id, operation.operation],
@@ -1694,10 +2006,18 @@ impl StateStore {
                 params![resource_key, operation_id, operation.owner_pid, now],
             )?;
         }
+        if let Some((idempotency_key, request_sha256)) = idempotency {
+            transaction.execute(
+                "INSERT INTO operation_idempotency(idempotency_key,request_sha256,operation_id,created_at) VALUES(?1,?2,?3,?4)",
+                params![idempotency_key, request_sha256, operation_id, now],
+            )?;
+        }
         transaction.commit()?;
-        self.operation(&operation_id)?.ok_or_else(|| {
-            StateError::Invariant("operation disappeared after atomic acquire".to_owned())
-        })
+        self.operation(&operation_id)?
+            .map(AdmittedOperation::Started)
+            .ok_or_else(|| {
+                StateError::Invariant("operation disappeared after atomic acquire".to_owned())
+            })
     }
 
     pub fn begin_operation_session(
@@ -1725,6 +2045,35 @@ impl StateStore {
             .map_err(StateError::from)
     }
 
+    pub fn operation_for_idempotency(
+        &self,
+        idempotency_key: &str,
+        request_sha256: &str,
+    ) -> Result<Option<OperationRecord>, StateError> {
+        if idempotency_key.trim().is_empty() || idempotency_key.len() > 200 {
+            return Err(StateError::Invariant(
+                "IDEMPOTENCY_KEY_INVALID: key must contain 1 to 200 bytes".to_owned(),
+            ));
+        }
+        let existing = self
+            .connection
+            .query_row(
+                "SELECT request_sha256,operation_id FROM operation_idempotency WHERE idempotency_key=?1",
+                [idempotency_key],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let Some((existing_sha256, operation_id)) = existing else {
+            return Ok(None);
+        };
+        if existing_sha256 != request_sha256 {
+            return Err(StateError::Invariant(format!(
+                "IDEMPOTENCY_CONFLICT: key {idempotency_key:?} was already used for a different normalized request"
+            )));
+        }
+        self.operation(&operation_id)
+    }
+
     pub fn operations(
         &self,
         project_id: &str,
@@ -1743,6 +2092,16 @@ impl StateStore {
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(StateError::from)
         }
+    }
+
+    pub fn active_operations(&self) -> Result<Vec<OperationRecord>, StateError> {
+        let mut statement = self.connection.prepare(
+            "SELECT task_id,project_id,branch_id,operation,status,attempt,request_json,response_json,error_code,retryable,started_at,finished_at,previous_lifecycle,checkpoint,heartbeat_at,owner_pid,safe_state,cancellable,error_message,next_actions_json,updated_at,owner_process_started_at,owner_user_sid FROM tasks WHERE status IN ('RUNNING','CANCEL_REQUESTED') ORDER BY started_at,task_id",
+        )?;
+        statement
+            .query_map([], map_operation)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(StateError::from)
     }
 
     pub fn recent_operations(
@@ -2469,6 +2828,19 @@ fn map_resource_lock(row: &rusqlite::Row<'_>) -> Result<ResourceLockRecord, rusq
     })
 }
 
+fn map_daemon_lease(row: &rusqlite::Row<'_>) -> Result<DaemonLeaseRecord, rusqlite::Error> {
+    Ok(DaemonLeaseRecord {
+        lease_name: row.get(0)?,
+        daemon_epoch: row.get(1)?,
+        worker_epoch: row.get(2)?,
+        owner_pid: row.get::<_, i64>(3)? as u32,
+        owner_user_sid: row.get(4)?,
+        status: row.get(5)?,
+        started_at: parse_date(row.get(6)?)?,
+        heartbeat_at: parse_date(row.get(7)?)?,
+    })
+}
+
 fn map_iso(row: &rusqlite::Row<'_>) -> Result<IsoResource, rusqlite::Error> {
     let images: String = row.get(10)?;
     Ok(IsoResource {
@@ -2577,6 +2949,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn state_database_is_bound_to_exactly_one_hypervisor_provider() {
+        let store = StateStore::open_memory().unwrap();
+        store.claim_hypervisor_provider("virtualbox").unwrap();
+        store.claim_hypervisor_provider("virtualbox").unwrap();
+
+        let mismatch = store.claim_hypervisor_provider("hyper-v").unwrap_err();
+        assert!(
+            mismatch
+                .to_string()
+                .contains("HYPERVISOR_PROVIDER_MISMATCH")
+        );
+        assert!(
+            store
+                .claim_hypervisor_provider("VMware Workstation")
+                .unwrap_err()
+                .to_string()
+                .contains("INVALID_HYPERVISOR_PROVIDER")
+        );
+    }
+
+    #[test]
     fn same_iso_path_with_new_hash_is_drifted() {
         let store = StateStore::open_memory().unwrap();
         let images = serde_json::json!([]);
@@ -2642,7 +3035,7 @@ mod tests {
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 19);
+        assert_eq!(version, 21);
         let context = store
             .claim_host_execution_context(
                 "virtualbox-control",
@@ -3195,7 +3588,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_v17_is_additively_migrated_to_payload_schema_v19() {
+    fn schema_v17_is_additively_migrated_to_payload_and_api_schema_v21() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("state.db");
         {
@@ -3212,8 +3605,14 @@ mod tests {
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 19);
-        for table in ["payloads", "payload_runs"] {
+        assert_eq!(version, 21);
+        for table in [
+            "payloads",
+            "payload_runs",
+            "operation_idempotency",
+            "daemon_leases",
+            "api_plan_issuances",
+        ] {
             let present: bool = migrated
                 .connection
                 .query_row(
@@ -3222,7 +3621,126 @@ mod tests {
                     |row| row.get(0),
                 )
                 .unwrap();
-            assert!(present, "{table} was not recreated by migration v18");
+            assert!(present, "{table} was not recreated by migration v21");
         }
+    }
+
+    #[test]
+    fn idempotent_admission_replays_and_conflicts_atomically() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.db");
+        let request = serde_json::json!({"project":"lab","action":"test"});
+        let operation = || NewOperation {
+            project_id: "lab",
+            branch_id: None,
+            operation: "api.test",
+            request: &request,
+            previous_lifecycle: None,
+            checkpoint: "accepted",
+            owner_pid: 7,
+            owner_process_started_at: Some(1),
+            owner_user_sid: Some("S-1-test"),
+            safe_state: "NO_SIDE_EFFECTS_STARTED",
+            cancellable: true,
+        };
+        let resources = vec!["project/lab".to_owned()];
+        let operation_id = {
+            let store = StateStore::open(&database).unwrap();
+            let first = store
+                .begin_idempotent_operation_session(operation(), &resources, "same-key", "hash-a")
+                .unwrap();
+            match first {
+                OperationAdmission::Started(session) => {
+                    let operation_id = session.record().operation_id.clone();
+                    session
+                        .succeed(Some(&serde_json::json!({"kind":"receipt"})))
+                        .unwrap();
+                    operation_id
+                }
+                OperationAdmission::Replayed(_) => panic!("first admission must start"),
+            }
+        };
+        let store = StateStore::open(&database).unwrap();
+        match store
+            .begin_idempotent_operation_session(operation(), &resources, "same-key", "hash-a")
+            .unwrap()
+        {
+            OperationAdmission::Replayed(operation) => {
+                assert_eq!(operation.operation_id, operation_id)
+            }
+            OperationAdmission::Started(_) => panic!("same request must replay"),
+        }
+        let error = match store.begin_idempotent_operation_session(
+            operation(),
+            &resources,
+            "same-key",
+            "hash-b",
+        ) {
+            Ok(_) => panic!("different request hash must conflict"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("IDEMPOTENCY_CONFLICT"));
+        assert_eq!(store.operations("lab", None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn api_plan_issuance_is_scope_bound_and_expires() {
+        let store = StateStore::open_memory().unwrap();
+        let expires_at = store
+            .issue_api_plan("plan-a", "branch.destroy/lab/test", 300)
+            .unwrap();
+        assert!(expires_at > Utc::now());
+        store
+            .validate_api_plan("plan-a", "branch.destroy/lab/test")
+            .unwrap();
+        assert!(
+            store
+                .validate_api_plan("plan-a", "branch.destroy/lab/other")
+                .unwrap_err()
+                .to_string()
+                .contains("PLAN_NOT_ISSUED")
+        );
+        store
+            .connection
+            .execute(
+                "UPDATE api_plan_issuances SET expires_at=?1 WHERE plan_hash='plan-a'",
+                ["2000-01-01T00:00:00+00:00"],
+            )
+            .unwrap();
+        assert!(
+            store
+                .validate_api_plan("plan-a", "branch.destroy/lab/test")
+                .unwrap_err()
+                .to_string()
+                .contains("PLAN_EXPIRED")
+        );
+    }
+
+    #[test]
+    fn daemon_epoch_replacement_rejects_stale_heartbeats() {
+        let store = StateStore::open_memory().unwrap();
+        let first = store
+            .claim_daemon_lease("control-plane", "daemon-a", "worker-a", 10, "S-1-test")
+            .unwrap();
+        assert_eq!(first.daemon_epoch, "daemon-a");
+        let second = store
+            .claim_daemon_lease("control-plane", "daemon-b", "worker-b", 11, "S-1-test")
+            .unwrap();
+        assert_eq!(second.daemon_epoch, "daemon-b");
+        assert_eq!(second.worker_epoch, "worker-b");
+        assert!(
+            store
+                .update_daemon_lease("control-plane", "daemon-a", "READY")
+                .unwrap_err()
+                .to_string()
+                .contains("DAEMON_LEASE_LOST")
+        );
+        assert_eq!(
+            store
+                .update_daemon_lease("control-plane", "daemon-b", "READY")
+                .unwrap()
+                .status,
+            "READY"
+        );
     }
 }

@@ -7,14 +7,14 @@ use std::{
 use winbranch_hypervisor::{
     AcpiPowerButtonReport, BaseFinalizeReport, BaseMachineResources, BaseMachineSpec,
     BranchCloneMode, BranchCloneResult, BranchSnapshotNode, BranchSnapshotResult,
-    CloneBranchSnapshotSpec, DeleteBranchSnapshotSpec, DetectedImage, GuestFileCopyRequest,
-    GuestProcessReport, GuestProcessRequest, GuestShutdownReport, GuestToolsInfo, HostEnvironment,
-    HypervisorBackend, HypervisorError, HypervisorErrorKind, IsoDetection, LinkedCloneResult,
-    LinkedCloneSpec, MachineResetReport, MachineStateInfo, MachineSummary, NatRedirectRule,
-    OwnedMachineDeleteSpec, ProgressReport, RestoreBranchSnapshotSpec, ScreenCapture,
-    SerialPortState, SnapshotDeleteResult, SnapshotRestoreResult, SnapshotResult,
-    SnapshotTreeReport, StorageAttachment, StorageMedium, TakeBranchSnapshotSpec,
-    UnattendedInstallRequest,
+    CloneBranchSnapshotSpec, DeleteBranchSnapshotSpec, DetectedImage, GuestFileCopyFromRequest,
+    GuestFileCopyToRequest, GuestProcessReport, GuestProcessRequest, GuestShutdownReport,
+    GuestToolsInfo, HostEnvironment, HypervisorBackend, HypervisorError, HypervisorErrorKind,
+    IsoDetection, LinkedCloneResult, LinkedCloneSpec, MachineResetReport, MachineStateInfo,
+    MachineSummary, NatRedirectRule, OwnedMachineDeleteSpec, ProgressReport,
+    RestoreBranchSnapshotSpec, ScreenCapture, SerialPortState, SnapshotDeleteResult,
+    SnapshotRestoreResult, SnapshotResult, SnapshotTreeReport, StorageAttachment, StorageMedium,
+    TakeBranchSnapshotSpec, UnattendedInstallRequest,
 };
 
 const VBOX_SESSION_UNLOCKED: i32 = 1;
@@ -288,16 +288,34 @@ impl HypervisorBackend for NativeVBoxBackend {
             .hypervisor_context("native guest process execution failed")
     }
 
-    fn guest_copy_to(&self, request: GuestFileCopyRequest<'_>) -> Result<ProgressReport> {
+    fn guest_copy_to(&self, request: GuestFileCopyToRequest<'_>) -> Result<ProgressReport> {
         self.inner
-            .guest_copy_to(map_guest_copy_request(request))
+            .guest_copy_to(winbranch_vbox::GuestFileCopyRequest {
+                machine_id: request.machine_id,
+                user: request.user,
+                password: request.password,
+                domain: request.domain,
+                session_name: request.session_name,
+                source: &normalize_virtualbox_path(request.source),
+                destination: request.destination,
+                timeout: request.timeout,
+            })
             .map(map_progress)
             .hypervisor_context("native host-to-guest file copy failed")
     }
 
-    fn guest_copy_from(&self, request: GuestFileCopyRequest<'_>) -> Result<ProgressReport> {
+    fn guest_copy_from(&self, request: GuestFileCopyFromRequest<'_>) -> Result<ProgressReport> {
         self.inner
-            .guest_copy_from(map_guest_copy_request(request))
+            .guest_copy_from(winbranch_vbox::GuestFileCopyRequest {
+                machine_id: request.machine_id,
+                user: request.user,
+                password: request.password,
+                domain: request.domain,
+                session_name: request.session_name,
+                source: request.source,
+                destination: &normalize_virtualbox_path(request.destination),
+                timeout: request.timeout,
+            })
             .map(map_progress)
             .hypervisor_context("native guest-to-host file copy failed")
     }
@@ -636,21 +654,6 @@ fn map_guest_process(value: winbranch_vbox::GuestProcessReport) -> GuestProcessR
         stderr_bytes: value.stderr_bytes,
         stdout_truncated: value.stdout_truncated,
         stderr_truncated: value.stderr_truncated,
-    }
-}
-
-fn map_guest_copy_request(
-    request: GuestFileCopyRequest<'_>,
-) -> winbranch_vbox::GuestFileCopyRequest<'_> {
-    winbranch_vbox::GuestFileCopyRequest {
-        machine_id: request.machine_id,
-        user: request.user,
-        password: request.password,
-        domain: request.domain,
-        session_name: request.session_name,
-        source: request.source,
-        destination: request.destination,
-        timeout: request.timeout,
     }
 }
 

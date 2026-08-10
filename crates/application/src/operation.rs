@@ -440,13 +440,19 @@ fn operation_snapshot(store: &StateStore, operation: OperationRecord) -> Result<
         .transpose()?
         .flatten();
     let terminal_result = status.is_terminal().then(|| {
+        let receipt_reference = receipt.map(|receipt| {
+            json!({
+                "receipt_id": receipt.receipt_id,
+                "payload_sha256": receipt.payload_sha256,
+            })
+        });
         redact_operation_value(json!({
             "response": operation.response,
             "error_code": operation.error_code,
             "error_message": operation.error_message,
             "retryable": operation.retryable,
-            "next_actions": operation.next_actions,
-            "receipt": receipt,
+            "next_actions": structured_next_actions(operation.error_code.as_deref()),
+            "receipt": receipt_reference,
         }))
     });
     Ok(OperationSnapshot {
@@ -460,6 +466,23 @@ fn operation_snapshot(store: &StateStore, operation: OperationRecord) -> Result<
         safe_state: operation.safe_state,
         terminal_result,
     })
+}
+
+fn structured_next_actions(error_code: Option<&str>) -> Value {
+    let action_code = match error_code {
+        Some("IDEMPOTENCY_CONFLICT") => "USE_NEW_IDEMPOTENCY_KEY",
+        Some(code) if code.contains("PLAN") => "REQUEST_FRESH_PLAN",
+        Some(code) if code.contains("RECOVER") || code.contains("INTERRUPTED") => {
+            "INSPECT_OPERATION_RECOVERY"
+        }
+        Some(_) => "INSPECT_OPERATION",
+        None => "NONE",
+    };
+    if action_code == "NONE" {
+        Value::Array(Vec::new())
+    } else {
+        json!([{"action_code": action_code, "parameters": {}}])
+    }
 }
 
 fn redact_operation_value(value: Value) -> Value {
@@ -491,9 +514,9 @@ fn redact_operation_value(value: Value) -> Value {
 }
 
 fn operation(store: &StateStore, operation_id: &str) -> Result<OperationRecord> {
-    store
-        .operation(operation_id)?
-        .ok_or_else(|| anyhow::anyhow!("operation {operation_id:?} does not exist"))
+    store.operation(operation_id)?.ok_or_else(|| {
+        anyhow::anyhow!("RESOURCE_NOT_FOUND: operation {operation_id:?} does not exist")
+    })
 }
 
 fn operations_with_stage(operations: Vec<OperationRecord>) -> Vec<Value> {
@@ -529,12 +552,26 @@ fn ensure_operation_owner_context(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ApplicationRuntime;
+    use crate::{ApplicationRuntime, HypervisorProviderRegistration};
     use winbranch_hypervisor::HypervisorBackend;
     use winbranch_state::NewOperation;
 
     fn unavailable_backend() -> Result<Box<dyn HypervisorBackend>> {
         bail!("operation port must not initialize the hypervisor backend")
+    }
+
+    fn validate_fake_host_context(_context: &HostProcessContext) -> Result<()> {
+        Ok(())
+    }
+
+    fn test_provider() -> HypervisorProviderRegistration {
+        HypervisorProviderRegistration::new(
+            "test",
+            "test-control",
+            "TEST_ONLY",
+            unavailable_backend,
+            validate_fake_host_context,
+        )
     }
 
     fn fake_host_context() -> Result<HostProcessContext> {
@@ -596,7 +633,7 @@ mod tests {
         let application = Application::new(ApplicationRuntime {
             workspace: directory.path().to_path_buf(),
             state_path,
-            backend_factory: unavailable_backend,
+            hypervisor_provider: test_provider(),
             host_context_factory: fake_host_context,
         });
         let first_page = application

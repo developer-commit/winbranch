@@ -624,7 +624,7 @@ impl NativeOrchestrator {
                 copy_to_guest(
                     backend.as_ref(),
                     &authentication,
-                    &host_path_for_vbox(&agent_binary),
+                    &agent_binary,
                     GUEST_BIN,
                     Duration::from_secs(300),
                 )?;

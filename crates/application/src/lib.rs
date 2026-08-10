@@ -7,6 +7,8 @@ mod operation;
 mod outcome;
 mod platform;
 mod policy;
+mod query;
+mod runtime;
 mod target;
 mod tracking;
 
@@ -23,6 +25,8 @@ pub use operation::{
 pub use outcome::*;
 pub use platform::{HostProcessContext, detect_host_process_context};
 pub use policy::command_read_semantics;
+pub use query::*;
+pub use runtime::*;
 pub use target::syntactic_target_selection;
 
 pub(crate) use dispatch::dispatch_command;
